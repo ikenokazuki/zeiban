@@ -18,10 +18,12 @@ assets, contain the following third-party material.
 - From v0.3.0, the reader (weights, token embeddings and tokenizer) is derived
   from google/embeddinggemma-2
   (https://huggingface.co/google/embeddinggemma-2, revision f9972ac2),
-  distributed under the Apache License, Version 2.0. Changes: only the first
-  six layers of the text encoder are kept, the model was fine-tuned for
-  tariff classification, the weights were quantized to 4 bits, and the
-  vocabulary was reduced to 49,106 tokens. The upstream model card states:
+  distributed under the Apache License, Version 2.0. Changes: in v0.3.0, only
+  the first six layers of the text encoder were kept and quantized to 4 bits;
+  from v0.4.0, all 24 text layers are kept and quantized to mixed 2/4-bit
+  (layers 0, 1, 2, and 23 at 4 bits; layers 3–22 at 2 bits), the model was
+  fine-tuned for tariff classification, and the vocabulary was reduced to
+  49,106 tokens. The upstream model card states:
   "Deployments must adhere to the Gemma Prohibited Use Policy"
   (https://ai.google.dev/gemma/prohibited_use_policy).
 
