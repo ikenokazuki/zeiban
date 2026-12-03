@@ -1,0 +1,742 @@
+#!/usr/bin/env python3
+"""HTS 改訂自動追従（再学習なし・GPU不要）: 現行バンドルの重みを保ったまま新しい USITC 木へ更新する。
+
+機能:
+  1. 新しい USITC JSON / .json.gz から 5 段の正準木・公式ラベル・基本税率・18bit 属性表を再構築
+  2. node4 / node4.n: 存続節・単なる番号変更葉は学習済み int4 ベクトルを維持し、新設・分割葉は
+     --strategy {parent,encoder,blend} で zero-shot ベクトルを生成
+  3. bmx.*: 存続葉の裁定例/学習由来の語彙ポスティングを継承し、新設葉のみ公式テキストから索引追加
+  4. 64B 境界整列の zeiban.bin + zeiban.json を生成
+
+使い方:
+  python3 hts/rev_update.py demo
+  python3 hts/rev_update.py update <src_bundle> <old_hts.json.gz> <new_hts.json.gz> <out_dir> [--strategy blend]
+"""
+import argparse
+import collections
+import gzip
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import sys
+from pathlib import Path
+import numpy as np
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from hts import rev_diff as RD, tree as T  # noqa: E402
+
+LEVELS = (2, 4, 6, 8, 10)
+NONE = 0xFFFF
+HEAD_0101 = 'Live horses, asses, mules and hinnies:'
+RX_OTHER = re.compile(r'^other\s*:?$', re.I)
+RX_OTHER_PATH = re.compile(r'(?s)(.*? > )?Other \(other than: .*\)(:?)')
+OTHER_MAX = 240
+
+# --- 7 属性（18bit/leaf）抽出ルール（v2: 章タイトル "; PARTS THEREOF" 汚染を除去） ---
+ATTRS = ('material', 'construction', 'role', 'gender_age', 'power_type', 'domain_use', 'threshold')
+MAT_PATTERNS = [
+    ('textile_cotton', re.compile(r'\b(?:of\s+|chiefly\s+of\s+)?cotton\b', re.I)),
+    ('textile_wool_silk', re.compile(r'\b(?:of\s+)?(?:wool|fine\s+animal\s+hair|silk|cashmere)\b', re.I)),
+    ('textile_manmade', re.compile(r'\b(?:man-?made\s+fibers?|synthetic\s+fibers?|artificial\s+fibers?|polyester|polyamide|nylon|acrylic\s+fibers?|rayon)\b', re.I)),
+    ('textile_other', re.compile(r'\b(?:of\s+)?(?:textile\s+materials?|vegetable\s+fibers?|flax|linen|jute|hemp|ramie)\b', re.I)),
+    ('plastic', re.compile(r'\b(?:of\s+)?(?:plastics?|polyethylene|polypropylene|polycarbonate|polystyrene|polyvinyl|silicone|\bpvc\b|\babs\b)\b', re.I)),
+    ('rubber', re.compile(r'\b(?:of\s+)?(?:rubber|vulcanized|elastomer)\b', re.I)),
+    ('leather', re.compile(r'\b(?:of\s+)?(?:leather|composition\s+leather|furskins?)\b', re.I)),
+    ('wood_paper', re.compile(r'\b(?:of\s+)?(?:wood|wooden|bamboo|rattan|cork|paper|paperboard|cardboard|pulp)\b', re.I)),
+    ('glass_ceramic_stone', re.compile(r'\b(?:of\s+)?(?:glass|ceramic|porcelain|china|stoneware|earthenware|stone|marble|granite|concrete|cement|plaster)\b', re.I)),
+    ('metal_precious', re.compile(r'\b(?:of\s+)?(?:precious\s+metal|gold|silver|platinum|clad\s+with\s+precious)\b', re.I)),
+    ('metal_steel_iron', re.compile(r'\b(?:of\s+)?(?:iron\s+or\s+steel|stainless\s+steel|cast\s+iron|iron|steel)\b', re.I)),
+    ('metal_copper_brass', re.compile(r'\b(?:of\s+)?(?:copper|brass|bronze)\b', re.I)),
+    ('metal_aluminum', re.compile(r'\b(?:of\s+)?(?:alumin(?:um|ium))\b', re.I)),
+    ('metal_base_other', re.compile(r'\b(?:of\s+)?(?:base\s+metal|nickel|lead|zinc|tin|tungsten|titanium)\b', re.I)),
+]
+RX_OF_MAT = re.compile(
+    r'\b(?:of|chief\s+(?:value|weight)\s+of)\s+(cotton|wool|silk|man-?made\s+fibers?|synthetic\s+fibers?|textile\s+materials?|'
+    r'plastics?|rubber|leather|wood|paper|paperboard|glass|ceramic|porcelain|precious\s+metal|iron\s+or\s+steel|'
+    r'stainless\s+steel|iron|steel|copper|brass|alumin(?:um|ium)|base\s+metal)\b', re.I,
+)
+RX_KNIT = re.compile(r'\b(?:knitted\s+or\s+crocheted|knitted|crocheted)\b', re.I)
+RX_WOVEN = re.compile(r'\b(?:not\s+knitted|woven)\b', re.I)
+RX_NONWOVEN = re.compile(r'\b(?:nonwovens?|felt|wadding)\b', re.I)
+RX_OWN1_PARTS = re.compile(r'^\s*parts\b|parts\s+suitable\s+for\s+use|parts\s+and\s+accessories\s+of', re.I)
+RX_SUB_PARTS = re.compile(r'\b(?:parts|accessories)\b', re.I)
+RX_MENS = re.compile(r"\b(?:men'?s|boys'?)\b", re.I)
+RX_WOMENS = re.compile(r"\b(?:women'?s|girls'?)\b", re.I)
+RX_BABIES = re.compile(r"\b(?:babies'?|infants'?)\b", re.I)
+RX_NON_ELEC = re.compile(r'\b(?:non-?electric(?:al)?|hand-?operated|manual|mechanically\s+operated|internal\s+combustion|spark-ignition|compression-ignition)\b', re.I)
+RX_ELEC = re.compile(r'\b(?:electric(?:al)?|electronic|battery|\b\d+(?:\.\d+)?\s*(?:v|w|kw|va|kva|mah|hz)\b|volt(?:age)?|watt|\bac\b|\bdc\b|motor(?:ized)?)\b', re.I)
+RX_VAL = re.compile(r'\bvalued\s+(?:not\s+)?(?:over|under)\s+\$|\bvalue\b', re.I)
+RX_PCT = re.compile(r'\bcontaining\s+(?:by\s+weight|at\s+least|less\s+than|\d+\s*%)|\bby\s+weight\b', re.I)
+RX_SIZE = re.compile(r'\b(?:weighing|diameter|thickness|exceeding\s+\d|not\s+exceeding\s+\d|\d+(?:\.\d+)?\s*(?:mm|cm|m|kg|g|ml|l|liters?|watts?|volts?))\b', re.I)
+
+ATTR_VALUES = {
+    'material': ['chemical_food_bio', 'glass_ceramic_stone', 'leather', 'metal_aluminum', 'metal_base_other', 'metal_copper_brass', 'metal_precious', 'metal_steel_iron', 'plastic', 'rubber', 'textile_cotton', 'textile_manmade', 'textile_other', 'textile_wool_silk', 'unspecified', 'wood_paper'],
+    'construction': ['knitted_crocheted', 'nonwoven_felt', 'unspecified', 'woven_not_knitted'],
+    'role': ['complete_article', 'parts_or_accessories', 'unspecified'],
+    'gender_age': ['babies_infants', 'mens_boys', 'unspecified', 'womens_girls'],
+    'power_type': ['electric_powered', 'manual_non_electric', 'unspecified'],
+    'domain_use': ['apparel_footwear', 'chemical_pharma', 'electronics_it', 'fastener_hardware', 'food_agri', 'furniture_lighting', 'jewelry_watch', 'kitchen_household', 'machinery_industrial', 'medical_optical', 'other_unspecified', 'packaging_container', 'toy_sport_game', 'vehicle_transport'],
+    'threshold': ['none', 'pct_composition', 'size_weight_threshold', 'value_threshold'],
+}
+UNSPEC_NAME = {'threshold': 'none', 'domain_use': 'other_unspecified'}
+
+
+def _match_material(ch: str, text: str) -> str:
+    m_of = RX_OF_MAT.search(text)
+    if m_of:
+        for lbl, rx in MAT_PATTERNS:
+            if rx.search(m_of.group(1)):
+                return lbl
+    for lbl, rx in MAT_PATTERNS:
+        if rx.search(text):
+            return lbl
+    c = int(ch)
+    if c == 39:
+        return 'plastic'
+    if c == 40:
+        return 'rubber'
+    if 41 <= c <= 43:
+        return 'leather'
+    if 44 <= c <= 49:
+        return 'wood_paper'
+    if c in (50, 51):
+        return 'textile_wool_silk'
+    if c == 52:
+        return 'textile_cotton'
+    if c in (54, 55):
+        return 'textile_manmade'
+    if 53 <= c <= 63:
+        return 'textile_other'
+    if 68 <= c <= 70:
+        return 'glass_ceramic_stone'
+    if c == 71:
+        return 'metal_precious'
+    if c in (72, 73):
+        return 'metal_steel_iron'
+    if c == 74:
+        return 'metal_copper_brass'
+    if c == 76:
+        return 'metal_aluminum'
+    if c in (75, 78, 79, 80, 81, 82, 83):
+        return 'metal_base_other'
+    if 1 <= c <= 38:
+        return 'chemical_food_bio'
+    return 'unspecified'
+
+
+def _match_domain(code10: str, text: str) -> str:
+    ch, h4, low = int(code10[:2]), code10[:4], text.lower()
+    if h4 in ('3923', '4415', '4819', '7010', '7310', '7612') or 'packing containers' in low or 'boxes, cases, crates' in low:
+        return 'packaging_container'
+    if h4 in ('7318', '7415', '7616', '8301', '8302') or any(w in low for w in ('screws, bolts', 'nuts', 'washers', 'padlocks', 'hinges')):
+        return 'fastener_hardware'
+    if h4 in ('3924', '6911', '6912', '7013', '7323', '7615', '8211', '8215') or 'tableware' in low or 'kitchenware' in low:
+        return 'kitchen_household'
+    if 1 <= ch <= 24:
+        return 'food_agri'
+    if 25 <= ch <= 38:
+        return 'chemical_pharma'
+    if 61 <= ch <= 67 or h4.startswith(('4202', '4203')):
+        return 'apparel_footwear'
+    if ch in (71, 91):
+        return 'jewelry_watch'
+    if ch == 84:
+        return 'machinery_industrial'
+    if ch == 85:
+        return 'electronics_it'
+    if 86 <= ch <= 89:
+        return 'vehicle_transport'
+    if ch in (90, 92):
+        return 'medical_optical'
+    if ch == 94:
+        return 'furniture_lighting'
+    if ch == 95:
+        return 'toy_sport_game'
+    return 'other_unspecified'
+
+
+def extract_leaf_attrs_v2(code10: str, t0: str, t1: str, t4: str) -> dict[str, str]:
+    ch, ch_i = code10[:2], int(code10[:2])
+    own_lv1 = t1[len(t0):].lstrip(' >') if t1.startswith(t0) else t1
+    after_lv0 = t4[len(t0):].lstrip(' >') if t4.startswith(t0) else t4
+    after_lv1 = t4[len(t1):].lstrip(' >') if t4.startswith(t1) else t4
+
+    material = _match_material(ch, after_lv0)
+    if ch in ('60', '61') or RX_KNIT.search(after_lv0):
+        construction = 'knitted_crocheted'
+    elif ch == '62' or RX_WOVEN.search(after_lv0):
+        construction = 'woven_not_knitted'
+    elif RX_NONWOVEN.search(after_lv0):
+        construction = 'nonwoven_felt'
+    else:
+        construction = 'unspecified'
+
+    if RX_SUB_PARTS.search(after_lv1) or RX_OWN1_PARTS.search(own_lv1):
+        role = 'parts_or_accessories'
+    elif 84 <= ch_i <= 95 or ch_i in (42, 64, 65, 66):
+        role = 'complete_article'
+    else:
+        role = 'unspecified'
+
+    has_b, has_m, has_w = bool(RX_BABIES.search(after_lv0)), bool(RX_MENS.search(after_lv0)), bool(RX_WOMENS.search(after_lv0))
+    gender_age = 'babies_infants' if (has_b and not (has_m or has_w)) else 'mens_boys' if (has_m and not has_w) else 'womens_girls' if (has_w and not has_m) else 'unspecified'
+
+    if RX_NON_ELEC.search(after_lv0):
+        power_type = 'manual_non_electric'
+    elif ch == '85' or RX_ELEC.search(after_lv0):
+        power_type = 'electric_powered'
+    else:
+        power_type = 'unspecified'
+
+    domain_use = _match_domain(code10, after_lv0)
+    threshold = 'value_threshold' if RX_VAL.search(after_lv0) else 'pct_composition' if RX_PCT.search(after_lv0) else 'size_weight_threshold' if RX_SIZE.search(after_lv0) else 'none'
+    return {'material': material, 'construction': construction, 'role': role, 'gender_age': gender_age, 'power_type': power_type, 'domain_use': domain_use, 'threshold': threshold}
+
+
+def load_usitc_records(path: Path) -> tuple[T.Tree, list[dict]]:
+    raw_s = gzip.open(path, 'rt', encoding='utf-8').read() if path.suffix == '.gz' else path.read_text(encoding='utf-8')
+    j = json.loads(raw_s)
+    recs = j['records'] if isinstance(j, dict) else j
+    rel = j.get('release', '') if isinstance(j, dict) else ''
+    if not rel:
+        rel = path.name.split('.')[0]
+    if T.digits(recs[0].get('htsno')) != '0101':
+        recs = [{'htsno': '0101', 'indent': '0', 'description': HEAD_0101}] + recs
+    return T.parse_export(recs, rel), recs
+
+
+def node_label(tr: T.Tree, i: int) -> str:
+    n = tr.nodes[i]
+    if not RX_OTHER.match(n.text.strip()) or n.parent is None:
+        return n.text
+    sib = [tr.nodes[j].text.rstrip(':').strip() for j in tr.nodes[n.parent].children if j != i]
+    sib = '; '.join(dict.fromkeys(s for s in sib if s and not RX_OTHER.match(s)))
+    if not sib:
+        return n.text
+    if len(sib) > OTHER_MAX:
+        sib = sib[:OTHER_MAX].rsplit(' ', 1)[0] + ' …'
+    return f'Other (other than: {sib})' + (':' if n.text.strip().endswith(':') else '')
+
+
+def build_canonical_levels(tr: T.Tree, recs: list[dict]) -> dict:
+    leaves = sorted(tr.leaf_of)
+    codes = [sorted({c[:n] for c in leaves}) for n in LEVELS]
+    index = [{c: i for i, c in enumerate(cs)} for cs in codes]
+    leaf_path = np.asarray([[index[t][c[:n]] for t, n in enumerate(LEVELS)] for c in leaves], np.uint16)
+    parent = [[0] * len(codes[0])] + [[index[t - 1][c[:LEVELS[t - 1]]] for c in codes[t]] for t in range(1, len(LEVELS))]
+    chains = {c: tr.ancestors(tr.leaf_of[c]) + [tr.leaf_of[c]] for c in leaves}
+    node_idx = []
+    for t, n in enumerate(LEVELS):
+        common = {}
+        for c in leaves:
+            ch, p = chains[c], c[:n]
+            if p not in common:
+                common[p] = ch
+            else:
+                k = 0
+                for a, b in zip(common[p], ch):
+                    if a != b:
+                        break
+                    k += 1
+                common[p] = common[p][:k]
+        node_idx.append([common[p][-1] for p in codes[t]])
+
+    texts = []
+    for t in range(len(LEVELS)):
+        texts.append([
+            ' > '.join(x for x in [tr.nodes[a].text for a in tr.ancestors(j)] + [node_label(tr, j)] if x)
+            for j in node_idx[t]
+        ])
+
+    labels = []
+    for t in range(len(LEVELS)):
+        for j, s in enumerate(texts[t]):
+            a = s.split(' > ')
+            b = texts[t - 1][parent[t][j]].split(' > ') if t else []
+            labels.append(' > '.join(a[len(b):]))
+
+    rec_map = dict(zip((n.idx for n in tr.nodes if n.depth >= 0), recs))
+    col = lambda i: tuple(' '.join((rec_map[i].get(k) or '').split()) for k in ('general', 'special', 'other')) if i in rec_map else ('', '', '')
+    du = [next((x for x in map(col, [tr.leaf_of[c]] + tr.ancestors(tr.leaf_of[c])[::-1]) if x[0]), ('', '', '')) for c in leaves]
+    kinds = sorted(set(du))
+    at = {x: i for i, x in enumerate(kinds)}
+    leaf_duty = np.asarray([at[x] for x in du], np.uint16)
+
+    leaf_texts_bmx = []
+    for s in texts[4]:
+        m = RX_OTHER_PATH.fullmatch(s)
+        leaf_texts_bmx.append(f"{m[1] or ''}Other{m[2]}" if m else s)
+
+    return {
+        'release': tr.release,
+        'n_nodes': [len(cs) for cs in codes],
+        'leaves': leaves,
+        'codes': codes,
+        'leaf_path': leaf_path,
+        'texts': texts,
+        'leaf_texts_bmx': leaf_texts_bmx,
+        'label_bytes': '\n'.join(labels).encode('utf-8'),
+        'duty_bytes': '\n'.join('\t'.join(x) for x in kinds).encode('utf-8'),
+        'leaf_duty': leaf_duty,
+    }
+
+
+def unpack_node4(b: np.ndarray) -> np.ndarray:
+    out = np.empty((b.shape[0], b.shape[1] * 2), np.int8)
+    out[:, 0::2] = (b & 15).astype(np.int8) - 8
+    out[:, 1::2] = (b >> 4).astype(np.int8) - 8
+    return out
+
+
+def quant_int4_vec(v: np.ndarray) -> np.ndarray:
+    vf = np.asarray(v, dtype=np.float64)
+    amax = float(np.max(np.abs(vf)))
+    if amax < 1e-12:
+        q = np.zeros_like(vf, dtype=np.int8)
+        q[0] = 7
+        return q
+    return np.clip(np.round(vf / (amax / 7.0)), -7, 7).astype(np.int8)
+
+
+def pack_node4(q_int8: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    u = (q_int8.astype(np.int16) + 8).astype(np.uint8)
+    packed = np.ascontiguousarray(u[:, 0::2] | (u[:, 1::2] << 4))
+    norms = (1.0 / np.maximum(np.sqrt((q_int8.astype(np.float64) ** 2).sum(1)), 1e-12)).astype(np.float32)
+    return packed, norms
+
+
+def rebuild_node4(
+    src_dir: Path,
+    bman: dict,
+    old_sec: dict,
+    new_lv: dict,
+    diff_obj: dict,
+    strategy: str = 'blend',
+    wipe_leaves: set[str] | None = None,
+) -> tuple[np.ndarray, np.ndarray, dict]:
+    """古い node4 から存続節・改番葉を写し、新設節は strategy={parent,encoder,blend} で生成する。"""
+    wipe_leaves = wipe_leaves or set()
+    old_n = bman['n_nodes']
+    old_offs = [0]
+    for x in old_n[:-1]:
+        old_offs.append(old_offs[-1] + x)
+    old_lp = old_sec['leaf_path'].astype(np.int64)
+    old_leaves = [bytes(r).decode('ascii') for r in old_sec['leaves']]
+    old_q = unpack_node4(old_sec['node4'])
+
+    # old_vecs[t][prefix_code] -> float32 normalized vec / exact int8 q vec
+    old_q_map = [{} for _ in range(5)]
+    old_u_map = [{} for _ in range(5)]
+    for li, c in enumerate(old_leaves):
+        for t, dig in enumerate(LEVELS):
+            if t == 4 and c in wipe_leaves:
+                continue
+            p = c[:dig]
+            if p not in old_q_map[t]:
+                j = old_offs[t] + int(old_lp[li, t])
+                qv = old_q[j]
+                old_q_map[t][p] = qv
+                nrm = max(float(np.linalg.norm(qv.astype(np.float64))), 1e-12)
+                old_u_map[t][p] = (qv.astype(np.float64) / nrm)
+
+    # 単なる番号変更葉 (old_code -> new_code)
+    rename_rev = {
+        info[0]: old_c
+        for old_c, info in diff_obj['remap'].items()
+        if info[2] == '番号だけ替わった' and info[0] not in wipe_leaves and old_c not in wipe_leaves
+    }
+
+    # 平均用に生き残り子の配下リストを構築（親コード prefix -> unit vectors）
+    parent_pools = [collections.defaultdict(list) for _ in range(5)]
+    for t in range(5):
+        for p, uv in old_u_map[t].items():
+            for anc_dig in (8, 6, 4, 2):
+                if anc_dig <= len(p):
+                    parent_pools[t][p[:anc_dig]].append(uv)
+        # 下位の葉もフォールバック用に蓄える
+    leaf_pools = collections.defaultdict(list)
+    for c, uv in old_u_map[4].items():
+        for anc_dig in (8, 6, 4, 2):
+            leaf_pools[c[:anc_dig]].append(uv)
+    global_mean = np.mean(list(old_u_map[4].values()), axis=0)
+
+    def parent_vec_for(t: int, code: str) -> np.ndarray:
+        for anc_dig in (8, 6, 4, 2):
+            if anc_dig <= len(code):
+                cand = parent_pools[t].get(code[:anc_dig]) or leaf_pools.get(code[:anc_dig])
+                if cand:
+                    v = np.mean(cand, axis=0)
+                    return v / max(float(np.linalg.norm(v)), 1e-12)
+        return global_mean / max(float(np.linalg.norm(global_mean)), 1e-12)
+
+    missing = []
+    for t in range(5):
+        for j, c in enumerate(new_lv['codes'][t]):
+            src_c = rename_rev.get(c, c) if t == 4 else c
+            if src_c not in old_q_map[t]:
+                missing.append((t, j, new_lv['texts'][t][j]))
+
+    enc_vecs = {}
+    if missing and strategy in ('encoder', 'blend'):
+        # レベル別に関数をまとめて呼ぶ（モデル読み込み1回のみ）
+        sys.path.insert(0, str(ROOT / 'py'))
+        import zeiban as ZB
+        z = ZB.Zeiban(src_dir)
+        r = z.base
+        pre = z.g6['text_prefix']
+        by_txt = {}
+        for _, _, txt in missing:
+            if txt not in by_txt:
+                raw = np.asarray(z.gtk.encode(pre + txt).ids, np.int64)
+                ids = np.searchsorted(z.gid, raw)
+                q = (r['q_w'].astype(np.float64) @ r['state'](ids) + r['q_b']).reshape(5, 256)
+                by_txt[txt] = q / np.maximum(np.linalg.norm(q, axis=1, keepdims=True), 1e-12)
+        for t, j, txt in missing:
+            enc_vecs[(t, j)] = by_txt[txt][t]
+
+    total = sum(new_lv['n_nodes'])
+    new_q = np.empty((total, 256), dtype=np.int8)
+    at = 0
+    copied = zeroshot = 0
+    for t in range(5):
+        for j, c in enumerate(new_lv['codes'][t]):
+            src_c = rename_rev.get(c, c) if t == 4 else c
+            if src_c in old_q_map[t]:
+                new_q[at + j] = old_q_map[t][src_c]
+                copied += 1
+            else:
+                if strategy == 'parent':
+                    vf = parent_vec_for(t, c)
+                elif strategy == 'encoder':
+                    vf = enc_vecs[(t, j)]
+                else:
+                    pv = parent_vec_for(t, c)
+                    ev = enc_vecs[(t, j)]
+                    vf = 0.5 * pv + 0.5 * ev
+                new_q[at + j] = quant_int4_vec(vf)
+                zeroshot += 1
+        at += len(new_lv['codes'][t])
+
+    packed, norms = pack_node4(new_q)
+    return packed, norms, {'copied_nodes': copied, 'zeroshot_nodes': zeroshot}
+
+
+def rebuild_bmx(
+    src_dir: Path,
+    bman: dict,
+    old_sec: dict,
+    new_lv: dict,
+    diff_obj: dict,
+    wipe_leaves: set[str] | None = None,
+) -> dict[str, np.ndarray]:
+    """存続葉・改番葉の BMX ポスティングを継承し、新設葉のみ公式文で索引生成して再計算する。"""
+    wipe_leaves = wipe_leaves or set()
+    old_leaves = [bytes(r).decode('ascii') for r in old_sec['leaves']]
+    old_ptr = old_sec['bmx.ptr'].astype(np.int64)
+    old_doc = old_sec['bmx.doc'].astype(np.int64)
+    old_tf = old_sec['bmx.tf'].astype(np.float64)
+    big = old_sec['bmx.big']
+    if len(big):
+        old_tf[big[:, 0]] = big[:, 1]
+    n_terms = len(old_ptr) - 1
+    n_old = len(old_leaves)
+    n_new = len(new_lv['leaves'])
+
+    # old_doc -> new_doc 対応表を作る
+    old_idx_by_code = {c: i for i, c in enumerate(old_leaves)}
+    rename_rev = {
+        info[0]: old_c
+        for old_c, info in diff_obj['remap'].items()
+        if info[2] == '番号だけ替わった' and info[0] not in wipe_leaves and old_c not in wipe_leaves
+    }
+    old_to_new = np.full(n_old, -1, dtype=np.int64)
+    born_new_idxs = []
+    for ni, c in enumerate(new_lv['leaves']):
+        src_c = rename_rev.get(c, c)
+        if src_c not in wipe_leaves and src_c in old_idx_by_code:
+            old_to_new[old_idx_by_code[src_c]] = ni
+        else:
+            born_new_idxs.append(ni)
+
+    # 1. 継承ポスティングの抽出
+    all_terms = np.repeat(np.arange(n_terms, dtype=np.int64), np.diff(old_ptr))
+    mapped_docs = old_to_new[old_doc]
+    keep = mapped_docs >= 0
+    keep_d = mapped_docs[keep]
+    keep_w = all_terms[keep]
+    keep_f = old_tf[keep]
+
+    # 2. 新設葉は公式テキストを bmx-tokenizer で語分割してポスティング生成
+    if born_new_idxs:
+        from tokenizers import Tokenizer
+        import unicodedata
+        bmx_tok_path = src_dir / bman['enc']['bmx_tokenizer']
+        tk = Tokenizer.from_file(str(bmx_tok_path))
+        tk.no_padding()
+        tk.no_truncation()
+        term_lut = old_sec['tok.term']
+        add_d, add_w, add_f = [], [], []
+        for ni in born_new_idxs:
+            lex = ' ' + ' '.join(unicodedata.normalize('NFKC', new_lv['leaf_texts_bmx'][ni]).lower().split())
+            ids = tk.encode(lex, add_special_tokens=False).ids
+            cnt = collections.Counter(int(t) for t in term_lut[ids] if t != NONE and int(t) < n_terms)
+            for t, tfv in cnt.items():
+                add_d.append(ni)
+                add_w.append(t)
+                add_f.append(float(tfv))
+        if add_d:
+            keep_d = np.concatenate([keep_d, np.asarray(add_d, np.int64)])
+            keep_w = np.concatenate([keep_w, np.asarray(add_w, np.int64)])
+            keep_f = np.concatenate([keep_f, np.asarray(add_f, np.float64)])
+
+    # FastIndex と同一の集計・定数計算
+    order = np.lexsort((keep_d, keep_w))
+    docs_s, terms_s, tf_s = keep_d[order], keep_w[order], keep_f[order]
+    ptr = np.searchsorted(terms_s, np.arange(n_terms + 1)).astype(np.uint32)
+    dlen = np.bincount(docs_s, weights=tf_s, minlength=n_new).astype(np.uint32)
+    avgdl = float(dlen.sum()) / n_new if n_new else 1.0
+    df = np.diff(ptr)
+    idf = np.log((n_new - df + 0.5) / (df + 0.5) + 1.0)
+    p = 1.0 / (1.0 + np.exp(-tf_s))
+    ent = np.zeros(n_terms, dtype=np.float64)
+    np.add.at(ent, terms_s, -p * np.log(p))
+    alpha = max(min(1.5, avgdl / 100.0), 0.5)
+    beta = 1.0 / math.log(1.0 + n_new)
+    norm1 = math.log(1.0 + (n_new - 0.5) / 1.5) + 1.0
+    big_idx = np.flatnonzero(tf_s > 255)
+    big_arr = np.stack([big_idx, tf_s[big_idx]], 1).astype(np.uint32) if len(big_idx) else np.zeros((0, 2), dtype=np.uint32)
+
+    return {
+        'bmx.ptr': ptr,
+        'bmx.doc': docs_s.astype(np.uint16),
+        'bmx.tf': np.where(tf_s > 255, 0, tf_s).astype(np.uint8),
+        'bmx.big': big_arr,
+        'bmx.len': dlen,
+        'bmx.idf': idf.astype(np.float64),
+        'bmx.ent': ent,
+        'bmx.const': np.asarray([avgdl, alpha, beta, norm1], dtype=np.float64),
+    }
+
+
+def build_leaf_attr(new_lv: dict) -> np.ndarray:
+    t0_arr, t1_arr, t4_arr = new_lv['texts'][0], new_lv['texts'][1], new_lv['texts'][4]
+    val2id = {a: {v: i for i, v in enumerate(ATTR_VALUES[a])} for a in ATTRS}
+    shifts, s = {}, 0
+    for a in ATTRS:
+        shifts[a] = s
+        s += max(1, (len(ATTR_VALUES[a]) - 1).bit_length())
+    assert s <= 32
+
+    packed = np.zeros(len(new_lv['leaves']), dtype=np.uint32)
+    for i, (c, lp) in enumerate(zip(new_lv['leaves'], new_lv['leaf_path'])):
+        raw = extract_leaf_attrs_v2(c, t0_arr[int(lp[0])], t1_arr[int(lp[1])], t4_arr[i])
+        v32 = 0
+        for a in ATTRS:
+            v32 |= val2id[a][raw[a]] << shifts[a]
+        packed[i] = v32
+    return packed
+
+
+def update_bundle(
+    src_dir: Path,
+    old_tree_path: Path,
+    new_tree_path: Path,
+    out_dir: Path,
+    strategy: str = 'blend',
+    wipe_leaves: set[str] | None = None,
+    overwrite: bool = True,
+) -> dict:
+    bman = json.loads((src_dir / 'zeiban.json').read_text(encoding='utf-8'))
+    raw_bin = (src_dir / bman['file']).read_bytes()
+    old_sec = {
+        k: np.frombuffer(raw_bin, s['dtype'], int(np.prod(s['shape'])), s['offset']).reshape(s['shape'])
+        for k, s in bman['sections'].items()
+    }
+    old_tr, _ = load_usitc_records(old_tree_path)
+    new_tr, new_recs = load_usitc_records(new_tree_path)
+    diff_obj = RD.diff(old_tr, new_tr)
+    new_lv = build_canonical_levels(new_tr, new_recs)
+
+    node4, node4_n, n4_stats = rebuild_node4(src_dir, bman, old_sec, new_lv, diff_obj, strategy=strategy, wipe_leaves=wipe_leaves)
+    bmx_secs = rebuild_bmx(src_dir, bman, old_sec, new_lv, diff_obj, wipe_leaves=wipe_leaves)
+
+    replace_keys = {
+        'node4', 'node4.n', 'leaf_path', 'leaves', 'label', 'duty', 'leaf_duty',
+        'bmx.ptr', 'bmx.doc', 'bmx.tf', 'bmx.big', 'bmx.len', 'bmx.idf', 'bmx.ent', 'bmx.const',
+        'leaf_attr',
+    }
+    S = {}
+    for k, arr in old_sec.items():
+        if k not in replace_keys:
+            S[k] = arr
+    S['node4'] = node4
+    S['node4.n'] = node4_n
+    S['leaf_path'] = new_lv['leaf_path']
+    S['leaves'] = np.frombuffer(''.join(new_lv['leaves']).encode('ascii'), np.uint8).reshape(-1, 10)
+    S['label'] = np.frombuffer(new_lv['label_bytes'], np.uint8)
+    S['duty'] = np.frombuffer(new_lv['duty_bytes'], np.uint8)
+    S['leaf_duty'] = new_lv['leaf_duty']
+    S.update(bmx_secs)
+    if 'leaf_attr' in old_sec or 'attrSchema' in bman:
+        S['leaf_attr'] = build_leaf_attr(new_lv)
+
+    if out_dir.exists() and overwrite:
+        shutil.rmtree(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for item in src_dir.iterdir():
+        if item.name in ('zeiban.bin', 'zeiban.json') or not item.is_file():
+            continue
+        dst = out_dir / item.name
+        try:
+            os.link(item, dst)
+        except OSError:
+            shutil.copy2(item, dst)
+
+    sec, at = {}, 0
+    h = hashlib.sha256()
+    with open(out_dir / 'zeiban.bin', 'wb') as f:
+        for name, a in S.items():
+            a = np.ascontiguousarray(a)
+            pad = -at % 64
+            if pad:
+                z = b'\0' * pad
+                f.write(z)
+                h.update(z)
+                at += pad
+            raw_b = a.tobytes()
+            sec[name] = {'offset': at, 'size': len(raw_b), 'dtype': a.dtype.name, 'shape': list(a.shape)}
+            f.write(raw_b)
+            h.update(raw_b)
+            at += len(raw_b)
+
+    man = {
+        **bman,
+        'htsRelease': new_lv['release'],
+        'bytes': at,
+        'sha256': h.hexdigest(),
+        'n_nodes': new_lv['n_nodes'],
+        'sections': sec,
+    }
+    (out_dir / 'zeiban.json').write_text(json.dumps(man, ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
+    return {
+        'old_release': old_tr.release,
+        'new_release': new_tr.release,
+        'diff_kind': 'A' if not (diff_obj['born'] or diff_obj['gone'] or diff_obj['text'] or diff_obj['path']) else 'B/C',
+        'born_leaves': len(diff_obj['born']),
+        'gone_leaves': len(diff_obj['gone']),
+        'strategy': strategy,
+        **n4_stats,
+        'n_nodes': new_lv['n_nodes'],
+        'bytes': at,
+    }
+
+
+def demo() -> None:
+    import tempfile
+    from tokenizers import Tokenizer, models, pre_tokenizers
+
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        src = td / 'src'
+        out = td / 'out'
+        src.mkdir()
+
+        # 合成トークナイザ
+        tk = Tokenizer(models.WordLevel({'[UNK]': 0, '▁cotton': 1, '▁plastic': 2, '▁crate': 3}, unk_token='[UNK]'))
+        tk.pre_tokenizer = pre_tokenizers.Metaspace()
+        tk.save(str(src / 'bmx-tokenizer.json'))
+
+        R = lambda code, text, indent, gen='5%': {'htsno': code, 'description': text, 'indent': indent, 'general': gen, 'special': 'Free', 'other': '30%'}
+        old_recs = [
+            R('0101', 'Live horses', 0),
+            R('0101.21.00', 'Purebred', 1, 'Free'),
+            R('0101.29.00', 'Other horses', 1, '4%'),
+            R('0101.29.00.10', 'Cotton harness', 2, '4%'),
+            R('0101.29.00.90', 'Other', 2, '4%'),
+        ]
+        new_recs = [
+            R('0101', 'Live horses', 0),
+            R('0101.21.00', 'Purebred', 1, 'Free'),
+            R('0101.29.00', 'Other horses', 1, '4%'),
+            R('0101.29.00.15', 'Cotton harness', 2, '4%'),      # 番号だけ替わった (inherited)
+            R('0101.29.00.90', 'Other', 2, '4%'),
+            R('0102', 'Live bovine animals', 0, 'Free'),         # 新設項・葉 (zeroshot across levels 1..4)
+            R('0102.10.00', 'Purebred bovine', 1, 'Free'),
+        ]
+        (td / 'old.json').write_text(json.dumps({'release': 'SYN1', 'records': old_recs}), encoding='utf-8')
+        (td / 'new.json').write_text(json.dumps({'release': 'SYN2', 'records': new_recs}), encoding='utf-8')
+
+        old_tr, _ = load_usitc_records(td / 'old.json')
+        lv0 = build_canonical_levels(old_tr, old_recs)
+        total0 = sum(lv0['n_nodes'])
+        rng = np.random.default_rng(1)
+        q0 = rng.integers(-7, 8, size=(total0, 256), dtype=np.int8)
+        n4, n4n = pack_node4(q0)
+        secs_in = {
+            'node4': n4,
+            'node4.n': n4n,
+            'leaf_path': lv0['leaf_path'],
+            'leaves': np.frombuffer(''.join(lv0['leaves']).encode('ascii'), np.uint8).reshape(-1, 10),
+            'label': np.frombuffer(lv0['label_bytes'], np.uint8),
+            'duty': np.frombuffer(lv0['duty_bytes'], np.uint8),
+            'leaf_duty': lv0['leaf_duty'],
+            'tok.term': np.array([NONE, 0, 1, 2], dtype=np.uint16),
+            'bmx.ptr': np.array([0, 1, 2, 2], dtype=np.uint32),
+            'bmx.doc': np.array([1, 2], dtype=np.uint16),
+            'bmx.tf': np.array([1, 1], dtype=np.uint8),
+            'bmx.big': np.zeros((0, 2), dtype=np.uint32),
+            'bmx.len': np.array([0, 1, 1], dtype=np.uint32),
+            'bmx.idf': np.array([1.0, 1.0, 1.0], dtype=np.float64),
+            'bmx.ent': np.array([0.5, 0.5, 0.0], dtype=np.float64),
+            'bmx.const': np.array([1.0, 0.5, 0.7, 2.0], dtype=np.float64),
+            'leaf_attr': build_leaf_attr(lv0),
+        }
+        sec_meta, at = {}, 0
+        with open(src / 'zeiban.bin', 'wb') as f:
+            for k, a in secs_in.items():
+                a = np.ascontiguousarray(a)
+                pad = -at % 64
+                f.write(b'\0' * pad); at += pad
+                raw_b = a.tobytes()
+                sec_meta[k] = {'offset': at, 'size': len(raw_b), 'dtype': a.dtype.name, 'shape': list(a.shape)}
+                f.write(raw_b); at += len(raw_b)
+        bman = {
+            'htsRelease': 'SYN1', 'file': 'zeiban.bin', 'bytes': at, 'n_nodes': lv0['n_nodes'],
+            'enc': {'bmx_tokenizer': 'bmx-tokenizer.json'}, 'sections': sec_meta,
+        }
+        (src / 'zeiban.json').write_text(json.dumps(bman), encoding='utf-8')
+
+        stats = update_bundle(src, td / 'old.json', td / 'new.json', out, strategy='parent')
+        assert stats['new_release'] == 'SYN2' and stats['zeroshot_nodes'] == 4 and stats['n_nodes'][4] == 4, stats
+        nman = json.loads((out / 'zeiban.json').read_text(encoding='utf-8'))
+        nbin = (out / 'zeiban.bin').read_bytes()
+        assert len(nbin) == nman['bytes']
+        ls = nman['sections']['leaves']
+        new_leaves = [nbin[ls['offset'] + i * 10:ls['offset'] + (i + 1) * 10].decode('ascii') for i in range(4)]
+        assert '0101290015' in new_leaves and '0102100000' in new_leaves
+    print('demo ok')
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description='zeiban HTS 改訂自動追従（再学習なしノードベクトル & BMX 更新）')
+    sub = ap.add_subparsers(dest='cmd', required=True)
+    sub.add_parser('demo')
+    up = sub.add_parser('update')
+    up.add_argument('src_bundle', type=Path)
+    up.add_argument('old_tree', type=Path)
+    up.add_argument('new_tree', type=Path)
+    up.add_argument('out_dir', type=Path)
+    up.add_argument('--strategy', choices=('parent', 'encoder', 'blend'), default='blend')
+    args = ap.parse_args()
+    if args.cmd == 'demo':
+        return demo()
+    res = update_bundle(args.src_bundle, args.old_tree, args.new_tree, args.out_dir, strategy=args.strategy)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
+if __name__ == '__main__':
+    main()

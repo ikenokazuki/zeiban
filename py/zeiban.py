@@ -157,6 +157,108 @@ def g6_state(sec, enc_meta):
     return state
 
 
+def entropy(probs):
+    """自然対数エントロピー（Rust の entropy と同一計算）。"""
+    return -sum(float(p) * math.log(float(p)) for p in probs if p > 1e-12)
+
+
+def diff_labels(seqs):
+    """共通する親階層を除いた差分ラベルを返す。"""
+    if not seqs:
+        return []
+    if len(seqs) == 1:
+        return [' > '.join(seqs[0])]
+    min_l = min(len(s) for s in seqs)
+    lcp = 0
+    while lcp < min_l and len({s[lcp] for s in seqs}) == 1:
+        lcp += 1
+    return [' > '.join(s[lcp:]) if lcp < len(s) else (s[-1] if s else '') for s in seqs]
+
+
+def apply_leaf_attr_filters(score, leaf_attr, schema, temp, filters, attr_mode='wsoft'):
+    """全葉の対数スコア配列へ wsoft/soft/hard 属性フィルタを適用する。"""
+    if not filters or leaf_attr is None or len(leaf_attr) != len(score):
+        return score
+    alpha = float(schema.get('alpha', 0.35))
+    pen = np.float32(temp * math.log(alpha)) if attr_mode == 'wsoft' and alpha > 0 else np.float32(0.0)
+    out = score.copy()
+    for a_idx, accepted in filters:
+        d = schema['attrs'][a_idx]
+        mask = (1 << int(d['bits'])) - 1
+        vals = (leaf_attr >> int(d['shift'])) & mask
+        alive = out > -np.inf
+        exact = np.isin(vals, accepted)
+        if attr_mode == 'hard':
+            keep = exact
+        else:
+            unsp = vals == int(d['unspec'])
+            keep = exact | unsp
+        if not (alive & keep).any():
+            continue
+        out[alive & ~keep] = np.float32(-np.inf)
+        if attr_mode != 'hard' and pen != 0.0:
+            upd = alive & ~exact & (vals == int(d['unspec']))
+            out[upd] = out[upd] + pen
+    return out
+
+
+def pick_best_ig(pool_idxs, pw, leaf_attr, schema, asked, attr_mode='wsoft'):
+    """情報利得（IG）最大の属性を 1 つ選ぶ（最大 maxOptions 択・超過分はその他）。"""
+    h_pool = entropy(pw)
+    if h_pool <= 1e-6 or len(pool_idxs) <= 1 or leaf_attr is None:
+        return None
+    alpha = float(schema.get('alpha', 0.35))
+    ig_min = float(schema.get('igMin', 0.10))
+    max_opt = int(schema.get('maxOptions', 6))
+    best = None
+    for a_idx, d in enumerate(schema['attrs']):
+        if a_idx in asked:
+            continue
+        n_vals = len(d['values'])
+        vals = (leaf_attr[pool_idxs] >> int(d['shift'])) & ((1 << int(d['bits'])) - 1)
+        by_val = [[] for _ in range(n_vals)]
+        mass_by_val = [0.0] * n_vals
+        for pos, (v, q) in enumerate(zip(vals, pw)):
+            vi = int(v)
+            if vi < n_vals:
+                by_val[vi].append(pos)
+                mass_by_val[vi] += float(q)
+        unspec = int(d['unspec'])
+        exp_vals = sorted([v for v in range(n_vals) if v != unspec and by_val[v]], key=lambda v: (-mass_by_val[v], v))
+        if len(exp_vals) < 2:
+            continue
+        if len(exp_vals) > max_opt:
+            split_at = max(max_opt - 1, 0)
+            shown, other = exp_vals[:split_at], exp_vals[split_at:]
+        else:
+            shown, other = exp_vals, []
+        unspec_pos = by_val[unspec]
+        p_unspec = mass_by_val[unspec]
+        exp_ent = p_unspec * h_pool
+
+        def eval_group(v_list, m_v):
+            if m_v <= 1e-12:
+                return 0.0
+            sub = [float(pw[pos]) for v in v_list for pos in by_val[v]]
+            if attr_mode == 'soft':
+                sub.extend(float(pw[pos]) for pos in unspec_pos)
+            elif attr_mode == 'wsoft':
+                sub.extend(float(pw[pos]) * alpha for pos in unspec_pos)
+            s = sum(sub)
+            if s <= 0.0:
+                return 0.0
+            return m_v * entropy([x / s for x in sub])
+
+        for v in shown:
+            exp_ent += eval_group([v], mass_by_val[v])
+        if other:
+            exp_ent += eval_group(other, sum(mass_by_val[v] for v in other))
+        ig = h_pool - exp_ent
+        if ig >= ig_min and (best is None or ig > best['ig']):
+            best = {'attr_idx': a_idx, 'ig': float(ig), 'shown': shown, 'other': other, 'mass': mass_by_val}
+    return best
+
+
 class Zeiban:
     def __init__(self, bundle, encoder=None):
         """bundle: zeiban.bin と zeiban.json のあるフォルダ。encoder: transformers で読むエンコーダのフォルダ
@@ -216,6 +318,12 @@ class Zeiban:
         self.labels = bytes(sec('label')).decode('utf-8').split('\n')
         self.duty = [dict(zip(('general', 'special', 'other'), (line.split('\t') + ['', '', ''])[:3])) for line in bytes(sec('duty')).decode('utf-8').split('\n')]
         self.leaf_duty = sec('leaf_duty')
+        self.attr_schema = man.get('attrSchema')
+        self.leaf_attr = sec('leaf_attr').astype(np.uint32) if 'leaf_attr' in man['sections'] else None
+        if (self.leaf_attr is None) != (self.attr_schema is None):
+            raise ValueError('leaf_attr 区画と attrSchema の片方だけが在る')
+        if self.leaf_attr is not None and len(self.leaf_attr) != self.n_nodes[4]:
+            raise ValueError('leaf_attr の数が葉の数と合わない')
         self.term = sec('tok.term')
         self.ptr, self.doc, self.dlen = sec('bmx.ptr').astype(np.int64), sec('bmx.doc').astype(np.int64), sec('bmx.len').astype(np.float64)
         self.tf = sec('bmx.tf').astype(np.float64)                                    # 回数。0 は bmx.big（位置, 回数）にある
@@ -246,7 +354,7 @@ class Zeiban:
         o = np.lexsort((hit, -s))[:self.man['k']]
         return hit[o], (s[o] / (m * self.norm1)).astype(np.float32)
 
-    def predict(self, text, lex, k=5, prefix='', full=False):
+    def predict(self, text, lex, k=5, prefix='', full=False, attr_filters=(), attr_mode='wsoft'):
         """→ 上位 k 件の (葉の番号, 葉の点, 読んだ層)。full なら、4 つ目に (葉の点の全部, prefix の中の葉の番号) を足す（質問の候補を、枝の中から取り直すのに使う）。葉の点 = 5 段の log softmax(scale × cos + λ × BMX) を、道筋に沿って足したもの。
         日本語の入力（is_ja）は、2 つ目の層のある一式では、その層で読む。"""
         r = self.ja if self.ja is not None and is_ja(lex, self.ja_share) else self.base
@@ -266,11 +374,15 @@ class Zeiban:
             np.maximum.at(bm, self.leaf_path[leaf, t], val)                           # 節の BMX の点は、その下の葉の点の最大
             s = (r['scale'][t] * ((self.node[at:at + n] @ q[t]) * self.node_s[at:at + n]) + r['lam'][t] * bm).astype(np.float64)
             score += (s - (s.max() + math.log(np.exp(s - s.max()).sum()))).astype(np.float32)[self.leaf_path[:, t]]
-        idx = np.flatnonzero(np.char.startswith(self.codes, prefix)) if prefix else np.arange(self.n_nodes[4])
+        if prefix:
+            score[~np.char.startswith(self.codes, prefix)] = np.float32(-np.inf)
+        if attr_filters and self.attr_schema is not None:
+            score = apply_leaf_attr_filters(score, self.leaf_attr, self.attr_schema, self.man['temp'], attr_filters, attr_mode)
+        idx = np.flatnonzero(score > -np.inf) if (prefix or attr_filters) else np.arange(self.n_nodes[4])
         top = idx[np.lexsort((idx, -score[idx]))[:k]]
         return (top, score[top], r, (score, idx)) if full else (top, score[top], r)
 
-    def respond(self, top, score, fixed=0, reader=None, wide=None, full=None, confirm=False):
+    def respond(self, top, score, fixed=0, reader=None, wide=None, full=None, confirm=False, guided=None, attr_mode='wsoft', asked_attrs=()):
         """上位の候補 → 応答。fixed は、呼び手がもう答えた段の数（prefix の桁 ÷ 2）。reader は predict の返す「読んだ層」（確度の係数を持つ。無ければ、もとの層）。
         wide は、質問を作る広い候補の (葉の番号, 葉の点)（top を頭に含む、点の高い順の QN 葉。無ければ top と同じ）。full は predict の返す (葉の点の全部, prefix の中の葉の番号)。"""
         reader = reader or self.base
@@ -299,6 +411,95 @@ class Zeiban:
         out['dutyRate'] = duty(first)
         out['alternates'] = [{'code': code(i), 'description': desc(i), 'probabilityMass': float(q), 'dutyRate': duty(i)} for i, q in zip(top[1:], p[1:])]
         out['questions'] = []
+        if guided is None:
+            guided = self.attr_schema is not None
+        if guided and self.attr_schema is not None:
+            schema = self.attr_schema
+            wt, ws = (np.asarray(wide[0]), np.asarray(wide[1])) if wide is not None else (np.asarray(top), np.asarray(score))
+            pool_n = min(len(wt), int(schema.get('poolSize', 50)))
+            wt, ws = wt[:pool_n], ws[:pool_n]
+            pw = np.exp((ws.astype(np.float64) - best) / man['temp'])
+            pw /= pw.sum()
+
+            emitted = False
+            if fixed == 0 and not asked_attrs and len(wt) > 1:
+                best_attr = pick_best_ig(wt, pw, self.leaf_attr, schema, asked_attrs, attr_mode)
+                if best_attr is not None:
+                    d = schema['attrs'][best_attr['attr_idx']]
+                    options = []
+                    for vid in best_attr['shown']:
+                        v = d['values'][vid]
+                        options.append({'value': v['id'], 'label': v['label'], 'labelJa': v['labelJa'], 'probabilityMass': float(best_attr['mass'][vid])})
+                    if best_attr['other']:
+                        options.append({
+                            'value': [d['values'][vid]['id'] for vid in best_attr['other']],
+                            'isOther': True,
+                            'label': 'Other',
+                            'labelJa': 'その他',
+                            'probabilityMass': float(sum(best_attr['mass'][vid] for vid in best_attr['other'])),
+                        })
+                    c = conf[4] if conf else float(pw[0])
+                    out['questions'].append({
+                        'kind': 'attribute',
+                        'attr': d['name'],
+                        'prompt': d['prompt'],
+                        'promptJa': d['promptJa'],
+                        'informationGain': best_attr['ig'],
+                        'ask': c < man['tau'],
+                        'confidence': c,
+                        'options': options,
+                    })
+                    emitted = True
+
+            shortlist = int(schema.get('shortlist', 5))
+            if not emitted and fixed < 3:
+                reps, by6 = [], {}
+                for i, q in zip(wt, pw):
+                    c6 = code(int(i))[:6]
+                    if c6 in by6:
+                        by6[c6][2] += float(q)
+                    elif len(reps) < shortlist:
+                        rec = [c6, int(i), float(q)]
+                        by6[c6] = rec
+                        reps.append(rec)
+                if len(reps) > 1:
+                    seqs = [[x for x in (label(lf, t) for t in range(3)) if x] for _, lf, _ in reps]
+                    diffs = diff_labels(seqs)
+                    c = conf[2] if conf else reps[0][2]
+                    ask = (conf[2] < man['tau'] or conf[4] < man['tau']) if conf else (reps[0][2] < man['tau'])
+                    out['questions'].append({
+                        'kind': 'heading6',
+                        'digits': 6,
+                        'prompt': 'Which 6-digit product category best matches?',
+                        'promptJa': '最も近い製品区分（6桁）はどれですか？',
+                        'ask': ask,
+                        'confidence': c,
+                        'options': [{'prefix': c6, 'label': label(lf, 2), 'diffLabel': diff, 'code': code(lf), 'probabilityMass': q, 'dutyRate': duty(lf)}
+                                    for (c6, lf, q), diff in zip(reps, diffs)],
+                    })
+                    emitted = True
+
+            if not emitted and fixed < 5:
+                leaves5 = wt[:shortlist]
+                if len(leaves5) > 1:
+                    seqs = [[x for x in (label(int(lf), t) for t in range(LEVELS)) if x] for lf in leaves5]
+                    diffs = diff_labels(seqs)
+                    c = conf[4] if conf else float(pw[0])
+                    out['questions'].append({
+                        'kind': 'leaf10',
+                        'digits': 10,
+                        'prompt': 'Which specific 10-digit item description matches?',
+                        'promptJa': '最も近い詳細な品目（10桁）はどれですか？',
+                        'ask': c < man['tau'],
+                        'confidence': c,
+                        'options': [{'prefix': code(int(lf)), 'label': label(int(lf), 4), 'diffLabel': diff, 'code': code(int(lf)), 'probabilityMass': float(q), 'dutyRate': duty(int(lf))}
+                                    for lf, q, diff in zip(leaves5, pw, diffs)],
+                    })
+
+            if reader is self.ja:
+                out['reader'] = 'ja'
+            return out
+
         # 質問: 確度が tau より低い最初の段 t0 を聞く（自信のある段は飛ばす）。候補は、1 位と t0 の上まで同じ葉のうち、点の高い QN 葉。その候補の頭の桁が分かれる最初の段が質問になる。
         # どの段も確度が tau 以上のとき（と、合わせ込みの無い一式）は、広い候補（上位 QN 葉）が分かれる最初の段。確率は、候補の中での割合
         wtop, wscore = wide if wide is not None else (top, score)
@@ -333,13 +534,69 @@ class Zeiban:
         return out
 
     def classify(self, item, k=5):
-        """入力の 1 件（name・material・categories・description・prefix）→ 応答。"""
+        """入力の 1 件（name・material・categories・description・prefix・attrs・questionMode・attrMode）→ 応答。"""
         prefix = item.get('prefix') or ''
         if not (isinstance(prefix, str) and (prefix == '' or prefix.isascii() and prefix.isdigit() and len(prefix) in (2, 4, 6, 8, 10))):
             raise ValueError('prefix は 2・4・6・8・10 桁の数字')
+        attr_mode = item.get('attrMode')
+        if attr_mode is None:
+            attr_mode = 'wsoft'
+        elif attr_mode not in ('wsoft', 'soft', 'hard'):
+            raise ValueError(f'不明な attrMode: {attr_mode}')
+        q_mode = item.get('questionMode')
+        if q_mode is None or q_mode == 'guided':
+            guided = self.attr_schema is not None
+        elif q_mode == 'prefix':
+            guided = False
+        else:
+            raise ValueError(f'不明な questionMode: {q_mode}')
+
+        asked_attrs, attr_filters = [], []
+        av = item.get('attrs')
+        if av is not None:
+            if not isinstance(av, dict):
+                raise ValueError('attrs は JSON オブジェクトである必要がある')
+            if av:
+                if self.attr_schema is None:
+                    raise ValueError('この一式には属性表がない')
+                by_name = {d['name']: (i, d) for i, d in enumerate(self.attr_schema['attrs'])}
+                for ak, val in av.items():
+                    if ak not in by_name:
+                        raise ValueError(f'不明な属性: {ak}')
+                    a_idx, d = by_name[ak]
+                    asked_attrs.append(a_idx)
+                    id2vid = {u['id']: idx for idx, u in enumerate(d['values'])}
+                    unspec = int(d['unspec'])
+                    if val is None:
+                        continue
+                    if isinstance(val, str):
+                        if val and val != 'skip':
+                            if val not in id2vid:
+                                raise ValueError(f'不明な属性値: {ak}={val}')
+                            if id2vid[val] != unspec:
+                                attr_filters.append((a_idx, [id2vid[val]]))
+                    elif isinstance(val, list):
+                        vids = []
+                        for s in val:
+                            if not isinstance(s, str):
+                                raise ValueError(f'attrs の値が不正: {ak}')
+                            if not s or s == 'skip':
+                                continue
+                            if s not in id2vid:
+                                raise ValueError(f'不明な属性値: {ak}={s}')
+                            vid = id2vid[s]
+                            if vid != unspec and vid not in vids:
+                                vids.append(vid)
+                        if vids:
+                            attr_filters.append((a_idx, vids))
+                    else:
+                        raise ValueError(f'attrs の値が不正: {ak}')
+                attr_filters.sort(key=lambda x: x[0])
+
         text, lex = build(item)
-        top, score, reader, full = self.predict(text, lex, max(k, QN), prefix, full=True)   # 質問を作るために、応答に出す k 件より広く取る
-        return self.respond(top[:k], score[:k], len(prefix) // 2, reader, (top, score), full, item.get('confirm') is True)
+        pool_size = max(QN, int(self.attr_schema.get('poolSize', 50))) if (guided and self.attr_schema is not None) else QN
+        top, score, reader, full = self.predict(text, lex, max(k, pool_size), prefix, full=True, attr_filters=attr_filters, attr_mode=attr_mode)
+        return self.respond(top[:k], score[:k], len(prefix) // 2, reader, (top, score), full, item.get('confirm') is True, guided=guided, attr_mode=attr_mode, asked_attrs=asked_attrs)
 
 
 def demo():
@@ -361,6 +618,30 @@ def demo():
     u2b = ((c2b.reshape(2, 16, 12).transpose(0, 2, 1) + 3) >> 1).astype(np.uint8)
     p2b = np.stack([u2b[:, :, 4 * s] | (u2b[:, :, 4 * s + 1] << 2) | (u2b[:, :, 4 * s + 2] << 4) | (u2b[:, :, 4 * s + 3] << 6) for s in range(4)], axis=2)
     assert np.array_equal(unpack2_lin(p2b), c2b)
+    # 属性質問エンジン・差分ラベル・wsoft 全葉フィルタの整合
+    assert diff_labels([['Ch1', 'Sub', 'Cotton'], ['Ch1', 'Sub', 'Polyester']]) == ['Cotton', 'Polyester']
+    assert diff_labels([['Ch1', 'Sub'], ['Ch1', 'Sub']]) == ['Sub', 'Sub']
+    assert abs(entropy([0.5, 0.5]) - math.log(2.0)) < 1e-12
+    demo_schema = {
+        'alpha': 0.35, 'igMin': 0.10, 'maxOptions': 6, 'shortlist': 5, 'poolSize': 50,
+        'attrs': [
+            {'name': 'material', 'shift': 0, 'bits': 4, 'unspec': 8, 'prompt': 'mat', 'promptJa': 'mat',
+             'values': [{'id': f'm{i}', 'label': f'm{i}', 'labelJa': f'm{i}'} for i in range(8)] + [{'id': 'unspecified', 'label': 'u', 'labelJa': 'u'}]},
+            {'name': 'role', 'shift': 4, 'bits': 2, 'unspec': 2, 'prompt': 'role', 'promptJa': 'role',
+             'values': [{'id': 'complete', 'label': 'c', 'labelJa': 'c'}, {'id': 'parts', 'label': 'p', 'labelJa': 'p'}, {'id': 'unspecified', 'label': 'u', 'labelJa': 'u'}]},
+        ],
+    }
+    la = np.array([0, 1, 8 | (1 << 4), 2 | (1 << 4)], np.uint32)
+    sc0 = np.array([0.0, -1.0, -0.5, -2.0], np.float32)
+    fw = apply_leaf_attr_filters(sc0, la, demo_schema, 2.0, [(0, [0])], 'wsoft')
+    assert abs(float(fw[0]) - 0.0) < 1e-6 and fw[1] == -np.inf and abs(float(fw[2]) - (-0.5 + 2.0 * math.log(0.35))) < 1e-5
+    fh = apply_leaf_attr_filters(sc0, la, demo_schema, 2.0, [(0, [5])], 'hard')
+    assert np.isfinite(fh).all()
+    la8 = np.arange(8, dtype=np.uint32)
+    pool8 = np.arange(8, dtype=np.int64)
+    w8 = np.exp(-(np.arange(8, dtype=np.float64) * 0.2) / 2.0)
+    bi = pick_best_ig(pool8, w8 / w8.sum(), la8, demo_schema, [], 'wsoft')
+    assert bi is not None and bi['attr_idx'] == 0 and len(bi['shown']) == 5 and len(bi['other']) == 3
     print('demo ok')
 
 

@@ -83,3 +83,20 @@ assets, contain the following third-party material.
 
 Part of the training data was written or labelled with large language models
 (Anthropic Claude Haiku 5.5 and Google Gemini Decision 1).
+
+From v0.5.0:
+- The main bundle (`zeiban.bin`) additionally includes a bit-packed leaf
+  attribute index (`leaf_attr`, 79,724 bytes) derived from the U.S.
+  International Trade Commission Harmonized Tariff Schedule (USITC
+  2026HTSRev22, work of the United States Government).
+
+- An optional companion SQLite FTS5 reference database (`zeiban-ref.sqlite` and
+  `NOTICE.ref-pack.txt`) is distributed separately as an optional release asset.
+  It contains:
+  1. USITC Harmonized Tariff Schedule Legal Notes (`2026HTSRev22`, section and
+     chapter notes; work of the United States Government, Public Domain).
+  2. Precedent rulings derived strictly from the non-reserved training split
+     (dated before 2025-10-01, 38,828 rows) of `fklc/cbp-rulings-past-2012`
+     (https://huggingface.co/datasets/fklc/cbp-rulings-past-2012), redistributed
+     under the MIT License (Copyright (c) 2026 Fatih Kilic; full license text
+     is included in `NOTICE.ref-pack.txt`).

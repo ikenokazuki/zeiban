@@ -136,6 +136,10 @@ macro_rules! kernels {
                 // SAFETY: avx_on は CPU に AVX2 と FMA があるときだけ真
                 return unsafe { avx::$f($($a),*) };
             }
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            // SAFETY: simd128 命令セット有効時のみコンパイルされる
+            return unsafe { wasm_simd::$f($($a),*) };
+            #[allow(unreachable_code)]
             portable::$f($($a),*)
         }
     )*};
@@ -490,6 +494,437 @@ mod portable {
                 }
             }
             *o = hsum([s[0] + s[8], s[1] + s[9], s[2] + s[10], s[3] + s[11], s[4] + s[12], s[5] + s[13], s[6] + s[14], s[7] + s[15]]);
+        }
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod wasm_simd {
+    use super::{QuantX, EPS, HEADS, KGRP, P2, P2K, P4, P4K};
+    use core::arch::wasm32::*;
+
+    #[inline]
+    unsafe fn hsum_f32x4(v: v128) -> f32 {
+        let hi = i32x4_shuffle::<2, 3, 2, 3>(v, v);
+        let s = f32x4_add(v, hi);
+        let lo = i32x4_shuffle::<1, 1, 1, 1>(s, s);
+        f32x4_extract_lane::<0>(f32x4_add(s, lo))
+    }
+
+    #[inline]
+    unsafe fn hsum4_i32x4(a0: v128, a1: v128, a2: v128, a3: v128) -> v128 {
+        let p01 = i32x4_add(u32x4_shuffle::<0, 1, 4, 5>(a0, a1), u32x4_shuffle::<2, 3, 6, 7>(a0, a1));
+        let p23 = i32x4_add(u32x4_shuffle::<0, 1, 4, 5>(a2, a3), u32x4_shuffle::<2, 3, 6, 7>(a2, a3));
+        i32x4_add(u32x4_shuffle::<0, 2, 4, 6>(p01, p23), u32x4_shuffle::<1, 3, 5, 7>(p01, p23))
+    }
+
+    #[inline]
+    unsafe fn dot_ptr(a: *const f32, b: *const f32, n: usize) -> f32 {
+        let (mut s0, mut s1) = (f32x4_splat(0.0), f32x4_splat(0.0));
+        let mut j = 0usize;
+        while j + 8 <= n {
+            s0 = f32x4_add(s0, f32x4_mul(v128_load(a.add(j) as *const v128), v128_load(b.add(j) as *const v128)));
+            s1 = f32x4_add(s1, f32x4_mul(v128_load(a.add(j + 4) as *const v128), v128_load(b.add(j + 4) as *const v128)));
+            j += 8;
+        }
+        while j + 4 <= n {
+            s0 = f32x4_add(s0, f32x4_mul(v128_load(a.add(j) as *const v128), v128_load(b.add(j) as *const v128)));
+            j += 4;
+        }
+        let mut sum = hsum_f32x4(f32x4_add(s0, s1));
+        while j < n {
+            sum += *a.add(j) * *b.add(j);
+            j += 1;
+        }
+        sum
+    }
+
+    pub unsafe fn quantize_x_k64(x: &[f32], n: usize, inp: usize) -> QuantX {
+        assert!(x.len() == n * inp && inp % KGRP == 0);
+        let groups = inp / KGRP;
+        let mut q = vec![0i8; n * inp];
+        let mut scale = vec![0f32; n * groups];
+        let mut sum = vec![0i32; n * groups];
+        let lim_pos = f32x4_splat(127.0);
+        let lim_neg = f32x4_splat(-127.0);
+        let xp = x.as_ptr();
+        let qp = q.as_mut_ptr();
+        for r in 0..n {
+            for g in 0..groups {
+                let src = xp.add(r * inp + g * KGRP);
+                let dst = qp.add(r * inp + g * KGRP);
+                let mut mx0 = f32x4_splat(0.0);
+                let mut mx1 = f32x4_splat(0.0);
+                for j in (0..KGRP).step_by(8) {
+                    mx0 = f32x4_pmax(mx0, f32x4_abs(v128_load(src.add(j) as *const v128)));
+                    mx1 = f32x4_pmax(mx1, f32x4_abs(v128_load(src.add(j + 4) as *const v128)));
+                }
+                let mx = f32x4_pmax(mx0, mx1);
+                let amax = f32x4_extract_lane::<0>(mx)
+                    .max(f32x4_extract_lane::<1>(mx))
+                    .max(f32x4_extract_lane::<2>(mx))
+                    .max(f32x4_extract_lane::<3>(mx));
+                let sc = (amax / 127.0).max(1e-12);
+                let vinv = f32x4_splat(1.0 / sc);
+                let mut acc_i = i32x4_splat(0);
+                for c in (0..KGRP).step_by(16) {
+                    let q0 = i32x4_trunc_sat_f32x4(f32x4_pmin(lim_pos, f32x4_pmax(lim_neg, f32x4_nearest(f32x4_mul(v128_load(src.add(c) as *const v128), vinv)))));
+                    let q1 = i32x4_trunc_sat_f32x4(f32x4_pmin(lim_pos, f32x4_pmax(lim_neg, f32x4_nearest(f32x4_mul(v128_load(src.add(c + 4) as *const v128), vinv)))));
+                    let q2 = i32x4_trunc_sat_f32x4(f32x4_pmin(lim_pos, f32x4_pmax(lim_neg, f32x4_nearest(f32x4_mul(v128_load(src.add(c + 8) as *const v128), vinv)))));
+                    let q3 = i32x4_trunc_sat_f32x4(f32x4_pmin(lim_pos, f32x4_pmax(lim_neg, f32x4_nearest(f32x4_mul(v128_load(src.add(c + 12) as *const v128), vinv)))));
+                    acc_i = i32x4_add(acc_i, i32x4_add(i32x4_add(q0, q1), i32x4_add(q2, q3)));
+                    let p01 = i16x8_narrow_i32x4(q0, q1);
+                    let p23 = i16x8_narrow_i32x4(q2, q3);
+                    v128_store(dst.add(c) as *mut v128, i8x16_narrow_i16x8(p01, p23));
+                }
+                let s = i32x4_extract_lane::<0>(acc_i) + i32x4_extract_lane::<1>(acc_i) + i32x4_extract_lane::<2>(acc_i) + i32x4_extract_lane::<3>(acc_i);
+                scale[r * groups + g] = sc;
+                sum[r * groups + g] = s;
+            }
+        }
+        QuantX { n, inp, groups, q, scale, sum }
+    }
+
+    #[inline]
+    unsafe fn dot_u8_k64_c4<const MULT: i32, const OFF: i32>(
+        u_buf: *const u8,
+        x: &QuantX,
+        r0: usize,
+        r1: usize,
+        s4: *const f32,
+        yp: *mut f32,
+        rows: usize,
+        c: usize,
+    ) {
+        let (inp, groups) = (x.inp, x.groups);
+        let xp = x.q.as_ptr();
+        let scp = x.scale.as_ptr();
+        let smp = x.sum.as_ptr();
+        let sv = v128_load(s4 as *const v128);
+
+        let mut r = r0;
+        while r + 2 <= r1 {
+            let mut f0 = f32x4_splat(0.0);
+            let mut f1 = f32x4_splat(0.0);
+            for g in 0..groups {
+                let x0p = xp.add(r * inp + g * KGRP);
+                let x1p = xp.add((r + 1) * inp + g * KGRP);
+                let mut d0 = [i32x4_splat(0); 4];
+                let mut d1 = [i32x4_splat(0); 4];
+                for s in (0..KGRP).step_by(16) {
+                    let x0v = v128_load(x0p.add(s) as *const v128);
+                    let x1v = v128_load(x1p.add(s) as *const v128);
+                    let x0_lo = i16x8_extend_low_i8x16(x0v);
+                    let x0_hi = i16x8_extend_high_i8x16(x0v);
+                    let x1_lo = i16x8_extend_low_i8x16(x1v);
+                    let x1_hi = i16x8_extend_high_i8x16(x1v);
+                    for k in 0..4 {
+                        let uv = v128_load(u_buf.add(k * inp + g * KGRP + s) as *const v128);
+                        let u_lo = u16x8_extend_low_u8x16(uv);
+                        let u_hi = u16x8_extend_high_u8x16(uv);
+                        d0[k] = i32x4_add(d0[k], i32x4_add(i32x4_dot_i16x8(u_lo, x0_lo), i32x4_dot_i16x8(u_hi, x0_hi)));
+                        d1[k] = i32x4_add(d1[k], i32x4_add(i32x4_dot_i16x8(u_lo, x1_lo), i32x4_dot_i16x8(u_hi, x1_hi)));
+                    }
+                }
+                let dots0 = hsum4_i32x4(d0[0], d0[1], d0[2], d0[3]);
+                let dots1 = hsum4_i32x4(d1[0], d1[1], d1[2], d1[3]);
+                let (dots0_m, dots1_m) = if MULT == 2 { (i32x4_shl(dots0, 1), i32x4_shl(dots1, 1)) } else { (dots0, dots1) };
+                let gi0 = r * groups + g;
+                let gi1 = (r + 1) * groups + g;
+                let adj0 = i32x4_sub(dots0_m, i32x4_splat(OFF * *smp.add(gi0)));
+                let adj1 = i32x4_sub(dots1_m, i32x4_splat(OFF * *smp.add(gi1)));
+                f0 = f32x4_add(f0, f32x4_mul(f32x4_convert_i32x4(adj0), f32x4_splat(*scp.add(gi0))));
+                f1 = f32x4_add(f1, f32x4_mul(f32x4_convert_i32x4(adj1), f32x4_splat(*scp.add(gi1))));
+            }
+            let y0 = yp.add(r * rows + c) as *mut v128;
+            let y1 = yp.add((r + 1) * rows + c) as *mut v128;
+            v128_store(y0, f32x4_add(v128_load(y0), f32x4_mul(f0, sv)));
+            v128_store(y1, f32x4_add(v128_load(y1), f32x4_mul(f1, sv)));
+            r += 2;
+        }
+        while r < r1 {
+            let mut f0 = f32x4_splat(0.0);
+            for g in 0..groups {
+                let x0p = xp.add(r * inp + g * KGRP);
+                let mut d0 = [i32x4_splat(0); 4];
+                for s in (0..KGRP).step_by(16) {
+                    let x0v = v128_load(x0p.add(s) as *const v128);
+                    let x0_lo = i16x8_extend_low_i8x16(x0v);
+                    let x0_hi = i16x8_extend_high_i8x16(x0v);
+                    for k in 0..4 {
+                        let uv = v128_load(u_buf.add(k * inp + g * KGRP + s) as *const v128);
+                        d0[k] = i32x4_add(d0[k], i32x4_add(i32x4_dot_i16x8(u16x8_extend_low_u8x16(uv), x0_lo), i32x4_dot_i16x8(u16x8_extend_high_u8x16(uv), x0_hi)));
+                    }
+                }
+                let dots0 = hsum4_i32x4(d0[0], d0[1], d0[2], d0[3]);
+                let dots0_m = if MULT == 2 { i32x4_shl(dots0, 1) } else { dots0 };
+                let gi0 = r * groups + g;
+                let adj0 = i32x4_sub(dots0_m, i32x4_splat(OFF * *smp.add(gi0)));
+                f0 = f32x4_add(f0, f32x4_mul(f32x4_convert_i32x4(adj0), f32x4_splat(*scp.add(gi0))));
+            }
+            let y0 = yp.add(r * rows + c) as *mut v128;
+            v128_store(y0, f32x4_add(v128_load(y0), f32x4_mul(f0, sv)));
+            r += 1;
+        }
+    }
+
+    pub unsafe fn linear2_q8(p: &P2K, x: &QuantX, y: &mut [f32]) {
+        const TILE_M: usize = 48;
+        let (n, inp, out) = (x.n, p.inp, p.out);
+        assert!(inp == x.inp && y.len() == n * out && out % 4 == 0 && inp % 128 == 0);
+        let blocks128 = inp / 128;
+        let row_bytes = blocks128 * 32;
+        let mask3 = i8x16_splat(0x03);
+        let wp = p.p.as_ptr();
+        let yp = y.as_mut_ptr();
+        let mut u_buf = vec![0u8; 4 * inp];
+        let ubp = u_buf.as_mut_ptr();
+
+        let mut c = 0usize;
+        while c + 4 <= out {
+            for k in 0..4 {
+                let wr = wp.add((c + k) * row_bytes);
+                let dst_r = ubp.add(k * inp);
+                for b in 0..blocks128 {
+                    let rp = wr.add(b * 32);
+                    let r0 = v128_load(rp as *const v128);
+                    let r1 = v128_load(rp.add(16) as *const v128);
+                    let db = dst_r.add(b * 128);
+                    v128_store(db as *mut v128, v128_and(r0, mask3));
+                    v128_store(db.add(16) as *mut v128, v128_and(r1, mask3));
+                    v128_store(db.add(32) as *mut v128, v128_and(u16x8_shr(r0, 2), mask3));
+                    v128_store(db.add(48) as *mut v128, v128_and(u16x8_shr(r1, 2), mask3));
+                    v128_store(db.add(64) as *mut v128, v128_and(u16x8_shr(r0, 4), mask3));
+                    v128_store(db.add(80) as *mut v128, v128_and(u16x8_shr(r1, 4), mask3));
+                    v128_store(db.add(96) as *mut v128, v128_and(u16x8_shr(r0, 6), mask3));
+                    v128_store(db.add(112) as *mut v128, v128_and(u16x8_shr(r1, 6), mask3));
+                }
+            }
+            for r0 in (0..n).step_by(TILE_M) {
+                let r1 = (r0 + TILE_M).min(n);
+                dot_u8_k64_c4::<2, 3>(ubp, x, r0, r1, p.s.as_ptr().add(c), yp, out, c);
+            }
+            c += 4;
+        }
+    }
+
+    pub unsafe fn linear4_q8(p: &P4K, rows: usize, x: &QuantX, y: &mut [f32]) {
+        const TILE_M: usize = 48;
+        let (n, inp, groups) = (x.n, p.inp, x.groups);
+        assert!(inp == x.inp && rows <= p.out && y.len() == n * rows && rows % 4 == 0 && inp % 64 == 0);
+        let row_bytes = inp / 2;
+        let maskf = i8x16_splat(0x0f);
+        let wp = p.p.as_ptr();
+        let yp = y.as_mut_ptr();
+        let mut u_buf = vec![0u8; 4 * inp];
+        let ubp = u_buf.as_mut_ptr();
+
+        let mut c = 0usize;
+        while c + 4 <= rows {
+            for k in 0..4 {
+                let wr = wp.add((c + k) * row_bytes);
+                let dst_r = ubp.add(k * inp);
+                for g in 0..groups {
+                    let rp = wr.add(g * 32);
+                    let r0 = v128_load(rp as *const v128);
+                    let r1 = v128_load(rp.add(16) as *const v128);
+                    let dg = dst_r.add(g * KGRP);
+                    v128_store(dg as *mut v128, v128_and(r0, maskf));
+                    v128_store(dg.add(16) as *mut v128, v128_and(r1, maskf));
+                    v128_store(dg.add(32) as *mut v128, v128_and(u16x8_shr(r0, 4), maskf));
+                    v128_store(dg.add(48) as *mut v128, v128_and(u16x8_shr(r1, 4), maskf));
+                }
+            }
+            for r0 in (0..n).step_by(TILE_M) {
+                let r1 = (r0 + TILE_M).min(n);
+                dot_u8_k64_c4::<1, 8>(ubp, x, r0, r1, p.s.as_ptr().add(c), yp, rows, c);
+            }
+            c += 4;
+        }
+    }
+
+    #[inline]
+    unsafe fn kern2(wf: &[f32], x0: *const f32, x1: *const f32, inp: usize, s: *const f32, y0: *mut f32, y1: *mut f32) {
+        let (mut a00, mut a01, mut a02, mut a03) = (f32x4_splat(0.0), f32x4_splat(0.0), f32x4_splat(0.0), f32x4_splat(0.0));
+        let (mut a10, mut a11, mut a12, mut a13) = (f32x4_splat(0.0), f32x4_splat(0.0), f32x4_splat(0.0), f32x4_splat(0.0));
+        let wfp = wf.as_ptr();
+        for l in 0..inp {
+            let wp = wfp.add(l * 16);
+            let (w0, w1, w2, w3) = (
+                v128_load(wp as *const v128),
+                v128_load(wp.add(4) as *const v128),
+                v128_load(wp.add(8) as *const v128),
+                v128_load(wp.add(12) as *const v128),
+            );
+            let xv0 = f32x4_splat(*x0.add(l));
+            let xv1 = f32x4_splat(*x1.add(l));
+            a00 = f32x4_add(a00, f32x4_mul(xv0, w0));
+            a01 = f32x4_add(a01, f32x4_mul(xv0, w1));
+            a02 = f32x4_add(a02, f32x4_mul(xv0, w2));
+            a03 = f32x4_add(a03, f32x4_mul(xv0, w3));
+            a10 = f32x4_add(a10, f32x4_mul(xv1, w0));
+            a11 = f32x4_add(a11, f32x4_mul(xv1, w1));
+            a12 = f32x4_add(a12, f32x4_mul(xv1, w2));
+            a13 = f32x4_add(a13, f32x4_mul(xv1, w3));
+        }
+        let (s0, s1, s2, s3) = (
+            v128_load(s as *const v128),
+            v128_load(s.add(4) as *const v128),
+            v128_load(s.add(8) as *const v128),
+            v128_load(s.add(12) as *const v128),
+        );
+        for (yp, a) in [(y0, [a00, a01, a02, a03]), (y1, [a10, a11, a12, a13])] {
+            v128_store(yp as *mut v128, f32x4_add(v128_load(yp as *const v128), f32x4_mul(a[0], s0)));
+            v128_store(yp.add(4) as *mut v128, f32x4_add(v128_load(yp.add(4) as *const v128), f32x4_mul(a[1], s1)));
+            v128_store(yp.add(8) as *mut v128, f32x4_add(v128_load(yp.add(8) as *const v128), f32x4_mul(a[2], s2)));
+            v128_store(yp.add(12) as *mut v128, f32x4_add(v128_load(yp.add(12) as *const v128), f32x4_mul(a[3], s3)));
+        }
+    }
+
+    #[inline]
+    unsafe fn kern1(wf: &[f32], x: *const f32, inp: usize, s: *const f32, y: *mut f32) {
+        let (mut a0, mut a1, mut a2, mut a3) = (f32x4_splat(0.0), f32x4_splat(0.0), f32x4_splat(0.0), f32x4_splat(0.0));
+        let wfp = wf.as_ptr();
+        for l in 0..inp {
+            let wp = wfp.add(l * 16);
+            let xv = f32x4_splat(*x.add(l));
+            a0 = f32x4_add(a0, f32x4_mul(xv, v128_load(wp as *const v128)));
+            a1 = f32x4_add(a1, f32x4_mul(xv, v128_load(wp.add(4) as *const v128)));
+            a2 = f32x4_add(a2, f32x4_mul(xv, v128_load(wp.add(8) as *const v128)));
+            a3 = f32x4_add(a3, f32x4_mul(xv, v128_load(wp.add(12) as *const v128)));
+        }
+        v128_store(y as *mut v128, f32x4_add(v128_load(y as *const v128), f32x4_mul(a0, v128_load(s as *const v128))));
+        v128_store(y.add(4) as *mut v128, f32x4_add(v128_load(y.add(4) as *const v128), f32x4_mul(a1, v128_load(s.add(4) as *const v128))));
+        v128_store(y.add(8) as *mut v128, f32x4_add(v128_load(y.add(8) as *const v128), f32x4_mul(a2, v128_load(s.add(8) as *const v128))));
+        v128_store(y.add(12) as *mut v128, f32x4_add(v128_load(y.add(12) as *const v128), f32x4_mul(a3, v128_load(s.add(12) as *const v128))));
+    }
+
+    unsafe fn linear_blocked<const BPC: usize>(raw: &[u8], scales: &[f32], blocks: usize, inp: usize, x: &[f32], n: usize, y: &mut [f32], unpack: fn(&[u8]) -> [f32; 16]) {
+        const MC: usize = 48;
+        let out = blocks * 16;
+        assert!(x.len() == n * inp && y.len() == n * out);
+        let mut wf = vec![0f32; inp * 16];
+        let xp = x.as_ptr();
+        let yp = y.as_mut_ptr();
+        for r0 in (0..n).step_by(MC) {
+            let r1 = (r0 + MC).min(n);
+            for (b, w) in raw.chunks_exact(inp * BPC).enumerate() {
+                for (dst, wl) in wf.chunks_exact_mut(16).zip(w.chunks_exact(BPC)) {
+                    dst.copy_from_slice(&unpack(wl));
+                }
+                let s = scales.as_ptr().add(b * 16);
+                let mut r = r0;
+                while r + 2 <= r1 {
+                    kern2(&wf, xp.add(r * inp), xp.add((r + 1) * inp), inp, s, yp.add(r * out + b * 16), yp.add((r + 1) * out + b * 16));
+                    r += 2;
+                }
+                while r < r1 {
+                    kern1(&wf, xp.add(r * inp), inp, s, yp.add(r * out + b * 16));
+                    r += 1;
+                }
+            }
+        }
+    }
+
+    pub unsafe fn linear4(p: &P4, x: &[f32], n: usize, y: &mut [f32]) {
+        linear_blocked::<8>(p.p, p.s, p.blocks, p.inp, x, n, y, super::portable::w16);
+    }
+
+    pub unsafe fn linear2(p: &P2, x: &[f32], n: usize, y: &mut [f32]) {
+        linear_blocked::<4>(p.p, p.s, p.blocks, p.inp, x, n, y, super::portable::w16_p2);
+    }
+
+    pub unsafe fn linear2_k_fp32(p: &P2K, x: &[f32], n: usize, y: &mut [f32]) {
+        super::portable::linear2_k_fp32(p, x, n, y);
+    }
+
+    pub unsafe fn linear4_k_fp32(p: &P4K, rows: usize, x: &[f32], n: usize, y: &mut [f32]) {
+        super::portable::linear4_k_fp32(p, rows, x, n, y);
+    }
+
+    pub unsafe fn rms(x: &[f32], w: &[f32], dim: usize, out: &mut [f32]) {
+        assert!(x.len() == out.len() && x.len() % dim == 0 && (w.is_empty() || w.len() == dim));
+        for (r, y) in x.chunks_exact(dim).zip(out.chunks_exact_mut(dim)) {
+            let rp = r.as_ptr();
+            let yp = y.as_mut_ptr();
+            let vsc = f32x4_splat(1.0 / (dot_ptr(rp, rp, dim) / dim as f32 + EPS).sqrt());
+            let mut j = 0usize;
+            if w.is_empty() {
+                while j + 4 <= dim {
+                    v128_store(yp.add(j) as *mut v128, f32x4_mul(v128_load(rp.add(j) as *const v128), vsc));
+                    j += 4;
+                }
+            } else {
+                let wp = w.as_ptr();
+                while j + 4 <= dim {
+                    v128_store(yp.add(j) as *mut v128, f32x4_mul(f32x4_mul(v128_load(rp.add(j) as *const v128), vsc), v128_load(wp.add(j) as *const v128)));
+                    j += 4;
+                }
+            }
+            while j < dim {
+                *yp.add(j) = *rp.add(j) * f32x4_extract_lane::<0>(vsc) * if w.is_empty() { 1.0 } else { w[j] };
+                j += 1;
+            }
+        }
+    }
+
+    pub unsafe fn gelu_mul(a: &[f32], b: &[f32], out: &mut [f32]) {
+        super::portable::gelu_mul(a, b, out);
+    }
+
+    pub unsafe fn attend(q: &[f32], k: &[f32], v: &[f32], n: usize, hd: usize, kv: usize, from: usize, out: &mut [f32]) {
+        let mut buf = vec![0f32; n];
+        for (r, o) in out.chunks_exact_mut(HEADS * hd).enumerate() {
+            let i = from + r;
+            for h in 0..HEADS {
+                let g = h / (HEADS / kv);
+                let (kh, vh) = (k.as_ptr().add(g * n * hd), v.as_ptr().add(g * n * hd));
+                let qi = q.as_ptr().add((h * n + i) * hd);
+                let mut max = f32::NEG_INFINITY;
+                for j in 0..n {
+                    let s = dot_ptr(qi, kh.add(j * hd), hd);
+                    buf[j] = s;
+                    max = max.max(s);
+                }
+                let mut sum = 0f32;
+                for sj in buf.iter_mut() {
+                    *sj = (*sj - max).exp();
+                    sum += *sj;
+                }
+                let isum = 1.0 / sum;
+                let acc = o.as_mut_ptr().add(h * hd);
+                o[h * hd..][..hd].fill(0.0);
+                for j in 0..n {
+                    let p = buf[j] * isum;
+                    if p > 0.0 {
+                        let pv = f32x4_splat(p);
+                        let vrow = vh.add(j * hd);
+                        for c in (0..hd).step_by(4) {
+                            let ap = acc.add(c) as *mut v128;
+                            v128_store(ap, f32x4_add(v128_load(ap), f32x4_mul(pv, v128_load(vrow.add(c) as *const v128))));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub unsafe fn dots4(q: &[f32], node: &[u8], out: &mut [f32]) {
+        let d = q.len();
+        assert!(d % 16 == 0 && node.len() == out.len() * d / 2);
+        let qp = q.as_ptr();
+        for (r, o) in node.chunks_exact(d / 2).zip(out) {
+            let (mut s0, mut s1, mut s2, mut s3) = (f32x4_splat(0.0), f32x4_splat(0.0), f32x4_splat(0.0), f32x4_splat(0.0));
+            for j in (0..d).step_by(16) {
+                let w = super::portable::w16(&r[j / 2..]);
+                let wp = w.as_ptr();
+                let qj = qp.add(j);
+                s0 = f32x4_add(s0, f32x4_mul(v128_load(qj as *const v128), v128_load(wp as *const v128)));
+                s1 = f32x4_add(s1, f32x4_mul(v128_load(qj.add(4) as *const v128), v128_load(wp.add(4) as *const v128)));
+                s2 = f32x4_add(s2, f32x4_mul(v128_load(qj.add(8) as *const v128), v128_load(wp.add(8) as *const v128)));
+                s3 = f32x4_add(s3, f32x4_mul(v128_load(qj.add(12) as *const v128), v128_load(wp.add(12) as *const v128)));
+            }
+            *o = hsum_f32x4(f32x4_add(f32x4_add(s0, s1), f32x4_add(s2, s3)));
         }
     }
 }

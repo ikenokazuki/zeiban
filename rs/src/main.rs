@@ -9,6 +9,9 @@
 //         長い説明の後ろだと効きが落ちる）。語彙の点に使う文は、印（title: など）を除いて空白でつないだもの。
 //     {"text": モデルに渡す文, "lex": 語彙の点に使う文（無ければ text）}（文を自分で組み立てる呼び手・照合用）
 //     どちらにも "prefix": "6109" のように、もう分かっている頭の桁（2・4・6・8・10 桁）を足せる（質問に答えたあとの呼び直し。その下の葉だけから選ぶ。状態は持たない）。
+//     属性表（leaf_attr・attrSchema）を持つ一式では、さらに "attrs": {"material": "textile_cotton"}（不明は null、複数候補は配列）、
+//     "questionMode": "guided"（既定。属性→6桁→10桁の3段階、差分ラベル diffLabel つき）| "prefix"（従来の桁質問）、
+//     "attrMode": "wsoft"（既定。alpha=0.35）| "soft" | "hard" を指定できる。
 //   → 標準出力に 1 行 1 件の JSON:
 //     codes・scores: 上位 k 件（既定 5）の 10 桁と葉の点。
 //     hsCode {code, description}・sixDigit・confidenceScore・sixDigitConfidence・dutyRate・alternates [{code, description, probabilityMass, dutyRate}]・htsRelease。
@@ -162,6 +165,177 @@ impl Bmx {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AttrMode {
+    WSoft,
+    Soft,
+    Hard,
+}
+
+struct AttrValue {
+    id: String,
+    label: String,
+    label_ja: String,
+}
+
+struct AttrDef {
+    name: String,
+    shift: u32,
+    mask: u32,
+    unspec: u32,
+    prompt: String,
+    prompt_ja: String,
+    values: Vec<AttrValue>,
+}
+
+struct AttrSchema {
+    alpha: f64,
+    ig_min: f64,
+    max_options: usize,
+    shortlist: usize,
+    pool_size: usize,
+    attrs: Vec<AttrDef>,
+}
+
+struct BestAttr {
+    attr_idx: usize,
+    ig: f64,
+    shown: Vec<u32>,
+    other: Vec<u32>,
+    mass: Vec<f64>,
+}
+
+fn entropy(probs: &[f64]) -> f64 {
+    -probs.iter().filter(|&&p| p > 1e-12).map(|&p| p * p.ln()).sum::<f64>()
+}
+
+fn diff_labels(seqs: &[Vec<&str>]) -> Vec<String> {
+    if seqs.is_empty() {
+        return Vec::new();
+    }
+    if seqs.len() == 1 {
+        return vec![seqs[0].join(" > ")];
+    }
+    let min_l = seqs.iter().map(|s| s.len()).min().unwrap_or(0);
+    let mut lcp = 0usize;
+    while lcp < min_l && seqs.iter().all(|s| s[lcp] == seqs[0][lcp]) {
+        lcp += 1;
+    }
+    seqs.iter()
+        .map(|s| if lcp < s.len() { s[lcp..].join(" > ") } else { s.last().copied().unwrap_or("").to_string() })
+        .collect()
+}
+
+fn apply_leaf_attr_filters(leaf: &mut [f32], leaf_attr: &[u32], schema: &AttrSchema, temp: f64, filters: &[(usize, Vec<u32>)], mode: AttrMode) {
+    if filters.is_empty() || leaf_attr.len() != leaf.len() {
+        return;
+    }
+    let pen = if mode == AttrMode::WSoft && schema.alpha > 0.0 { (temp * schema.alpha.ln()) as f32 } else { 0.0 };
+    for &(a_idx, ref accepted) in filters {
+        let def = &schema.attrs[a_idx];
+        let any_keep = leaf.iter().enumerate().any(|(i, &s)| {
+            s > f32::NEG_INFINITY && {
+                let v = (leaf_attr[i] >> def.shift) & def.mask;
+                accepted.contains(&v) || (mode != AttrMode::Hard && v == def.unspec)
+            }
+        });
+        if !any_keep {
+            continue;
+        }
+        for (i, s) in leaf.iter_mut().enumerate() {
+            if *s == f32::NEG_INFINITY {
+                continue;
+            }
+            let v = (leaf_attr[i] >> def.shift) & def.mask;
+            if accepted.contains(&v) {
+                continue;
+            }
+            if mode != AttrMode::Hard && v == def.unspec {
+                *s += pen;
+            } else {
+                *s = f32::NEG_INFINITY;
+            }
+        }
+    }
+}
+
+fn pick_best_ig(pool: &[(f32, usize)], pw: &[f64], leaf_attr: &[u32], schema: &AttrSchema, asked: &[usize], mode: AttrMode) -> Option<BestAttr> {
+    let h_pool = entropy(pw);
+    if h_pool <= 1e-6 || pool.len() <= 1 || leaf_attr.is_empty() {
+        return None;
+    }
+    let mut best: Option<BestAttr> = None;
+    let mut sub: Vec<f64> = Vec::with_capacity(pool.len());
+    for (a_idx, def) in schema.attrs.iter().enumerate() {
+        if asked.contains(&a_idx) {
+            continue;
+        }
+        let n_vals = def.values.len();
+        let mut by_val: Vec<Vec<usize>> = vec![Vec::new(); n_vals];
+        let mut mass_by_val: Vec<f64> = vec![0.0; n_vals];
+        for (pos, &(ref _sc, leaf_i)) in pool.iter().enumerate() {
+            let v = ((leaf_attr[leaf_i] >> def.shift) & def.mask) as usize;
+            if v < n_vals {
+                by_val[v].push(pos);
+                mass_by_val[v] += pw[pos];
+            }
+        }
+        let mut exp_vals: Vec<u32> = (0..n_vals as u32).filter(|&v| v != def.unspec && !by_val[v as usize].is_empty()).collect();
+        exp_vals.sort_unstable_by(|&a, &b| mass_by_val[b as usize].total_cmp(&mass_by_val[a as usize]).then(a.cmp(&b)));
+        if exp_vals.len() < 2 {
+            continue;
+        }
+        let (shown, other) = if exp_vals.len() > schema.max_options {
+            let split_at = schema.max_options.saturating_sub(1);
+            (exp_vals[..split_at].to_vec(), exp_vals[split_at..].to_vec())
+        } else {
+            (exp_vals, Vec::new())
+        };
+        let unspec_pos = &by_val[def.unspec as usize];
+        let p_unspec = mass_by_val[def.unspec as usize];
+        let mut exp_ent = p_unspec * h_pool;
+        let mut eval_group = |pos_iter: &[u32], m_v: f64| {
+            if m_v <= 1e-12 {
+                return;
+            }
+            sub.clear();
+            for &v in pos_iter {
+                for &pos in &by_val[v as usize] {
+                    sub.push(pw[pos]);
+                }
+            }
+            if mode == AttrMode::Soft {
+                for &pos in unspec_pos {
+                    sub.push(pw[pos]);
+                }
+            } else if mode == AttrMode::WSoft {
+                for &pos in unspec_pos {
+                    sub.push(pw[pos] * schema.alpha);
+                }
+            }
+            let sum: f64 = sub.iter().sum();
+            if sum > 0.0 {
+                for x in &mut sub {
+                    *x /= sum;
+                }
+                exp_ent += m_v * entropy(&sub);
+            }
+        };
+        for &v in &shown {
+            eval_group(&[v], mass_by_val[v as usize]);
+        }
+        if !other.is_empty() {
+            let m_other: f64 = other.iter().map(|&v| mass_by_val[v as usize]).sum();
+            eval_group(&other, m_other);
+        }
+        let ig = h_pool - exp_ent;
+        if ig >= schema.ig_min && best.as_ref().is_none_or(|b| ig > b.ig) {
+            best = Some(BestAttr { attr_idx: a_idx, ig, shown, other, mass: mass_by_val });
+        }
+    }
+    best
+}
+
 struct Model {
     tok: tok::Tokenizer,
     nfkc: tok::Nfkc,
@@ -186,6 +360,8 @@ struct Model {
     leaf_duty: &'static [u16],    // 葉 → duty の行の番号
     calib: Option<[[[f64; 4]; 5]; 2]>, // 確度の係数（段ごとの a・b・c・d）。[0] は最初の応答、[1] は prefix つきの呼び直し。無ければ、合わせ込みをしない
     alt: Option<Alt>,                  // 日本語の入力を読む 2 つ目の層（目録の route.ja。無い一式では、全部の入力をもとの層で読む）
+    leaf_attr: &'static [u32],         // 葉ごとのパック済み属性（18 bit / 32 bit）。古い一式では空
+    attr_schema: Option<AttrSchema>,   // 属性定義・日英ラベル・IG/wsoft 設定。古い一式では None
 }
 
 // 文を読む層。目録の enc.kind が g6 の一式は、先頭 6 層の読み手（int4。語の区切りは BPE。文の頭に決まった文を付ける）。それ以外は、もとの 3 層の読み手
@@ -308,11 +484,48 @@ impl Model {
                     })
                 }
             },
+            leaf_attr: if b.man["sections"]["leaf_attr"].is_object() { b.get("leaf_attr") } else { &[] },
+            attr_schema: None,
             n_nodes,
         };
+        if m.leaf_attr.is_empty() != b.man["attrSchema"].is_null() {
+            bail!("leaf_attr 区画と attrSchema の片方だけが在る");
+        }
+        let mut m = m;
+        if let Some(s_val) = b.man["attrSchema"].as_object() {
+            let get_str = |obj: &serde_json::Map<String, Value>, k: &str| obj.get(k).and_then(|x| x.as_str()).map(|s| s.to_string()).with_context(|| format!("attrSchema.{k}"));
+            let mut attrs = Vec::new();
+            for a_val in s_val.get("attrs").and_then(|x| x.as_array()).context("attrSchema.attrs")? {
+                let ao = a_val.as_object().context("attrSchema.attrs[]")?;
+                let shift = ao.get("shift").and_then(|x| x.as_u64()).context("attr.shift")? as u32;
+                let bits = ao.get("bits").and_then(|x| x.as_u64()).context("attr.bits")? as u32;
+                let unspec = ao.get("unspec").and_then(|x| x.as_u64()).context("attr.unspec")? as u32;
+                let mut values = Vec::new();
+                for vo in ao.get("values").and_then(|x| x.as_array()).context("attr.values")? {
+                    let vobj = vo.as_object().context("attr.values[]")?;
+                    values.push(AttrValue { id: get_str(vobj, "id")?, label: get_str(vobj, "label")?, label_ja: get_str(vobj, "labelJa")? });
+                }
+                if bits == 0 || bits > 32 || shift + bits > 32 || (unspec as usize) >= values.len() {
+                    bail!("attrSchema のビット幅・unspec が不正");
+                }
+                let mask = if bits == 32 { u32::MAX } else { (1u32 << bits) - 1 };
+                attrs.push(AttrDef { name: get_str(ao, "name")?, shift, mask, unspec, prompt: get_str(ao, "prompt")?, prompt_ja: get_str(ao, "promptJa")?, values });
+            }
+            m.attr_schema = Some(AttrSchema {
+                alpha: s_val.get("alpha").and_then(|x| x.as_f64()).unwrap_or(0.35),
+                ig_min: s_val.get("igMin").and_then(|x| x.as_f64()).unwrap_or(0.10),
+                max_options: s_val.get("maxOptions").and_then(|x| x.as_u64()).unwrap_or(6) as usize,
+                shortlist: s_val.get("shortlist").and_then(|x| x.as_u64()).unwrap_or(5) as usize,
+                pool_size: s_val.get("poolSize").and_then(|x| x.as_u64()).unwrap_or(50) as usize,
+                attrs,
+            });
+        }
         let total: usize = m.n_nodes.iter().sum();
         if m.n_nodes.len() != 5 || m.node.len() + m.node4.len() * 2 != total * D || m.node_s.len() != total || m.leaf_path.len() != m.n_nodes[4] * 5 || m.leaves.len() != m.n_nodes[4] * 10 {
             bail!("節・葉の数が目録と合わない");
+        }
+        if !m.leaf_attr.is_empty() && m.leaf_attr.len() != m.n_nodes[4] {
+            bail!("leaf_attr の数が葉の数と合わない");
         }
         if !m.labels.is_empty() && m.labels.len() != total {
             bail!("公式の文の数が節の数と合わない");
@@ -337,7 +550,7 @@ impl Model {
         }
     }
 
-    fn predict(&mut self, text: &str, lex: &str, k: usize, prefix: &[u8]) -> Pred {
+    fn predict(&mut self, text: &str, lex: &str, k: usize, prefix: &[u8], filters: &[(usize, Vec<u32>)], attr_mode: AttrMode, pool_size: usize) -> Pred {
         // 語彙の点: 片 → 語（重複は最初の 1 つ）→ BMX の上位の葉
         let mut terms = Vec::new();
         for id in self.tok.encode(&self.nfkc.lex_norm(lex)) {
@@ -394,8 +607,11 @@ impl Model {
         }
         // 葉の点 = 道の節の対数確率の和。上位 k 件（点の高い順、同じ点は番号の小さい順）
         // prefix があれば、その頭の桁の葉だけ（質問に答えたあとの呼び直し）
-        let leaf: Vec<f32> = self.leaf_path.chunks_exact(5).enumerate().map(|(i, p)| if self.leaves[i * 10..].starts_with(prefix) { (0..5).fold(0f32, |a, t| a + s[offs[t] + p[t] as usize]) } else { f32::NEG_INFINITY }).collect();
-        let top = pick(&leaf, k.max(QN), |_| true); // 質問を作るために、応答に出す k 件より広く取る（応答の欄は、呼び手の側で頭の k 件だけを使う）
+        let mut leaf: Vec<f32> = self.leaf_path.chunks_exact(5).enumerate().map(|(i, p)| if self.leaves[i * 10..].starts_with(prefix) { (0..5).fold(0f32, |a, t| a + s[offs[t] + p[t] as usize]) } else { f32::NEG_INFINITY }).collect();
+        if let Some(schema) = &self.attr_schema {
+            apply_leaf_attr_filters(&mut leaf, self.leaf_attr, schema, self.temp, filters, attr_mode);
+        }
+        let top = pick(&leaf, k.max(pool_size), |_| true); // 質問を作るために、応答に出す k 件より広く取る（応答の欄は、呼び手の側で頭の k 件だけを使う）
         Pred { ids, bmx, top, leaf, ja }
     }
 }
@@ -427,7 +643,7 @@ impl Model {
     // 確率（probabilityMass）は、候補の葉の点の softmax（temp で割る）。fixed は、呼び手がもう答えた段の数（prefix の桁 ÷ 2）
     // wide は、質問を作る広い候補（top を頭に含む、点の高い順の QN 葉）。leaf は、葉の点の全部
     // confirm は、自信のある段も飛ばさずに、上の段から順に聞く（呼び手が入力に "confirm": true を足したとき）
-    fn respond(&self, top: &[(f32, usize)], wide: &[(f32, usize)], leaf: &[f32], fixed: usize, ja: bool, confirm: bool, o: &mut Value) {
+    fn respond(&self, top: &[(f32, usize)], wide: &[(f32, usize)], leaf: &[f32], fixed: usize, ja: bool, confirm: bool, guided: bool, attr_mode: AttrMode, asked_attrs: &[usize], o: &mut Value) {
         let Some(&(best, first)) = top.first() else { return };
         let w: Vec<f64> = top.iter().map(|x| ((x.0 as f64 - best as f64) / self.temp).exp()).collect();
         let sum: f64 = w.iter().sum();
@@ -456,6 +672,109 @@ impl Model {
             o["dutyRate"] = self.duty_rate(first);
         }
         o["alternates"] = top.iter().zip(&p).skip(1).map(|(x, q)| json!({ "code": self.code(x.1), "description": self.description(x.1), "probabilityMass": q, "dutyRate": self.duty_rate(x.1) })).collect();
+        let mut qs = Vec::new();
+        if guided {
+            if let Some(schema) = &self.attr_schema {
+                let pool = &wide[..wide.len().min(schema.pool_size)];
+                let ww: Vec<f64> = pool.iter().map(|x| ((x.0 as f64 - best as f64) / self.temp).exp()).collect();
+                let wsum: f64 = ww.iter().sum();
+                let pw: Vec<f64> = ww.iter().map(|x| x / wsum).collect();
+
+                // Stage 1: 人間語の属性質問（初回・未回答時のみ最大1回）
+                let mut emitted = false;
+                if fixed == 0 && asked_attrs.is_empty() && pool.len() > 1 {
+                    if let Some(best_attr) = pick_best_ig(pool, &pw, self.leaf_attr, schema, asked_attrs, attr_mode) {
+                        let def = &schema.attrs[best_attr.attr_idx];
+                        let mut options: Vec<Value> = best_attr
+                            .shown
+                            .iter()
+                            .map(|&vid| {
+                                let v = &def.values[vid as usize];
+                                json!({ "value": v.id, "label": v.label, "labelJa": v.label_ja, "probabilityMass": best_attr.mass[vid as usize] })
+                            })
+                            .collect();
+                        if !best_attr.other.is_empty() {
+                            let ids: Vec<&str> = best_attr.other.iter().map(|&vid| def.values[vid as usize].id.as_str()).collect();
+                            let m_other: f64 = best_attr.other.iter().map(|&vid| best_attr.mass[vid as usize]).sum();
+                            options.push(json!({ "value": ids, "isOther": true, "label": "Other", "labelJa": "その他", "probabilityMass": m_other }));
+                        }
+                        let c = conf.map_or(pw[0], |v| v[4]);
+                        qs.push(json!({
+                            "kind": "attribute",
+                            "attr": def.name,
+                            "prompt": def.prompt,
+                            "promptJa": def.prompt_ja,
+                            "informationGain": best_attr.ig,
+                            "ask": c < self.tau,
+                            "confidence": c,
+                            "options": options
+                        }));
+                        emitted = true;
+                    }
+                }
+
+                // Stage 2: 6桁絞り込み（最大5択・差分ラベル）
+                if !emitted && fixed < 3 {
+                    let mut reps: Vec<(&str, usize, f64)> = Vec::new();
+                    for (x, &q) in pool.iter().zip(&pw) {
+                        let c6 = &self.code(x.1)[..6];
+                        if let Some(entry) = reps.iter_mut().find(|r| r.0 == c6) {
+                            entry.2 += q;
+                        } else if reps.len() < schema.shortlist {
+                            reps.push((c6, x.1, q));
+                        }
+                    }
+                    if reps.len() > 1 {
+                        let seqs: Vec<Vec<&str>> = reps.iter().map(|&(_, lf, _)| (0..=2).map(|t| self.label(lf, t)).filter(|s| !s.is_empty()).collect()).collect();
+                        let diffs = diff_labels(&seqs);
+                        let options: Vec<Value> = reps
+                            .iter()
+                            .zip(&diffs)
+                            .map(|(&(c6, lf, q), diff)| json!({ "prefix": c6, "label": self.label(lf, 2), "diffLabel": diff, "code": self.code(lf), "probabilityMass": q, "dutyRate": self.duty_rate(lf) }))
+                            .collect();
+                        let c = conf.map_or(reps[0].2, |v| v[2]);
+                        let ask = conf.map_or(reps[0].2 < self.tau, |v| v[2] < self.tau || v[4] < self.tau);
+                        qs.push(json!({
+                            "kind": "heading6",
+                            "digits": 6,
+                            "prompt": "Which 6-digit product category best matches?",
+                            "promptJa": "最も近い製品区分（6桁）はどれですか？",
+                            "ask": ask,
+                            "confidence": c,
+                            "options": options
+                        }));
+                        emitted = true;
+                    }
+                }
+
+                // Stage 3: 10桁確定（最大5択・差分ラベル）
+                if !emitted && fixed < 5 {
+                    let leaves5 = &pool[..pool.len().min(schema.shortlist)];
+                    if leaves5.len() > 1 {
+                        let seqs: Vec<Vec<&str>> = leaves5.iter().map(|&(_, lf)| (0..5).map(|t| self.label(lf, t)).filter(|s| !s.is_empty()).collect()).collect();
+                        let diffs = diff_labels(&seqs);
+                        let options: Vec<Value> = leaves5
+                            .iter()
+                            .zip(&pw)
+                            .zip(&diffs)
+                            .map(|((&(_, lf), &q), diff)| json!({ "prefix": self.code(lf), "label": self.label(lf, 4), "diffLabel": diff, "code": self.code(lf), "probabilityMass": q, "dutyRate": self.duty_rate(lf) }))
+                            .collect();
+                        let c = conf.map_or(pw[0], |v| v[4]);
+                        qs.push(json!({
+                            "kind": "leaf10",
+                            "digits": 10,
+                            "prompt": "Which specific 10-digit item description matches?",
+                            "promptJa": "最も近い詳細な品目（10桁）はどれですか？",
+                            "ask": c < self.tau,
+                            "confidence": c,
+                            "options": options
+                        }));
+                    }
+                }
+                o["questions"] = json!(qs);
+                return;
+            }
+        }
         // 質問: 確度が tau より低い最初の段 t0 を聞く（自信のある段は飛ばす）。候補は、1 位と t0 の上まで同じ葉のうち、点の高い QN 葉。その候補の頭の桁が分かれる最初の段が質問になる。
         // どの段も確度が tau 以上のとき（と、合わせ込みの無い一式）は、広い候補（上位 QN 葉）が分かれる最初の段（聞く目安は、その段の確度で決まる）。
         // 選択肢は、点の高い候補の順。確率は、候補の中での割合
@@ -464,7 +783,6 @@ impl Model {
             let pool = if t0 == 0 { wide.to_vec() } else { pick(leaf, QN, |i| self.leaf_path[i * 5 + t0 - 1] == self.leaf_path[first * 5 + t0 - 1]) };
             split(&pool, t0).map(|t| (t, pool))
         });
-        let mut qs = Vec::new();
         if let Some((t, wide)) = focus.or_else(|| split(wide, 0).map(|t| (t, wide.to_vec()))) {
             let d = 2 * t + 2;
             let ww: Vec<f64> = wide.iter().map(|x| ((x.0 as f64 - best as f64) / self.temp).exp()).collect();
@@ -523,11 +841,65 @@ fn answer(m: &mut Model, line: &str, k: usize, debug: bool) -> Result<String> {
     if !matches!(prefix.len(), 0 | 2 | 4 | 6 | 8 | 10) || !prefix.bytes().all(|c| c.is_ascii_digit()) {
         bail!("prefix は 2・4・6・8・10 桁の数字");
     }
-    let p = m.predict(&text, &lex, k, prefix.as_bytes());
+    let attr_mode = match v["attrMode"].as_str() {
+        None | Some("wsoft") => AttrMode::WSoft,
+        Some("soft") => AttrMode::Soft,
+        Some("hard") => AttrMode::Hard,
+        Some(x) => bail!("不明な attrMode: {x}"),
+    };
+    let guided = match v["questionMode"].as_str() {
+        None | Some("guided") => m.attr_schema.is_some(),
+        Some("prefix") => false,
+        Some(x) => bail!("不明な questionMode: {x}"),
+    };
+    let mut asked_attrs = Vec::new();
+    let mut attr_filters: Vec<(usize, Vec<u32>)> = Vec::new();
+    if let Some(av) = v.get("attrs").filter(|x| !x.is_null()) {
+        let obj = av.as_object().context("attrs は JSON オブジェクトである必要がある")?;
+        if !obj.is_empty() {
+            let schema = m.attr_schema.as_ref().context("この一式には属性表がない")?;
+            for (ak, val) in obj {
+                let a_idx = schema.attrs.iter().position(|d| d.name == *ak).with_context(|| format!("不明な属性: {ak}"))?;
+                asked_attrs.push(a_idx);
+                let def = &schema.attrs[a_idx];
+                match val {
+                    Value::Null => {}
+                    Value::String(s) => {
+                        if !s.is_empty() && s != "skip" {
+                            let vid = def.values.iter().position(|u| u.id == *s).with_context(|| format!("不明な属性値: {ak}={s}"))? as u32;
+                            if vid != def.unspec {
+                                attr_filters.push((a_idx, vec![vid]));
+                            }
+                        }
+                    }
+                    Value::Array(arr) => {
+                        let mut vids = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            let s = item.as_str().with_context(|| format!("attrs の値が不正: {ak}"))?;
+                            if s.is_empty() || s == "skip" {
+                                continue;
+                            }
+                            let vid = def.values.iter().position(|u| u.id == s).with_context(|| format!("不明な属性値: {ak}={s}"))? as u32;
+                            if vid != def.unspec && !vids.contains(&vid) {
+                                vids.push(vid);
+                            }
+                        }
+                        if !vids.is_empty() {
+                            attr_filters.push((a_idx, vids));
+                        }
+                    }
+                    _ => bail!("attrs の値が不正: {ak}"),
+                }
+            }
+            attr_filters.sort_unstable_by_key(|x| x.0);
+        }
+    }
+    let pool_size = if guided { m.attr_schema.as_ref().map_or(QN, |s| s.pool_size.max(QN)) } else { QN };
+    let p = m.predict(&text, &lex, k, prefix.as_bytes(), &attr_filters, attr_mode, pool_size);
     let head = &p.top[..k.min(p.top.len())]; // 応答に出すのは上位 k 件。質問は、広い候補（p.top の全部）から作る
     let codes: Vec<&str> = head.iter().map(|&(_, i)| m.code(i)).collect();
     let mut o = json!({ "codes": codes, "scores": head.iter().map(|x| x.0).collect::<Vec<_>>(), "htsRelease": m.release });
-    m.respond(head, &p.top, &p.leaf, prefix.len() / 2, p.ja, v["confirm"].as_bool().unwrap_or(false), &mut o);
+    m.respond(head, &p.top, &p.leaf, prefix.len() / 2, p.ja, v["confirm"].as_bool().unwrap_or(false), guided, attr_mode, &asked_attrs, &mut o);
     if p.ja {
         o["reader"] = json!("ja"); // 2 つ目の層（日本語）で読んだ印。もとの層で読んだ応答には、この欄を足さない（前の版と同じ形のまま）
     }
@@ -653,7 +1025,7 @@ fn run() -> Result<()> {
         let mut items = Vec::with_capacity(reqs.len());
         for (text, lex) in &reqs {
             let t = Instant::now();
-            let p = m.predict(text, lex, k, b"");
+            let p = m.predict(text, lex, k, b"", &[], AttrMode::WSoft, QN);
             items.push((p.ids.len(), t.elapsed().as_micros() as u64));
         }
         writeln!(out, "{}", json!({ "load_ms": load_ms, "rss_load_kb": st_load[..3], "rss_end_kb": status()[..3], "threads": st_load[3], "path": enc::path(), "items": items }))?;
@@ -664,4 +1036,91 @@ fn run() -> Result<()> {
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> Result<()> {
     rayon::ThreadPoolBuilder::new().num_threads(2).build()?.install(run)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_schema() -> AttrSchema {
+        let mk_val = |id: &str| AttrValue { id: id.to_string(), label: id.to_string(), label_ja: id.to_string() };
+        let mut mat_vals: Vec<AttrValue> = (0..8).map(|i| mk_val(&format!("m{i}"))).collect();
+        mat_vals.push(mk_val("unspecified")); // unspec = 8
+        let role_vals = vec![mk_val("complete"), mk_val("parts"), mk_val("unspecified")];
+        AttrSchema {
+            alpha: 0.35,
+            ig_min: 0.10,
+            max_options: 6,
+            shortlist: 5,
+            pool_size: 50,
+            attrs: vec![
+                AttrDef { name: "material".into(), shift: 0, mask: 15, unspec: 8, prompt: "mat".into(), prompt_ja: "mat".into(), values: mat_vals },
+                AttrDef { name: "role".into(), shift: 4, mask: 3, unspec: 2, prompt: "role".into(), prompt_ja: "role".into(), values: role_vals },
+            ],
+        }
+    }
+
+    #[test]
+    fn test_diff_labels() {
+        let s = vec![vec!["Ch1", "Sub", "Cotton"], vec!["Ch1", "Sub", "Polyester"]];
+        assert_eq!(diff_labels(&s), vec!["Cotton", "Polyester"]);
+        let same = vec![vec!["Ch1", "Sub"], vec!["Ch1", "Sub"]];
+        assert_eq!(diff_labels(&same), vec!["Sub", "Sub"]);
+        let distinct = vec![vec!["Ch1", "A"], vec!["Ch2", "B"]];
+        assert_eq!(diff_labels(&distinct), vec!["Ch1 > A", "Ch2 > B"]);
+    }
+
+    #[test]
+    fn test_entropy() {
+        assert!(entropy(&[1.0, 0.0]).abs() < 1e-12);
+        assert!((entropy(&[0.5, 0.5]) - 2.0f64.ln()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_apply_leaf_attr_filters() {
+        let schema = test_schema();
+        // leaf0: m0 + complete; leaf1: m1 + complete; leaf2: unspec + parts; leaf3: m2 + parts
+        let leaf_attr = vec![0 | (0 << 4), 1 | (0 << 4), 8 | (1 << 4), 2 | (1 << 4)];
+        let base = vec![0.0f32, -1.0, -0.5, -2.0];
+
+        let mut wsoft = base.clone();
+        apply_leaf_attr_filters(&mut wsoft, &leaf_attr, &schema, 2.0, &[(0, vec![0])], AttrMode::WSoft);
+        assert!((wsoft[0] - 0.0).abs() < 1e-6);
+        assert_eq!(wsoft[1], f32::NEG_INFINITY);
+        assert!((wsoft[2] - (-0.5 + (2.0 * 0.35f64.ln()) as f32)).abs() < 1e-5);
+        assert_eq!(wsoft[3], f32::NEG_INFINITY);
+
+        let mut hard = base.clone();
+        apply_leaf_attr_filters(&mut hard, &leaf_attr, &schema, 2.0, &[(0, vec![0])], AttrMode::Hard);
+        assert_eq!(hard[2], f32::NEG_INFINITY);
+
+        // Multi-value ("Other") filter
+        let mut multi = base.clone();
+        apply_leaf_attr_filters(&mut multi, &leaf_attr, &schema, 2.0, &[(0, vec![1, 2])], AttrMode::Hard);
+        assert_eq!(multi[0], f32::NEG_INFINITY);
+        assert!(multi[1].is_finite() && multi[3].is_finite());
+
+        // Contradictory filter safety guard: keeps surviving scores intact
+        let mut contra = base;
+        apply_leaf_attr_filters(&mut contra, &leaf_attr, &schema, 2.0, &[(0, vec![5])], AttrMode::Hard);
+        assert!(contra.iter().all(|&x| x.is_finite()));
+    }
+
+    #[test]
+    fn test_pick_best_ig_and_other_collapse() {
+        let schema = test_schema();
+        // 8 leaves with 8 distinct materials (0..7) and same role (0) -> material wins and collapses >6 into 5 + other
+        let leaf_attr: Vec<u32> = (0..8u32).collect();
+        let pool: Vec<(f32, usize)> = (0..8).map(|i| (-(i as f32) * 0.2, i)).collect();
+        let temp = 2.0f64;
+        let w: Vec<f64> = pool.iter().map(|&(s, _)| ((s as f64) / temp).exp()).collect();
+        let sum: f64 = w.iter().sum();
+        let pw: Vec<f64> = w.iter().map(|&x| x / sum).collect();
+
+        let best = pick_best_ig(&pool, &pw, &leaf_attr, &schema, &[], AttrMode::WSoft).expect("should select material");
+        assert_eq!(best.attr_idx, 0);
+        assert_eq!(best.shown.len(), 5);
+        assert_eq!(best.other.len(), 3);
+        assert!(best.ig >= schema.ig_min);
+    }
 }
