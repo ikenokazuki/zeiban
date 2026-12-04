@@ -10,6 +10,7 @@ A small model that predicts the 10-digit code of the US Harmonized Tariff Schedu
 - **English and Japanese** product texts, read by one multilingual reader.
 - **Three runtimes + optional reference companion**: native Rust binary, **WebAssembly with SIMD128 (`5.55x` faster in Node V8)**, and Python (`ZEIBAN_FP32=1` matches Python `16/16`), plus an optional stdlib-only SQLite FTS5 companion (**`zeiban-ref.sqlite`**, `22.01 MB`, `py/zeiban_ref.py`) for offline USITC legal notes (`117`) and public MIT CBP precedent rulings (`38,828`).
 - **v0.5.0** keeps 0-turn predictions **bit-identical (`1e-9`) to `v0.4.0`** while lifting held-out guided 10-digit accuracy (`Flow B2`, max 3 turns / <=5 choices) from `40.8%` to **`76.0%`** on the main English measure (`HSCodeComp` `32.0% -> 76.8%`). Earlier `v0.4.0` (`80.1 MB`), `v0.3.0` (`55.1 MB`), and `v0.2.1` (`61.0 MB`) bundles still work with the `v0.5.0` binary (see [Get the bundle](#2-get-the-bundle)).
+- **v0.5.1** changes no answer (top-5 codes and scores are identical to `v0.5.0` on every held-out item) and only revises the first-response confidence formula (`calib2` in the manifest; `zeiban.bin` is unchanged). Items with `sixDigitConfidence >= 0.9` grow from `112/720` to **`146/720`** on the test sets (accuracy `95.5% → 95.2%`), from `241` to `329` rows on post-training rulings (name + description, `92.9% → 90.9%`), and from `152` to `457` items on Japan Customs (name + summary, `98.0% → 98.9%`). The 10-digit high-confidence band is unchanged ([Calibration](#calibration)).
 
 This file is a shorter English version of the [Japanese README](README.md), which is the complete write-up (all tables and additional earlier experiments).
 
@@ -45,7 +46,7 @@ cd zeiban/rs
 cargo build --release
 ```
 
-This produces `rs/target/release/zeiban` (about `0.9 MB`, `959,432` bytes stripped). Checked on x86-64 Linux. CPUs with AVX2 use dedicated dynamic `int8` (`K=64`) kernels; others fall back to plain Rust automatically (`ZEIBAN_PORTABLE=1` forces plain Rust; `ZEIBAN_FP32=1` forces FP32). A prebuilt `zeiban-linux-x86_64` binary (`glibc`) is also attached to [Releases](https://github.com/ikenokazuki/zeiban/releases/tag/v0.5.0) (sha256 `9eaad8fd45e0b42dd5ae1c916c7bc268e4fa460779338db18c8531a270aa8926`).
+This produces `rs/target/release/zeiban` (about `0.9 MB`, `971,720` bytes stripped). Checked on x86-64 Linux. CPUs with AVX2 use dedicated dynamic `int8` (`K=64`) kernels; others fall back to plain Rust automatically (`ZEIBAN_PORTABLE=1` forces plain Rust; `ZEIBAN_FP32=1` forces FP32). A prebuilt `zeiban-linux-x86_64` binary (`glibc`) is also attached to [Releases](https://github.com/ikenokazuki/zeiban/releases/tag/v0.5.1) (sha256 `891cc74c5018523361297386ed0417996553bceb4a6b5e5088647300e5d96bfe`).
 
 ### 2. Get the bundle
 
@@ -53,22 +54,22 @@ The bundle (weights, tariff tree, index, attribute table) and its manifest go in
 
 ```sh
 mkdir -p ../bundle && cd ../bundle
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.5.0/zeiban.bin
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.5.0/zeiban.json
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.5.1/zeiban.bin
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.5.1/zeiban.json
 echo "eccd69e03d6c78e48ea2f0df17b6d0c91cf617bfd8600eae4aa349e9428b133d  zeiban.bin" | sha256sum -c
-echo "d2fa41208c0958ccfdfabda8978861ddedac47ca4a2e44a9a7009bce817d8e43  zeiban.json" | sha256sum -c
+echo "5126028007a81702b0e3e0610ebacb45fa2be1f750fde8bed6cd311e9c9e7819  zeiban.json" | sha256sum -c
 ```
 
 Optionally, download the SQLite FTS5 reference companion pack (`zeiban-ref.sqlite`) for offline USITC legal notes and CBP precedent rulings (not required for inference):
 
 ```sh
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.5.0/zeiban-ref.sqlite
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.5.0/NOTICE.ref-pack.txt
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.5.1/zeiban-ref.sqlite
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.5.1/NOTICE.ref-pack.txt
 echo "37188c64e51671604759ceeeb89bbae3bd45e6720842052ae2844012fa9cabe7  zeiban-ref.sqlite" | sha256sum -c
 echo "b65971d8da1973f80a7adedc11943916b84ea608c03bf3ff23304866219f5c5a  NOTICE.ref-pack.txt" | sha256sum -c
 ```
 
-Earlier bundles (`v0.1.0`–`v0.4.0`) remain in the releases. The `v0.5.0` binary also reads `v0.4.0` (`80.1 MB`, sha256 `0f9f87623057465ff58b2eea96b1e84efbdbd8b87b2c397eaaa6e8ab12b55fc4`), `v0.3.0` (`55.1 MB`, sha256 `5413a838519cb1cf2d27ea4c9043e37d84aef5dcb85735da28628db9dbd919f1`), and `v0.2.1` (`61.0 MB`, `6–36 ms`, sha256 `ba2f7883e9d37315c2c64137bd3fbe8d420eb0d552aa9e808b6e43b78a9653e0`) bundles (automatically falling back to legacy `"prefix"` questions when `leaf_attr` is absent). Replace `v0.5.0` in the URLs above if needed.
+Earlier bundles (`v0.1.0`–`v0.5.0`) remain in the releases. The `v0.5.1` binary also reads `v0.5.0` (`80.2 MB`; same `zeiban.bin` as `v0.5.1`, manifest without `calib2`), `v0.4.0` (`80.1 MB`, sha256 `0f9f87623057465ff58b2eea96b1e84efbdbd8b87b2c397eaaa6e8ab12b55fc4`), `v0.3.0` (`55.1 MB`, sha256 `5413a838519cb1cf2d27ea4c9043e37d84aef5dcb85735da28628db9dbd919f1`), and `v0.2.1` (`61.0 MB`, `6–36 ms`, sha256 `ba2f7883e9d37315c2c64137bd3fbe8d420eb0d552aa9e808b6e43b78a9653e0`) bundles (automatically falling back to legacy `"prefix"` questions when `leaf_attr` is absent). Replace `v0.5.1` in the URLs above if needed. A `v0.5.0` binary given the `v0.5.1` bundle ignores `calib2` and answers exactly as `v0.5.0` did.
 
 ### 3. Run
 
@@ -167,6 +168,7 @@ Passing `"questionMode": "prefix"` (or loading a pre-`v0.5.0` bundle) reproduces
 ### Confidence and duty rates
 
 - In `v0.3.0`, `confidenceScore` and `sixDigitConfidence` were fitted on non-training tuning rows (ruling-like text and rewrites). **For `v0.4.0`, they use equal-weight calibration coefficients fitted across the 4 dev sets (`HSCodeComp`, `ATLAS`, new rulings dev half, and Japan Customs 6d)**, eliminating severe overconfidence on short e-commerce titles ([Calibration](#calibration)).
+- **`v0.5.1` adds one term to the first-response formula** (`calib2`): the confidence of level t is `sigmoid(a + b·logit(m_t) + c·score + e·logit(m50_t))`, where `m50_t` is the probability mass of the top-1 node counted over the 50 best leaves. Ranking and the after-answer (`prefix`) confidences are unchanged.
 - `probabilityMass` is a share among top candidates, not a calibrated probability.
 - `dutyRate` is the basic columns only. Chapter 99 additional duties (Section 232, Section 301, etc.), anti-dumping duties, footnotes, and units of quantity are not included. **It is not the amount you will pay.**
 
@@ -205,8 +207,8 @@ The same computation is distributed as `zeiban.wasm` (`547,698` bytes with SIMD1
 
 ```sh
 # in the repository root; bundle/ is the folder from step 2
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.5.0/zeiban.wasm
-echo "03d59cb25d932f0b400cc59f39458c461040a9898379c0c793530dbdf78b9bff  zeiban.wasm" | sha256sum -c
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.5.1/zeiban.wasm
+echo "1ebf886dff10a2a12d02f7048be8bf16fb39e64720fc24a9fa11612156a36df4  zeiban.wasm" | sha256sum -c
 
 echo '{"name": "Womens tote bag"}' | node js/zeiban.mjs zeiban.wasm bundle
 ```
@@ -232,8 +234,8 @@ console.log(r.hsCode.code, r.sixDigit, r.dutyRate.general);   // 4202921500 4202
 pip install numpy torch tokenizers
 
 # in the repository root; bundle/ is the folder from step 2
-curl -L -o bundle/tokenizer.json https://github.com/ikenokazuki/zeiban/releases/download/v0.5.0/tokenizer.json
-curl -L -o bundle/bmx-tokenizer.json https://github.com/ikenokazuki/zeiban/releases/download/v0.5.0/bmx-tokenizer.json
+curl -L -o bundle/tokenizer.json https://github.com/ikenokazuki/zeiban/releases/download/v0.5.1/tokenizer.json
+curl -L -o bundle/bmx-tokenizer.json https://github.com/ikenokazuki/zeiban/releases/download/v0.5.1/bmx-tokenizer.json
 
 echo '{"name": "Womens tote bag"}' | python3 py/zeiban.py bundle
 ```
@@ -268,7 +270,7 @@ r = z.classify({'name': 'Womens tote bag', 'material': 'cotton canvas'})
 print(r['hsCode']['code'], r['sixDigit'], r['dutyRate']['general'])   # 4202921500 420292 6.3%
 ```
 
-Matches GitHub release `v0.5.0` identically. Earlier snapshots are at revisions `v0.4.0`, `v0.3.0` (on GitHub Release), and `v0.2.1`.
+Matches GitHub release `v0.5.1` identically. Earlier snapshots are at revisions `v0.5.0`, `v0.4.0`, `v0.3.0` (on GitHub Release), and `v0.2.1`.
 
 ## Accuracy
 
@@ -395,6 +397,21 @@ Accuracy and item counts per confidence band on held-out **test** items (`v0.4.0
 - At 6 digits, `112` of `720` items have `sixDigitConfidence >= 0.9` with **`95.5%`** accuracy.
 - At 10 digits, `22` of `622` items have `confidenceScore >= 0.9` with `81.8%` accuracy (below `90%`), and the `0.7–0.9` band on e-commerce titles is `0.532`; use questions or 3-state review routing rather than trusting single-shot 10-digit predictions alone.
 
+**`v0.5.1` confidence** (same four dev sets, refitted with the wide-pool term; test items and post-training rulings were scored once after freezing the candidate, 2026-12-04). The yardstick is now: at 6 digits, how often a high confidence is right, how many items get one, and how evenly across kinds of goods. Short titles often cannot be decided to 10 digits even by a person, so overall top-1 accuracy mostly reflects how much the input says.
+
+| Items | Digits | 0–0.5 | 0.5–0.7 | 0.7–0.9 | ≥ 0.9 |
+|---|---|---|---|---|---|
+| Ruling-like text (all 200) | 10 | 0.398 (118) | 0.680 (50) | 0.913 (23) | 0.778 (9) |
+| Ruling-like text (all 200) | 6 | 0.437 (71) | 0.571 (35) | 0.804 (56) | 0.947 (38) |
+| E-commerce titles (422) | 10 | 0.220 (287) | 0.487 (76) | 0.542 (48) | 0.818 (11) |
+| E-commerce titles (422) | 6 | 0.297 (155) | 0.495 (99) | 0.545 (121) | 0.915 (47) |
+| Everyday goods (98) | 6 | 0.333 (3) | 0.667 (9) | 0.960 (25) | 0.984 (61) |
+
+- At 6 digits, `146` of `720` items have `sixDigitConfidence >= 0.9` with **`95.2%`** accuracy (`v0.5.0`: `112`, `95.5%`). Japan Customs test items: title only `390 → 610` (`95.4% → 94.8%`), title + summary `152 → 457` (`98.0% → 98.9%`), facts only `78 → 213` (`96.2% → 93.0%`). Post-training rulings (name + description): `241 → 329` rows (`92.9% → 90.9%`).
+- At 10 digits nothing changes: `20` of `622` items at `>= 0.9` with `80.0%` (`16/20`, 95% interval `0.56–0.94`); the same band on post-training rulings is `94` rows at `92.6%`.
+- **The high-confidence band is uneven across kinds of goods.** On post-training rulings (dev, out-of-fold, `1,447` items), 6-digit accuracy at `>= 0.9` by true section is `0.41` for plastics/rubber (Ch. 39–40), `0.66` for base metals (Ch. 72–83), `0.78` for machinery/electrical (Ch. 84–85), and `0.93–1.00` elsewhere; by predicted section it is `0.58`, `0.81`, `0.87` (Ch. 94–97) and `>= 0.92` elsewhere. Goods of these kinds should be checked with the candidates and questions even when the confidence is high.
+- **Title-only ruling text** reaches `81.4%` at `sixDigitConfidence >= 0.9` (`263` rows; `v0.5.0`: `164` rows, `86.0%`). No rows of this form were used to fit the confidence.
+
 ## Speed and size
 
 Measured on an AMD EPYC VM (default 3 threads, 128 items `new_td[:64] + holdout2[:64]`, median `62.0` / p95 `199.6` tokens):
@@ -469,7 +486,7 @@ The daily watcher (`.github/workflows/watch.yml`) and weekly Customs Bulletin wa
 ## Strengths and limits
 
 - **Strengths**: CPU-only offline execution (`80.2 MB`, `~116 MB` RAM), deterministic outputs, calibrated 6d/10d confidences, bilingual `Flow B2` guided questions (max 5 choices, `diffLabel`, duty deltas), `5.55x` faster WASM SIMD128, optional SQLite FTS5 reference companion (`22.01 MB`), zero-retraining HTS updater, and full negative-result reporting.
-- **Limits**: Top-1 10-digit is not filing-ready (`32.0%` on short e-commerce titles, `49.7%` on ruling-like text); `conf >= 0.9` at 10 digits is `81.8%` (`< 90%`); US HTS only (core model does not read legal notes — use `zeiban-ref.sqlite` companion to inspect legal notes; basic duty columns only); slower than `v0.2.1` (`6–36 ms`) and `v0.3.0` (`55.1 MB`); ARM64 hardware not verified (no `aarch64` sysroot on CI/dev host).
+- **Limits**: Top-1 10-digit is not filing-ready (`32.0%` on short e-commerce titles, `49.7%` on ruling-like text); `conf >= 0.9` at 10 digits is `80.0%` (`16/20`, `< 90%`); even at `sixDigitConfidence >= 0.9`, plastics/rubber, base metals and machinery/electrical goods are right only `0.41–0.78` of the time on post-training rulings (dev), and title-only ruling text reaches `81.4%`; US HTS only (core model does not read legal notes — use `zeiban-ref.sqlite` companion to inspect legal notes; basic duty columns only); slower than `v0.2.1` (`6–36 ms`) and `v0.3.0` (`55.1 MB`); ARM64 hardware not verified (no `aarch64` sysroot on CI/dev host).
 
 ## What did not help
 
@@ -480,6 +497,8 @@ The daily watcher (`.github/workflows/watch.yml`) and weekly Customs Bulletin wa
   - **Extra collected data + 2-teacher sparse Top-K distillation (`ec12`, `b43` / `b44`)**: `b43` hurt Japan Customs (`-0.0159 [-0.0287, -0.0031]`), and `b44` trailed `b32` on the 4-set dev mean `G` (`-0.0040`, or `-0.0066` in Rust).
   - **Chile customs declaration English translations (`DIN` Ch. 84–85, `9,724` rows, `b45`)**: target `HAR_S16` 6d gained `+0.0053 [-0.0264, +0.0369]` (`p=0.8714`, missing `+0.030`), with `J` `-0.0054`.
   - **Marginalization/hierarchical post-processing (`M1`/`M3`) and 6-digit diversification (`G(λ=1)`) on `review` items**: no gain over `b32` (`G -0.004` to `-0.008`), and `G(λ=1)` lowered Top-5 recall on review-routed items across all sets (e.g. `R` 10d `27.0% → 15.4%`).
+
+- **v0.5.1 (confidence)**, none of which met the pre-set line on dev: per-section offsets in the confidence formula (accuracy at `>= 0.9` fell to `0.89` on post-training rulings); 13 features built from the model's own scores for the 10-digit confidence (log loss `0.577 → 0.591` with all of them); agreement with a second, separately trained model (still `0.65` 6-digit accuracy on plastics, base metals and machinery when both agree); and agreement with lexically retrieved rulings (`0.62 → 0.80` on those sections, short of `0.85`; the right 6-digit code is among the top-5 retrieved rulings for only `15%` of the confident misses).
 
 Older v0.1.0–v0.2.x experiments are listed in the [Japanese README](README.md#試して入れなかったもの).
 
