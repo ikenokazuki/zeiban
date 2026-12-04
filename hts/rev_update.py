@@ -222,7 +222,11 @@ def node_label(tr: T.Tree, i: int) -> str:
     return f'Other (other than: {sib})' + (':' if n.text.strip().endswith(':') else '')
 
 
-def build_canonical_levels(tr: T.Tree, recs: list[dict]) -> dict:
+def build_canonical_levels(tr: T.Tree, recs: list[dict], chapter_titles: dict[str, str] | None = None) -> dict:
+    """chapter_titles: 類の 2 桁 → 題名。USITC の JSON には類の題名が無いので、もとの一式から引き継いだものを渡す。
+    題名は、応答に出す文（label）にだけ入れる。新しい葉のベクトルと語の索引を作る文（texts）には入れない
+    （入れると、疑似の新設葉 80 葉の 1 位が 0.698 → 0.669 に下がった。2026-12-04 の実測）。"""
+    chapter_titles = chapter_titles or {}
     leaves = sorted(tr.leaf_of)
     codes = [sorted({c[:n] for c in leaves}) for n in LEVELS]
     index = [{c: i for i, c in enumerate(cs)} for cs in codes]
@@ -255,9 +259,9 @@ def build_canonical_levels(tr: T.Tree, recs: list[dict]) -> dict:
     labels = []
     for t in range(len(LEVELS)):
         for j, s in enumerate(texts[t]):
-            a = s.split(' > ')
-            b = texts[t - 1][parent[t][j]].split(' > ') if t else []
-            labels.append(' > '.join(a[len(b):]))
+            a = [x for x in s.split(' > ') if x]
+            b = [x for x in texts[t - 1][parent[t][j]].split(' > ') if x] if t else []     # 類の文は空。'' を 1 つと数えると、項の自分の文が落ちる
+            labels.append(' > '.join(x for x in ([] if t else [chapter_titles.get(codes[0][j], '')]) + a[len(b):] if x))
 
     rec_map = dict(zip((n.idx for n in tr.nodes if n.depth >= 0), recs))
     col = lambda i: tuple(' '.join((rec_map[i].get(k) or '').split()) for k in ('general', 'special', 'other')) if i in rec_map else ('', '', '')
@@ -559,7 +563,12 @@ def update_bundle(
     old_tr, _ = load_usitc_records(old_tree_path)
     new_tr, new_recs = load_usitc_records(new_tree_path)
     diff_obj = RD.diff(old_tr, new_tr)
-    new_lv = build_canonical_levels(new_tr, new_recs)
+    old_ch = sorted({bytes(r[:2]).decode('ascii') for r in old_sec['leaves']})
+    assert len(old_ch) == bman['n_nodes'][0], '類の数が目録と合わない'
+    # label の頭の n_nodes[0] 行が、類の題名。
+    # ponytail: 項が 1 つしか無い類は、この行が「題名 > 項の文」になる（いまの関税表には無い）。出てきたら、題名を別の欄で持つ
+    titles = dict(zip(old_ch, old_sec['label'].tobytes().decode('utf-8').split('\n')))
+    new_lv = build_canonical_levels(new_tr, new_recs, titles)
 
     node4, node4_n, n4_stats = rebuild_node4(src_dir, bman, old_sec, new_lv, diff_obj, strategy=strategy, wipe_leaves=wipe_leaves)
     bmx_secs = rebuild_bmx(src_dir, bman, old_sec, new_lv, diff_obj, wipe_leaves=wipe_leaves)
@@ -671,7 +680,7 @@ def demo() -> None:
         (td / 'new.json').write_text(json.dumps({'release': 'SYN2', 'records': new_recs}), encoding='utf-8')
 
         old_tr, _ = load_usitc_records(td / 'old.json')
-        lv0 = build_canonical_levels(old_tr, old_recs)
+        lv0 = build_canonical_levels(old_tr, old_recs, {'01': 'LIVE ANIMALS'})
         total0 = sum(lv0['n_nodes'])
         rng = np.random.default_rng(1)
         q0 = rng.integers(-7, 8, size=(total0, 256), dtype=np.int8)
@@ -718,6 +727,9 @@ def demo() -> None:
         ls = nman['sections']['leaves']
         new_leaves = [nbin[ls['offset'] + i * 10:ls['offset'] + (i + 1) * 10].decode('ascii') for i in range(4)]
         assert '0101290015' in new_leaves and '0102100000' in new_leaves
+        lb = nman['sections']['label']
+        labels = nbin[lb['offset']:lb['offset'] + lb['size']].decode('utf-8').split('\n')
+        assert labels[0].startswith('LIVE ANIMALS') and labels[1] == 'Live horses', labels[:2]      # 類の題名を引き継ぐ・項の文を落とさない
     print('demo ok')
 
 
