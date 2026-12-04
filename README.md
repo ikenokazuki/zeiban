@@ -665,7 +665,7 @@ v0.3.0 以降と同じく、読み手は 1 つ。土台が多言語のモデル�
 
 ### まだできていないこと
 
-- いま配っている一式は `2026HTSRev22` で作った（`2026HTSRev23` は商品の行が同じ型 A なのでコードはそのまま通用する）。`hts/rev_update.py` による更新手順を GitHub Actions 上のリリース自動発行まで繋ぐ処理はまだ自動化していない（ローカルでの実行・検証は完了）。
+- いま配っている一式は `2026HTSRev22` で作った（`2026HTSRev23` は商品の行が同じ型 A なのでコードはそのまま通用する）。商品の行が変わる版（型 B・C）が出ると、`watch.yml` のジョブ `rebuild` が `hts/rev_update.py` で一式を組み立て直し、`hts/rev_verify.py` の確かめを通ったものを下書きのリリースに置く（公開するかどうかは人が決める。型 A の版では作り直さないが、手で動かせる）。過去の版を使った試しは通っているが、実際の型 B・C の版ではまだ動いていない。
 
 ## 利点と限界
 
@@ -745,7 +745,7 @@ v0.3.0 以降と同じく、読み手は 1 つ。土台が多言語のモデル�
 | `releases/` | 関税率表の版ごとの JSON（gzip）と、索引 `index.json`（版の名前・日付・sha256・葉の数・型） |
 | `diffs/` | となり合う版の差分（増えた葉・消えた葉・文が変わった葉・消えた葉の行き先・型） |
 | `bulletins/` | 税関の公報から抜き出した、判例の取り消し・変更の告示 |
-| `hts/` | `tree.py`（JSON から木を作る）・`rev_diff.py`（差分）・`rev_remap.py`（正解の付け替え）・`rev_update.py`（再学習なし版更新）・`watch.py`（版の見張り）・`bulletin.py`（公報の見張り） |
+| `hts/` | `tree.py`（JSON から木を作る）・`rev_diff.py`（差分）・`rev_remap.py`（正解の付け替え）・`rev_update.py`（再学習なし版更新）・`rev_verify.py`（組み立て直した一式の確かめ）・`watch.py`（版の見張り）・`bulletin.py`（公報の見張り） |
 | `.github/workflows/` | 見張りの定期実行（版は毎日、公報は毎週） |
 
 道具の自己確認:
@@ -754,6 +754,7 @@ v0.3.0 以降と同じく、読み手は 1 つ。土台が多言語のモデル�
 python3 hts/rev_diff.py demo
 python3 hts/rev_remap.py demo
 python3 hts/rev_update.py demo
+python3 hts/rev_verify.py demo
 python3 hts/bulletin.py demo
 python3 hts/rev_remap.py check 2026HTSRev10 2026HTSRev11
 python3 py/zeiban.py demo
