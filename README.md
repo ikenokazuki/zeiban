@@ -51,7 +51,7 @@ cd zeiban/rs
 cargo build --release
 ```
 
-できるのは `rs/target/release/zeiban`（約 `0.9 MB`、`strip` 後 `959,432` B）。x86-64 の Linux で確かめた。AVX2 のある CPU では専用の計算（動的 `int8`・`K=64`）を使い、無い CPU では素の Rust の計算に自動で切り替わる（`ZEIBAN_PORTABLE=1` で強制可、`ZEIBAN_FP32=1` で FP32 計算）。Linux x86-64（`glibc` 環境）向けのビルド済みバイナリ `zeiban-linux-x86_64` もリリースに添付している（sha256 `e43242a477e553307fe647fa24b8d0d81fb7bd294548210d80523ac677037592`）。
+できるのは `rs/target/release/zeiban`（約 `0.9 MB`、`strip` 後 `959,432` B）。x86-64 の Linux で確かめた。AVX2 のある CPU では専用の計算（動的 `int8`・`K=64`）を使い、無い CPU では素の Rust の計算に自動で切り替わる（`ZEIBAN_PORTABLE=1` で強制可、`ZEIBAN_FP32=1` で FP32 計算）。Linux x86-64（`glibc` 環境）向けのビルド済みバイナリ `zeiban-linux-x86_64` もリリースに添付している（sha256 `9eaad8fd45e0b42dd5ae1c916c7bc268e4fa460779338db18c8531a270aa8926`）。
 
 ### 2. 一式を取る
 
