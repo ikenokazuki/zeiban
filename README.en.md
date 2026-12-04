@@ -4,22 +4,21 @@
 
 A small model that predicts the 10-digit code of the US Harmonized Tariff Schedule (HTS) from a product text (name, material, categories, description). It runs on CPU only and uses no LLM and no network at inference time.
 
-- **Compact**: one `80.2 MB` bundle (`zeiban.bin`, `80,206,488` bytes), about `116 MB` peak resident memory, `0.17 s` median per item (`p95 0.52 s` with AVX2; see [Speed and size](#speed-and-size)).
-- **Answers with its doubts**: the 10-digit code, calibrated confidence, alternates, the basic duty rate, and **guided clarifying questions (`Flow B2`, default `"questionMode": "guided"`)**: up to 3 turns (**attribute question -> 6-digit category `diffLabel` -> 10-digit leaf `diffLabel`**, max 5 options per turn, bilingual EN/JA). Supports 3-state confidence routing (`auto` / `ask` / `review`; legacy tree-split mode available via `"questionMode": "prefix"`).
-- **Follows tariff revisions**: a daily watcher archives every HTS release and diff, and **`hts/rev_update.py`** rebuilds tree, labels, duties, BMX, and `leaf_attr` without retraining (zero-shot `blend` recovers `92.7%` Top-5 on simulated newly-born leaves).
-- **English and Japanese** product texts, read by one multilingual reader.
-- **Three runtimes + optional reference companion**: native Rust binary, **WebAssembly with SIMD128 (`5.55x` faster in Node V8)**, and Python (`ZEIBAN_FP32=1` matches Python `16/16`), plus an optional stdlib-only SQLite FTS5 companion (**`zeiban-ref.sqlite`**, `22.01 MB`, `py/zeiban_ref.py`) for offline USITC legal notes (`117`) and public MIT CBP precedent rulings (`38,828`).
-- **v0.5.0** keeps 0-turn predictions **bit-identical (`1e-9`) to `v0.4.0`** while lifting held-out guided 10-digit accuracy (`Flow B2`, max 3 turns / <=5 choices) from `40.8%` to **`76.0%`** on the main English measure (`HSCodeComp` `32.0% -> 76.8%`). Earlier `v0.4.0` (`80.1 MB`), `v0.3.0` (`55.1 MB`), and `v0.2.1` (`61.0 MB`) bundles still work with the `v0.5.0` binary (see [Get the bundle](#2-get-the-bundle)).
-- **v0.5.1** changes no answer (top-5 codes and scores are identical to `v0.5.0` on every held-out item) and only revises the first-response confidence formula (`calib2` in the manifest; `zeiban.bin` is unchanged). Items with `sixDigitConfidence >= 0.9` grow from `112/720` to **`146/720`** on the test sets (accuracy `95.5% → 95.2%`), from `241` to `329` rows on post-training rulings (name + description, `92.9% → 90.9%`), and from `152` to `457` items on Japan Customs (name + summary, `98.0% → 98.9%`). The 10-digit high-confidence band is unchanged ([Calibration](#calibration)).
+The current version is `v0.5.1`. This file describes the current version only. What changed in each version, comparisons with earlier versions, and experiments that were not adopted are in [CHANGELOG.en.md](CHANGELOG.en.md).
 
-This file is a shorter English version of the [Japanese README](README.md), which is the complete write-up (all tables and additional earlier experiments).
+- **Compact**: one `80.2 MB` bundle (`zeiban.bin`, `80,206,488` bytes), about `118 MB` peak resident memory, `0.12 s` median per item (AVX2; p95 `0.42 s`; see [Speed and size](#speed-and-size)).
+- **Answers with its doubts**: the 10-digit code, calibrated confidence, alternates, the basic duty rate, and **clarifying questions**: up to 3 steps (attribute → 6 digits → 10 digits, at most 5 options each) with English and Japanese wording ([Questions and follow-up calls](#questions-and-follow-up-calls)).
+- **Follows tariff revisions**: a daily watcher archives every HTS release and diff. The tables inside the model (tree, row texts, duty rates, attributes) are data, not weights, and `hts/rev_update.py` rebuilds them for a new release without retraining ([Following tariff revisions](#following-tariff-revisions)).
+- **English and Japanese** product texts, read by one multilingual reader ([Japanese](#japanese)).
+- **Three runtimes + optional reference companion**: native Rust binary, WebAssembly, and Python, plus an optional stdlib-only SQLite FTS5 companion (**`zeiban-ref.sqlite`**, `22.0 MB`, `py/zeiban_ref.py`) for offline search of USITC legal notes (`117`) and public CBP rulings (`38,828`).
+
+This file is a shorter English version of the [Japanese README](README.md), which is the complete write-up.
 
 > **Read this first**
 >
-> - The top-1 10-digit code is not accurate enough to file a customs entry as is. On held-out test items (0-turn exact parity with `v0.4.0` + one-shot `v0.5.0` Flow B2 evaluation, 2026-12-03), 0-turn top-1 accuracy is `49.7%` at 10 digits and `61.4%` at 6 digits for ruling-like text, `32.0%` / `48.3%` for short e-commerce titles, and `92.9%` at 6 digits for everyday goods ([Test results](#test-results)). The intended use is to check the 6-digit code and calibrated confidence, and narrow 10 digits with the alternates and guided questions (answering `Flow B2` reaches `75.2%` on ruling-like text, `76.8%` on e-commerce titles, and `83.0%` on post-training rulings in <=3 turns with ~`4.3` options/turn).
-> - **v0.4.0 clearly improved on every held-out test set compared to v0.3.0 and v0.2.1.** The main English measure (mean 10-digit accuracy across ATLAS no-near-dups and HSCodeComp) rose from `0.365` (`v0.3.0`) to **`0.408`** (`+4.3 pts`, `95% CI [+1.0, +7.4]`; `+5.3 pts` vs `v0.2.1`). Post-training rulings (10 digits, name + description) rose from `0.387` to **`0.490`** (`+10.3 pts`), and Japan Customs 6-digit accuracy (name + description) rose from `0.739` to **`0.842`** (`+10.3 pts`).
-> - Targets set before development: e-commerce 10-digit accuracy met the `30%` target (`32.0%`), everyday goods 6-digit met `65%` (`92.9%`), ATLAS all-200 met `> 40%` (`54.5%`), and **6-digit accuracy at confidence ≥ 0.9 met `≥ 90%` (`95.5%` on 112 items)**. However, **10-digit accuracy at confidence ≥ 0.9 was `81.8%` (`22` of `622` items), missing the `90%` target**.
-> - Because 24 layers run on CPU, v0.4.0 is slower than v0.3.0 and v0.2.1 (`0.17 s` median / `p95 0.52 s` with AVX2, `0.98 s` median without AVX2). If maximum speed (`6–36 ms`) or a smaller `55.1 MB` bundle is needed, load the `v0.2.1` or `v0.3.0` bundle with the `v0.4.0` binary.
+> - The top-1 10-digit code is not accurate enough to file a customs entry as is. On held-out test items, top-1 accuracy without questions is `49.7%` at 10 digits and `61.4%` at 6 digits for ruling-like text, `32.0%` / `48.3%` for short e-commerce titles, and `92.9%` at 6 digits for everyday goods ([Test results](#test-results)). The intended use is to check the 6-digit code and the confidence, and narrow 10 digits with the alternates and the questions (answering the questions correctly reaches `75.2%` on ruling-like text, `76.8%` on e-commerce titles, and `83.0%` on post-training rulings within 3 questions of about `4.3` options each).
+> - Read the confidence mainly at 6 digits. `sixDigitConfidence >= 0.9` is given to `146` of `720` test items and is right `95.2%` of the time. `confidenceScore >= 0.9` (10 digits) is given to `20` of `622` items and is right `80.0%` of the time, short of `90%`. Plastics, base metals and machinery/electrical goods are wrong more often even at a high 6-digit confidence ([Calibration](#calibration)).
+> - A 24-layer reader runs on CPU: `0.12 s` median / p95 `0.42 s` per item with AVX2, `0.89 s` median without. If a faster or smaller bundle is needed, the current binary reads the bundles of earlier versions as they are (`v0.2.1`: `6–36 ms` per item, `61.0 MB`; `v0.3.0`: `55.1 MB`; see [CHANGELOG.en.md](CHANGELOG.en.md#using-earlier-bundles)).
 > - This is not a customs ruling or legal advice. Duty rates are the basic columns of the tariff schedule; additional duties are not included.
 
 ## Contents
@@ -31,10 +30,16 @@ This file is a shorter English version of the [Japanese README](README.md), whic
 - [Data](#data)
 - [Following tariff revisions](#following-tariff-revisions)
 - [Strengths and limits](#strengths-and-limits)
-- [What did not help](#what-did-not-help)
+- [Version history and what did not help](#version-history-and-what-did-not-help)
 - [License and attribution](#license-and-attribution)
 
 ## Usage
+
+There are three ways to run it. Input and response have the same form in all of them.
+
+- **Native Rust binary** (steps 1–3 below): fast and small. Build it with Rust, or take `zeiban-linux-x86_64` from [Releases](https://github.com/ikenokazuki/zeiban/releases/tag/v0.5.1).
+- **WebAssembly** ([below](#webassembly)): nothing to build; runs inside a JavaScript runtime without a separate process.
+- **Python** ([below](#python)): nothing to build; the same computation in torch and numpy.
 
 ### 1. Build the binary
 
@@ -46,7 +51,7 @@ cd zeiban/rs
 cargo build --release
 ```
 
-This produces `rs/target/release/zeiban` (about `0.9 MB`, `971,720` bytes stripped). Checked on x86-64 Linux. CPUs with AVX2 use dedicated dynamic `int8` (`K=64`) kernels; others fall back to plain Rust automatically (`ZEIBAN_PORTABLE=1` forces plain Rust; `ZEIBAN_FP32=1` forces FP32). A prebuilt `zeiban-linux-x86_64` binary (`glibc`) is also attached to [Releases](https://github.com/ikenokazuki/zeiban/releases/tag/v0.5.1) (sha256 `891cc74c5018523361297386ed0417996553bceb4a6b5e5088647300e5d96bfe`).
+This produces `rs/target/release/zeiban` (about `0.9 MB`, `971,720` bytes stripped). Checked on x86-64 Linux. CPUs with AVX2 use dedicated dynamic `int8` (`K=64`) kernels; others fall back to plain Rust automatically (`ZEIBAN_PORTABLE=1` forces plain Rust; `ZEIBAN_FP32=1` forces FP32). A prebuilt `zeiban-linux-x86_64` binary (`glibc`) is also attached to the release (sha256 `891cc74c5018523361297386ed0417996553bceb4a6b5e5088647300e5d96bfe`).
 
 ### 2. Get the bundle
 
@@ -60,7 +65,7 @@ echo "eccd69e03d6c78e48ea2f0df17b6d0c91cf617bfd8600eae4aa349e9428b133d  zeiban.b
 echo "5126028007a81702b0e3e0610ebacb45fa2be1f750fde8bed6cd311e9c9e7819  zeiban.json" | sha256sum -c
 ```
 
-Optionally, download the SQLite FTS5 reference companion pack (`zeiban-ref.sqlite`) for offline USITC legal notes and CBP precedent rulings (not required for inference):
+Optionally, download the SQLite FTS5 reference companion pack (`zeiban-ref.sqlite`) for offline USITC legal notes and CBP rulings (not required for inference):
 
 ```sh
 curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.5.1/zeiban-ref.sqlite
@@ -69,7 +74,7 @@ echo "37188c64e51671604759ceeeb89bbae3bd45e6720842052ae2844012fa9cabe7  zeiban-r
 echo "b65971d8da1973f80a7adedc11943916b84ea608c03bf3ff23304866219f5c5a  NOTICE.ref-pack.txt" | sha256sum -c
 ```
 
-Earlier bundles (`v0.1.0`–`v0.5.0`) remain in the releases. The `v0.5.1` binary also reads `v0.5.0` (`80.2 MB`; same `zeiban.bin` as `v0.5.1`, manifest without `calib2`), `v0.4.0` (`80.1 MB`, sha256 `0f9f87623057465ff58b2eea96b1e84efbdbd8b87b2c397eaaa6e8ab12b55fc4`), `v0.3.0` (`55.1 MB`, sha256 `5413a838519cb1cf2d27ea4c9043e37d84aef5dcb85735da28628db9dbd919f1`), and `v0.2.1` (`61.0 MB`, `6–36 ms`, sha256 `ba2f7883e9d37315c2c64137bd3fbe8d420eb0d552aa9e808b6e43b78a9653e0`) bundles (automatically falling back to legacy `"prefix"` questions when `leaf_attr` is absent). Replace `v0.5.1` in the URLs above if needed. A `v0.5.0` binary given the `v0.5.1` bundle ignores `calib2` and answers exactly as `v0.5.0` did.
+The bundles and binaries of earlier versions (`v0.1.0`–`v0.5.0`) remain in the releases, and the current binary reads earlier bundles as they are (sizes and sha256 of each: [CHANGELOG.en.md](CHANGELOG.en.md#using-earlier-bundles)).
 
 ### 3. Run
 
@@ -88,40 +93,44 @@ Input fields:
 | `material` | Material (optional) |
 | `categories` | Shop categories: a string or a list of strings (optional) |
 | `description` | Description (optional) |
-| `prefix` | Leading digits you already know: 2, 4, 6, 8 or 10 digits (optional; see below) |
-| `attrs` | Attribute answers map, e.g. `{"material": "textile_cotton"}` or `{"material": ["..."]}` (`null` to skip; optional, `v0.5.0`) |
-| `questionMode` | `"guided"` (default: `Flow B2` attribute + <=5-choice questions) or `"prefix"` (legacy `v0.4.0` tree splits; optional, `v0.5.0`) |
-| `attrMode` | Leaf attribute filter mode: `"wsoft"` (default weighted soft penalty), `"soft"`, or `"hard"` (optional, `v0.5.0`) |
-| `confirm` | In `"questionMode": "prefix"`, set `true` to ask from the top level without skipping confident levels (optional) |
+| `prefix` | Leading digits you already know: 2, 4, 6, 8 or 10 digits (optional; see [Questions and follow-up calls](#questions-and-follow-up-calls)) |
+| `attrs` | Answers to attribute questions, e.g. `{"material": "textile_cotton"}` or `{"material": ["..."]}` (`null` to skip; optional) |
+| `questionMode` | `"guided"` (default: attribute → 6-digit → 10-digit questions of at most 5 options) or `"prefix"` (asks the split of the tree directly, up to 30 options; optional) |
+| `attrMode` | How an attribute answer is applied: `"wsoft"` (default: weighted penalty on leaves that do not match), `"soft"`, or `"hard"` (optional) |
+| `confirm` | With `"questionMode": "prefix"`, `true` asks from the top level without skipping confident levels (optional) |
 
 Material and categories work better in their own fields than inside the description. Input is cut at 256 tokens.
 
-Example response (long strings shortened with "…"):
+Example response (formatted; long strings shortened with "…", one alternate and two options shown):
 
 ```json
 {
   "hsCode": {
-    "code": "4202921500",
-    "description": "ARTICLES OF LEATHER; … > Travel, sports and similar bags: > With outer surface of textile materials: > Of vegetable fibers and not of pile or tufted construction: > Of cotton (369)"
+    "code": "4202924500",
+    "description": "ARTICLES OF LEATHER; … > Trunks, suitcases, … > Other: > With outer surface of sheeting of plastics or of textile materials: > Travel, sports and similar bags: > Other (other than: With outer surface of textile materials)"
   },
   "sixDigit": "420292",
-  "confidenceScore": 0.79,
-  "sixDigitConfidence": 0.85,
+  "confidenceScore": 0.45,
+  "sixDigitConfidence": 0.87,
   "dutyRate": {
-    "general": "6.3%",
-    "special": "Free (AU,BH,CL,CO,IL,JO,KR,MA,OM,P,PA,PE,S,SG) 4.9% (CA)",
-    "other": "40%"
+    "general": "20%",
+    "special": "Free (A,AU,BH,CL,CO,D,IL, JO,KR,MA,NP,OM,P,PA,PE,R,S, SG) 17.5% (E)",
+    "other": "45%"
   },
   "alternates": [
-    {"code": "4202923131", "description": "… > With outer surface of textile materials: > Of man-made fibers > Other (670)", "probabilityMass": 0.088, "dutyRate": {"general": "17.6%", "special": "…", "other": "65%"}}
+    {"code": "4202923131", "description": "… > With outer surface of textile materials: > Of man-made fibers > Other (670)", "probabilityMass": 0.33, "dutyRate": {"general": "17.6%", "special": "…", "other": "65%"}}
   ],
   "questions": [
     {
-      "digits": 10,
-      "ask": false,
-      "confidence": 0.79,
+      "kind": "heading6",
+      "digits": 6,
+      "prompt": "Which 6-digit product category best matches?",
+      "promptJa": "最も近い製品区分（6桁）はどれですか？",
+      "ask": true,
+      "confidence": 0.87,
       "options": [
-        {"prefix": "4202921500", "label": "Travel, sports and similar bags: > … > Of cotton (369)", "code": "4202921500", "probabilityMass": 0.77, "dutyRate": {"general": "6.3%", "special": "…", "other": "40%"}}
+        {"prefix": "420292", "label": "Other: > With outer surface of sheeting of plastics or of textile materials:", "diffLabel": "Other: > With outer surface of sheeting of plastics or of textile materials:", "code": "4202924500", "probabilityMass": 0.99, "dutyRate": {"general": "20%", "special": "…", "other": "45%"}},
+        {"prefix": "420291", "label": "Other: > With outer surface of leather or of composition leather:", "diffLabel": "Other: > With outer surface of leather or of composition leather:", "code": "4202919030", "probabilityMass": 0.007, "dutyRate": {"general": "4.5%", "special": "…", "other": "35%"}}
       ]
     }
   ],
@@ -142,55 +151,52 @@ Response fields:
 | `questions` | Zero or one question at the place where the candidates split |
 | `htsRelease` | The HTS release this bundle was built from |
 | `codes`, `scores` | The top 5 codes and scores (for checking) |
-| `reader` | Present (`"ja"`) only when running `v0.2.x` bundles with the Japanese second reader |
 
 A second argument to the binary changes the number of top answers (default 5).
 
 ### Questions and follow-up calls
 
-When the text alone does not decide the code, the model returns where it is unsure as a question. On `v0.5.0` bundles, `"questionMode": "guided"` (**Flow B2**) is enabled by default, narrowing items in up to 3 concise turns (**<= 5 choices** each). Pass `"questionMode": "prefix"` to use the legacy `v0.4.0` tree-split question mode.
+When the text alone does not decide the code, the model returns where it is unsure as a question. There are at most 3 steps, each with at most 5 options, with English (`prompt`, `label`) and Japanese (`promptJa`, `labelJa`) wording.
 
-**Guided mode (`"guided"` / Flow B2, default)**:
-
-1. **Attribute (`kind: "attribute"`, turn 1 only when unanswered)**: Picks the attribute (`material`, `construction`, `role`, `gender_age`, `power_type`, `domain_use`, `threshold`) maximizing expected leaf entropy reduction (IG) over the candidate pool, with EN/JA prompts (`prompt`, `promptJa`) and options (`value`, `label`, `labelJa`, collapsing 6+ options into `isOther: true`). Pass the answer back in `attrs`; all 19,926 leaves are soft-penalized (`"wsoft"`, with empty-set safety fallback).
-2. **6-digit heading (`kind: "heading6"`)**: Groups candidates into up to 5 6-digit branches with shortest distinguishing **`diffLabel`** and `dutyRate`. Pass the chosen `prefix` back.
-3. **10-digit leaf (`kind: "leaf10"`)**: Presents up to 5 final 10-digit items with `diffLabel` and `dutyRate`.
+1. **Attribute (`kind: "attribute"`, first call only)**: asks for the one attribute among seven kept per leaf (`material`, `construction`, `role`, `gender_age`, `power_type`, `domain_use`, `threshold`) that best separates the top candidates (values from the sixth on are merged into one `isOther: true` option). Pass the answer back in `attrs`; leaves that do not match are penalized.
+2. **6 digits (`kind: "heading6"`)**: groups the top candidates by their first 6 digits into at most 5 options. Each option carries `diffLabel` (the part of the wording that differs from the other options) and `dutyRate`. Pass the chosen option's `prefix` back.
+3. **10 digits (`kind: "leaf10"`)**: at most 5 of the remaining 10-digit lines, with `diffLabel` and `dutyRate`.
 
 ```sh
 echo '{"name": "Mens crew neck t-shirt", "attrs": {"material": "textile_cotton"}}' | ../rs/target/release/zeiban .
 echo '{"name": "Mens crew neck t-shirt", "attrs": {"material": "textile_cotton"}, "prefix": "610910"}' | ../rs/target/release/zeiban .
 ```
 
-**Legacy `"prefix"` mode (and `confirm`)**:
+`ask` marks a question worth asking: it is `true` when the 10-digit confidence is below `0.7` (for the 6-digit question, when either the 6-digit or the 10-digit confidence is). `confidence` is the 6-digit confidence on the 6-digit question and the 10-digit confidence on the other two.
 
-Passing `"questionMode": "prefix"` (or loading a pre-`v0.5.0` bundle) reproduces `v0.4.0` questions: find the first level below confidence `0.7` (or top split if `"confirm": true`) and return up to 30 branches. Every call is stateless and returns an answer; `questions` can be ignored if only single-pass predictions are needed.
+`"questionMode": "prefix"` asks the split of the tree directly (a bundle without an attribute table, i.e. one from an earlier version, always answers in this form): going down from the top level, it asks the first level whose confidence is below `0.7`, with up to 30 options. `"confirm": true` asks from the top level without skipping confident levels.
+
+Every call returns an answer and the binary keeps no state. The question is an extra field; it can be ignored if only the top answer is needed.
 
 ### Confidence and duty rates
 
-- In `v0.3.0`, `confidenceScore` and `sixDigitConfidence` were fitted on non-training tuning rows (ruling-like text and rewrites). **For `v0.4.0`, they use equal-weight calibration coefficients fitted across the 4 dev sets (`HSCodeComp`, `ATLAS`, new rulings dev half, and Japan Customs 6d)**, eliminating severe overconfidence on short e-commerce titles ([Calibration](#calibration)).
-- **`v0.5.1` adds one term to the first-response formula** (`calib2`): the confidence of level t is `sigmoid(a + b·logit(m_t) + c·score + e·logit(m50_t))`, where `m50_t` is the probability mass of the top-1 node counted over the 50 best leaves. Ranking and the after-answer (`prefix`) confidences are unchanged.
-- `probabilityMass` is a share among top candidates, not a calibrated probability.
+- `confidenceScore` and `sixDigitConfidence` estimate the probability that the top code is right up to that digit. The coefficients were fitted with equal weight on four development sets (e-commerce titles, ruling-like text, post-training rulings, Japan Customs rulings).
+- On the first response (no `prefix`), the confidence of level t is `sigmoid(a + b·logit(m_t) + c·score + e·logit(m50_t))`. `m_t` is the share of the top-5 probability that sits on the same node as the top answer, and `m50_t` is the same share counted over the 50 best leaves (`calib2` in the manifest). After an answer (`prefix` given), separate coefficients (`calibPrefix`) are used and the confidence of the answered levels is 1.
+- How often a high confidence is right is in [Calibration](#calibration). Read mainly the 6-digit confidence.
+- `probabilityMass` is a share among the top candidates, not a calibrated probability.
 - `dutyRate` is the basic columns only. Chapter 99 additional duties (Section 232, Section 301, etc.), anti-dumping duties, footnotes, and units of quantity are not included. **It is not the amount you will pay.**
 
-### 3-state confidence routing
+### Routing by confidence
 
-With the standard `v0.4.0` API (`tau=0.70`, `confirm=false`, zero runtime code changes), callers can route items into **auto-decide / ask 1–2 questions / human review**:
+Drawing a line on the confidence in the caller and routing items into **accept as is / ask 1–2 questions / human review** balances effort against correctness.
 
-1. After the initial call, accept immediately (`auto`) if `sixDigitConfidence >= 0.70` (6-digit mode) or `confidenceScore >= 0.65` (10-digit mode).
-2. Otherwise, prompt `questions[0]` up to `max_q = 2` turns (passing `prefix` back) while `questions[0].digits` is at or above the target level and the user matches an option; decide (`resolved`) if the target confidence reaches the threshold, otherwise route to `review`.
-3. For items routed to `review`, display the standard score-ordered top-5 `alternates` (`L5`); alternative 6-digit diversification (`G(λ=1)`) lowered or tied Top-5 recall across all sets.
+1. After the first call, accept the answer if the confidence of the digits you need is at or above the line.
+2. Otherwise show `questions[0]` up to 1–2 times and call again with the answer. Accept once the confidence reaches the line.
+3. If it does not, pass the item to a person together with the top 5 (`alternates`).
 
-| Mode (`max_q=2`, `confirm=false`) | Dev 5-fold OOF Macro decided / **acc** (avg q) | Held-out test (`ATLAS` dedup / `HSCodeComp` / `Sora` / `JPC td`) |
-|---|---|---|
-| **6-digit** (`sixDigitConfidence >= 0.70`) | `89.7%` / **`87.6%`** (`0.45` q) | decided **`91.0% / 82.0% / 95.9% / 97.0%`**, acc **`84.1% / 79.2% / 97.9% / 95.6%`** |
-| **10-digit** (`confidenceScore >= 0.65`) | `74.5%` / **`87.7%`** (`0.86` q) | decided **`74.3% / 64.9%`**, acc **`82.2% / 79.9%`** |
+Choose the line from the band table in [Calibration](#calibration) (at `sixDigitConfidence >= 0.9`, test items are right `95.2%` of the time). Numbers measured with the confidence of an earlier version at the lines `0.70` (6 digits) and `0.65` (10 digits) are in [CHANGELOG.en.md](CHANGELOG.en.md#3-state-confidence-routing).
 
 ### Optional reference companion (CBP rulings & USITC legal notes FTS5)
 
 For low-confidence review and legal verification, [`py/zeiban_ref.py`](py/zeiban_ref.py) (Python 3 stdlib only, zero external packages) queries the optional read-only SQLite FTS5 pack `zeiban-ref.sqlite` (`22.01 MB`, `+0 KB` anonymous RAM):
 
 - **Contents**: `117` USITC `2026HTSRev22` section/chapter legal notes & exclusion clauses (Public Domain) + `38,828` non-reserved training rulings (`< 2025-10-01`) from `fklc/cbp-rulings-past-2012` (MIT License; strictly isolated from all eval splits).
-- **Performance**: `search` p50 `20.1 ms` / p95 `43.5 ms`; `enrich` p50 `19.3 ms` / p95 `47.4 ms`. Completely independent from core `zeiban` inference latency, memory, and 0-turn scores.
+- **Performance**: `search` p50 `20.1 ms` / p95 `43.5 ms`; `enrich` p50 `19.3 ms` / p95 `47.4 ms`. Completely independent from core `zeiban` inference latency, memory, and scores.
 
 ```sh
 python3 py/zeiban_ref.py search bundle/zeiban-ref.sqlite "cotton knitted t-shirt" -n 5
@@ -199,11 +205,11 @@ python3 py/zeiban_ref.py notes bundle/zeiban-ref.sqlite 61 62 --query "cotton kn
 
 ### Embedding it in another system
 
-The binary answers one line per input line. Keep it running and feed it lines so the bundle load time (`~23 ms`) is paid once. Add a thin HTTP wrapper if needed.
+The binary answers one line per input line. Keep it running and feed it lines so the bundle load time (about `20 ms`) is paid once. There is no HTTP server inside; add a thin wrapper if needed.
 
 ### WebAssembly
 
-The same computation is distributed as `zeiban.wasm` (`547,698` bytes with SIMD128 enabled, zero imports: touches no files and no network).
+The same computation is distributed as `zeiban.wasm` (`554,461` bytes, SIMD128, zero imports: it touches no files and no network; the caller reads the bundle and passes it in).
 
 ```sh
 # in the repository root; bundle/ is the folder from step 2
@@ -222,13 +228,13 @@ const r = z.classify({ name: 'Womens tote bag', material: 'cotton canvas' });
 console.log(r.hsCode.code, r.sixDigit, r.dutyRate.general);   // 4202921500 420292 6.3%
 ```
 
-- **v0.5.0 enables WASM SIMD128 (`core::arch::wasm32::i32x4_dot_i16x8` / `f32x4_*`)**, speeding up Node V8 execution by **`5.55x`** (`8,303 ms -> 1,496 ms` on 5 items; frozen release binary runs 5 items in `1,284.5 ms`, **`256.9 ms/item`** avg, `250.8 ms` load) with `4.77e-6` max score difference (`5/5` Top-5 exact match) vs `v0.4.0` scalar WASM, and `10/10` multi-turn agreement across Native Rust, WASM, and Python (`~0.2` max log-score variance from 24-layer dynamic `int8` rounding boundaries).
-- WebAssembly runs single-threaded (`80.2 MB` bundle lives inside wasm memory); use the native AVX2 binary for maximum throughput.
+- It uses WASM SIMD128. In Node V8, 5 items take `1,284.5 ms` (`256.9 ms/item` on average, `250.8 ms` to load). On a 10-item multi-turn check, the top answer and the questions matched the native binary and Python (scores can differ by up to about `0.2` at the rounding boundaries of the 24-layer dynamic `int8` path).
+- WebAssembly runs single-threaded (the `80.2 MB` bundle lives inside wasm memory); use the native AVX2 binary for maximum throughput.
 - Build reproducibly with `rs/build-wasm.sh` (Rust `1.91.1`, `wasm32-unknown-unknown`, `wasm-ld` `21.1.7`, `+simd128` enabled by default). Six C-ABI exports: `zb_alloc`, `zb_free`, `zb_load`, `zb_classify`, `zb_out_ptr`, `zb_out_len`.
 
 ### Python
 
-`py/zeiban.py` runs the 24-layer reader in torch (FP32) and scoring/BMX/calibration/attribute & guided questions in numpy. Place `tokenizer.json` and `bmx-tokenizer.json` next to the bundle.
+`py/zeiban.py` runs the 24-layer reader in torch (FP32) and the rest (lexical scores, tree scoring, confidence, questions) in numpy. Place `tokenizer.json` and `bmx-tokenizer.json` next to the bundle.
 
 ```sh
 pip install numpy torch tokenizers
@@ -250,12 +256,12 @@ r = z.classify({'name': 'Womens tote bag', 'material': 'cotton canvas'})
 print(r['hsCode']['code'], r['sixDigit'], r['dutyRate']['general'])   # 4202921500 420292 6.3%
 ```
 
-- Matches Rust `ZEIBAN_FP32=1` `16/16` (max score diff `5.9e-5` across initial + follow-up items). Default `AVX2 int8` (`K=64`) matches `15/16` top-1 and `16/16` questions (max diff `0.31` from dynamic `int8` rounding). Also loads `v0.3.0` (`8/8`) and `v0.2.x` (`Zeiban('bundle', 'zeiban-encoder')`) bundles.
+- Matches the native binary run with `ZEIBAN_FP32=1` on `16/16` items (max score difference `5.9e-5` across first and follow-up calls). The default `AVX2 int8` (`K=64`) path matches on `15/16` top answers and `16/16` questions (scores differ by up to `0.31` from dynamic `int8` rounding). Bundles of earlier versions can be loaded too ([CHANGELOG.en.md](CHANGELOG.en.md#using-earlier-bundles)).
 - Checked with Python 3.11, torch 2.9 (CPU), numpy 2.4, tokenizers 0.22.
 
 ### Hugging Face
 
-The official bundle, tokenizer definitions, and `zeiban.py` are hosted at <https://huggingface.co/ikeno-ada/zeiban>:
+The bundle, the tokenizer definitions, and `zeiban.py` are also hosted in one folder at <https://huggingface.co/ikeno-ada/zeiban>:
 
 ```python
 import sys
@@ -270,134 +276,120 @@ r = z.classify({'name': 'Womens tote bag', 'material': 'cotton canvas'})
 print(r['hsCode']['code'], r['sixDigit'], r['dutyRate']['general'])   # 4202921500 420292 6.3%
 ```
 
-Matches GitHub release `v0.5.1` identically. Earlier snapshots are at revisions `v0.5.0`, `v0.4.0`, `v0.3.0` (on GitHub Release), and `v0.2.1`.
+The content is the same as GitHub release `v0.5.1` (same sha256 for `zeiban.bin` and `zeiban.json`). Earlier versions are at revisions `v0.5.0`, `v0.4.0`, and `v0.2.1` (`v0.3.0` is on GitHub Releases only).
 
 ## Accuracy
 
 ### How it was measured
 
 - **Metric**: top-1 exact match at 10 digits and 6 digits.
-- **Test items** (held out):
-  - Ruling-like text: ATLAS test 200 items (main reading uses the 145 items left after removing 55 near-duplicates of training rows).
-  - Short e-commerce titles: 422 items of HSCodeComp (2/3 held-out random split).
+- **Test items** (held out for the final scoring):
+  - Ruling-like text: ATLAS test 200 items (the main reading uses the 145 items left after removing 55 near-duplicates of training rows).
+  - Short e-commerce titles: 422 items of HSCodeComp (a random 2/3 split made before looking at results).
   - Everyday goods: 98 items from Sora's evaluation set (6-digit gold labels).
-  - Japan Customs rulings: 1,788 items (6-digit gold labels; `1,787` non-empty for facts-only).
-- **v0.5.0 & v0.4.0 were scored on the test items once** (`2026-12-03`). `v0.5.0` was verified to match `v0.4.0` 0-turn predictions within `1e-9` across all EN/JA test sets and post-training rulings, and then evaluated one-shot for `Flow B2` guided questions; nothing was changed afterwards. Prior test evaluations were v0.1.0 (`2026-11-16`) and v0.3.0 (`2026-11-18`); no model or threshold was ever tuned on test results.
-- **New rulings**: 2,997 post-2025-10-01 rows from `fklc/cbp-rulings-past-2012`. Half (`1,594`) were used during development and calibration; the other half (`1,403` rows, `910` rulings) was scored once per release.
-- **Development items** (`134` ATLAS dedup, `210` HSCodeComp, `52` Sora, `858` Japan Customs): used for architecture/distillation comparisons and §78 calibration, then checked via the pre-registered adoption gate before unsealing test splits.
-- **Note on dev EC `holdout` (568 rows)**: where cited (`0.4137 → 0.5070` 10-digit), reference labels are LLM teacher labels (Gemini Decision 1 teacher agreement, **not** human gold).
-- Intervals are 95% from 2,000 item-level bootstrap resamples.
+  - Japan Customs rulings: 1,788 items (6-digit gold labels; [Japanese](#japanese)).
+- **Post-training rulings**: 2,997 rows issued after the training data, from `fklc/cbp-rulings-past-2012`. Half (`1,594` rows) is used during development and to fit the confidence; the other half (`1,403` rows, `910` rulings) is used only to score a frozen version ([Rulings issued after the training data](#rulings-issued-after-the-training-data)).
+- **Development items** (`134` ATLAS without near-duplicates, `210` HSCodeComp, `52` everyday goods, `858` Japan Customs): used for training choices, fitting the confidence, and choosing the design.
+- **Test items are scored once, after a version is frozen.** Weights, coefficients and code are not changed after seeing the result. They have been used five times so far (`v0.1.0`, `v0.3.0`, `v0.4.0`, `v0.5.0`, `v0.5.1`; the Japan Customs test items seven times), and no design or coefficient was ever chosen from a test result. Of the numbers in this file, the answers without questions (top-1, top-5) have not changed since `v0.4.0` (checked item by item), the question flows were scored with `v0.5.0`, and the confidence with `v0.5.1`.
+- The sets are small, so differences of a few points are not meaningful. Intervals are 95% from item-level bootstrap resamples.
 
 ### Test results
 
-v0.2.1 and v0.3.0 were evaluated alongside v0.4.0 on the exact same items and verified to match historical records within `1e-9`.
-
-| | Bundle size | Ruling-like text (145), 10d / 6d | E-commerce titles (422), 10d / 6d | Everyday goods (98), 6d |
+| | Needed at run time | Ruling-like text, 10d / 6d | E-commerce titles, 10d / 6d | Everyday goods, 6d |
 |---|---|---|---|---|
-| **zeiban v0.4.0 / v0.5.0 (0-turn)** | `80.1–80.2 MB` | **0.497** / **0.614** | **0.320** / **0.483** | **0.929** |
+| Items | | 145 | 422 | 98 |
+| **zeiban (no questions)** | CPU, 80.2 MB | **0.497** / **0.614** | **0.320** / **0.483** | **0.929** |
 | – 95% interval | | 0.414–0.579 / 0.538–0.690 | 0.277–0.363 / 0.436–0.531 | 0.878–0.969 |
 | – gold code in top 5 | | 0.676 / 0.800 | 0.583 / 0.652 | 0.959 |
-| – **v0.5.0 guided (`Flow B2 always`, 3 q, ~4.3 opts)** | | **0.752** / **0.862** | **0.768** / **0.810** | **0.990** |
-| – after 1 `prefix` question (`v0.4.0 always`) | | 0.600 / — | 0.491 / 0.647 | 0.939 |
-| zeiban v0.3.0 | `55.1 MB` | 0.462 / 0.545 | 0.268 / 0.419 | 0.908 |
-| zeiban v0.1.0–v0.2.1 | `57.5–61.0 MB` | 0.462 / 0.586 | 0.249 / 0.384 | 0.908 |
-| **v0.4.0 − v0.3.0** (paired, 95% CI) | | +0.034 [−0.021, +0.090] / **+0.069 [+0.007, +0.131]** | **+0.052 [+0.017, +0.085]** / **+0.064 [+0.024, +0.102]** | +0.020 [−0.010, +0.061] |
-| v0.4.0 − v0.2.1 (paired, 95% CI) | | +0.034 [−0.034, +0.103] / +0.028 [−0.048, +0.097] | **+0.071 [+0.031, +0.109]** / **+0.100 [+0.052, +0.142]** | +0.020 [−0.010, +0.061] |
-| Lexical index alone (`v0.2.x` BMX) | CPU | 0.352 / 0.448 | 0.156 / 0.270 | 0.765 |
-| Public 6-digit model (`Kenpache`, 570M) | CPU | — / 0.731 | — / 0.353 | 0.786 |
+| – **after 3 questions answered correctly** (always-ask flow) | CPU, 4.3 options on average | **0.752** / **0.862** | **0.768** / **0.810** | **0.990** |
+| Lexical index alone (no model; measured with the index of an earlier version) | CPU | 0.352 / 0.448 | 0.156 / 0.270 | 0.765 |
+| Public 6-digit model (`Kenpache`, 570M parameters) | CPU | — / 0.731 | — / 0.353 | 0.786 |
 
-On all 200 ATLAS test items, v0.4.0 scores `0.545` / `0.660` (`0.695` / `0.810` top-5), vs v0.3.0 `0.515` / `0.600` and v0.2.1 `0.520` / `0.640`. The main English measure (mean 10-digit across ATLAS 145 and HSCodeComp 422) rose from `0.355` (`v0.2.1`) / `0.365` (`v0.3.0`) to **`0.408`** (`+0.043 [+0.010, +0.074]` vs v0.3.0).
+- On all 200 ATLAS test items: `0.545` at 10 digits, `0.660` at 6 digits, `0.695` / `0.810` in the top 5.
+- The main English measure (mean 10-digit accuracy across ATLAS 145 and HSCodeComp 422) is `0.408`.
 
 Targets set before development:
 
-| Target | v0.4.0 | | v0.3.0 | v0.1.0 |
-|---|---|---|---|---|
-| Everyday goods, 6 digits ≥ 65% | `92.9%` | met | `90.8%` met | `90.8%` met |
-| ATLAS test (all 200), 10 digits > 40.0% (Atlas) | `54.5%` | met | `51.5%` met | `52.0%` met |
-| HSCodeComp test (422), 10 digits ≥ 30% | **`32.0%`** | **met** | `26.8%` not met | `24.9%` not met |
-| Accuracy ≥ 90% among answers with confidence ≥ 0.9 | 10d `81.8%` (`22` items), 6d `95.5%` (`112` items) | not met (10d) | `85.7%` / `86.7%` not met | `90.9%` / `95.3%` met |
-| Bundle size / resident memory / latency (initial `60 MB / 80 MB / 1 s`; updated 24L budget `80 MB / 200 MB / p95 550 ms`) | `80.1 MB`, `115.5 MB`, `p95 0.52 s` | met (24L budget) | `55.1 MB`, `75.6 MB`, `p95 0.33 s` met | `57.5 MB`, `74.3 MB`, `p95 30 ms` met |
+| Target | Current version | |
+|---|---|---|
+| Everyday goods (98), 6 digits ≥ 65% | `92.9%` | met |
+| ATLAS test (all 200), 10 digits > 40.0% (Atlas) | `54.5%` | met |
+| HSCodeComp test (422), 10 digits ≥ 30% | `32.0%` | met |
+| Accuracy ≥ 90% among answers with confidence ≥ 0.9 | 6d `95.2%` (`146` items), 10d `80.0%` (`20` items) | 6d met, 10d not met |
+| Bundle size / resident memory / latency (`80 MB` / `200 MB` / p95 `550 ms`) | `80.2 MB`, `117.6 MB`, p95 `0.42 s` | met |
+
+The size, memory and latency target was `60 MB` / `80 MB` / `1 s` at the start; it was revised to the values above when the reader became 24 layers.
 
 ### Rulings issued after the training data
 
-On the reserved half (`1,403` rows, `910` rulings; `1,291` rows have 10-digit leaves in the current schedule) from `fklc/cbp-rulings-past-2012` (dated 2025-10-01 to 2026-07-23, scored once per release):
+Rows from `fklc/cbp-rulings-past-2012` dated 2025-10-01 to 2026-07-23 (2,997 rows) are in neither the training data nor the index. They are split in half by ruling number: one half (`1,594` rows) is used in development and to fit the confidence, the other (`1,403` rows, `910` rulings) only to score a frozen version.
 
-| Input | v0.2.1 10d | 10d Top-1 (`v0.3.0 → v0.4.0`) | 6d Top-1 (`v0.3.0 → v0.4.0`) | 4d Top-1 (`v0.3.0 → v0.4.0`) | Top-5, 10d (`v0.2.1 → v0.3.0 → v0.4.0`) |
+| Rows | Input | 10d top-1 | 6d top-1 | 4d top-1 | Gold 10d code in top 5 |
 |---|---|---|---|---|---|
-| Name + description | `0.270` | `0.387 →` **`0.490`** (`+0.103 [+0.077, +0.130]`) | `0.533 →` **`0.623`** (`+0.090`) | `0.649 →` **`0.724`** | `0.528 → 0.659 →` **`0.722`** |
-| Name only | `0.149` | `0.225 →` **`0.274`** (`+0.050 [+0.030, +0.068]`) | `0.316 →` **`0.357`** (`+0.041`) | `0.435 →` **`0.461`** | `0.300 → 0.410 →` **`0.446`** |
+| **Reserved half** (1,403) | Name + description | **0.490** | **0.623** | **0.724** | **0.722** |
+| 〃 | Name only | **0.274** | **0.357** | **0.461** | **0.446** |
 
-- With 3-state confidence routing (`max_q=2, confirm=false`) on name + description: 6-digit decided rate **`88.8%`**, decided accuracy **`86.7%`** (`0.45` avg q); 10-digit (`1,291` rows) decided rate **`76.6%`**, decided accuracy **`91.8%`** (`0.84` avg q).
-- **`v0.5.0` (`1e-9` exact 0-turn match with `v0.4.0`) with `Flow B2` guided questions** (avg `4.38–4.46` choices): 10-digit (`1,291` rows) reaches `b2_ask` **`0.490 → 0.603 → 0.743 → 0.787`** (`1.32` avg q) and `b2_always` **`0.490 → 0.607 → 0.773 → 0.830`** (`[0.809, 0.849]`, `1.92` avg q); 6-digit (`1,403` rows) reaches **`0.850`**.
+10 digits are counted on the `1,291` rows whose gold code is a 10-digit line of the current schedule.
 
-### Development items
+- With questions answered correctly (always-ask flow, name + description): 10 digits `0.490 → 0.607 → 0.773 → 0.830` (3 questions; 95% interval `0.809–0.849`; `1.92` questions on average), 6 digits `0.850`.
+- The training data contains rulings from the same source up to 2025-09. The similar writing style makes this set easier than text from other sources.
+- Accuracy per confidence band (row counts in parentheses):
 
-| | Items | v0.2.1 | v0.3.0 | **v0.4.0** | `v0.4.0 − v0.3.0` |
-|---|---|---|---|---|---|
-| Ruling-like text (ATLAS, dedup), 10d | 134 | 0.463 | 0.425 | **0.433** | +0.007 [−0.045, +0.060] |
-| 〃 6d | 134 | 0.679 | 0.634 | **0.657** | +0.022 [−0.045, +0.082] |
-| Ruling-like text (ATLAS, all), 10d | 200 | 0.525 | 0.485 | **0.500** | +0.015 [−0.025, +0.055] |
-| E-commerce titles (HSCodeComp), 10d | 210 | 0.262 | 0.371 | **0.410** | +0.038 [−0.010, +0.090] |
-| 〃 6d | 210 | 0.381 | 0.510 | **0.562** | +0.052 [−0.005, +0.110] |
-| Everyday goods, 6d | 52 | 0.923 | 0.942 | **0.942** | +0.000 [+0.000, +0.000] |
-| Main measure (mean 10d) | | 0.362 | 0.398 | **0.421** | +0.023 [−0.015, +0.062] |
-
-Pre-registered adoption gate passed (`adopt=True`, zero watched drops). On the same dev items, Japan Customs (`858` rows, 6d) scored `t: 0.714`, `td: 0.855`, `f: 0.697` (vs v0.3.0 `0.603`, `0.776`, `0.550`).
+  | Input | Digits | 0–0.5 | 0.5–0.7 | 0.7–0.9 | ≥ 0.9 |
+  |---|---|---|---|---|---|
+  | Name + description | 6 | 0.314 (366) | 0.555 (326) | 0.730 (382) | 0.909 (329) |
+  | Name + description | 10 | 0.321 (756) | 0.619 (310) | 0.840 (131) | 0.926 (94) |
+  | Name only | 6 | 0.136 (616) | 0.285 (239) | 0.474 (285) | 0.814 (263) |
+  | Name only | 10 | 0.154 (866) | 0.385 (231) | 0.532 (111) | 0.880 (83) |
 
 ### Answering questions
 
-Top-1 accuracy (10 digits; 6 digits for Everyday goods) when questions are answered correctly on held-out test items. `v0.5.0` default **`Flow B2`** (max 3 turns, <= 5 options) vs `v0.4.0` (`prefix`, up to 30 options):
+Top-1 accuracy (10 digits; 6 digits for everyday goods) when the questions are answered correctly, on the test items. "Answered correctly" means choosing the option that contains the gold branch or attribute value and calling again; if no option does, the flow stops there.
 
-| Items | Flow | 0 | 1 | 2 | 3 | 4 | Avg q / opts |
-|---|---|---|---|---|---|---|---|
-| Ruling-like text (145) | **v0.5.0 `Flow B2 (ask)`** | 0.497 | 0.593 | 0.697 | **0.724** | — | 1.48 / 4.38 |
-| 〃 | **v0.5.0 `Flow B2 (always)`** | 0.497 | 0.600 | 0.710 | **0.752** | — | 1.96 / 4.31 |
-| 〃 | v0.4.0 `follow ask` (`prefix`) | 0.497 | 0.600 | 0.641 | 0.662 | 0.662 | 1.34 / ≤30 |
-| 〃 | v0.4.0 `always` (`prefix`) | 0.497 | 0.600 | 0.662 | 0.717 | 0.724 | 2.08 / ≤30 |
-| 〃 | v0.4.0 `confirm` (`prefix`) | 0.497 | 0.572 | 0.669 | 0.738 | 0.793 | 3.12 / ≤30 |
-| E-commerce titles (422) | **v0.5.0 `Flow B2 (ask)`** | 0.320 | 0.434 | 0.583 | **0.673** | — | 1.50 / 4.38 |
-| 〃 | **v0.5.0 `Flow B2 (always)`** | 0.320 | 0.462 | 0.640 | **0.768** | — | 2.02 / 4.31 |
-| 〃 | v0.4.0 `follow ask` (`prefix`) | 0.320 | 0.469 | 0.566 | 0.581 | 0.585 | 1.25 / ≤30 |
-| 〃 | v0.4.0 `always` (`prefix`) | 0.320 | 0.491 | 0.618 | 0.659 | 0.675 | 1.95 / ≤30 |
-| 〃 | v0.4.0 `confirm` (`prefix`) | 0.320 | 0.467 | 0.559 | 0.718 | 0.825 | 3.05 / ≤30 |
-| Everyday goods (98, 6d) | **v0.5.0 `Flow B2 (ask / always)`** | 0.929 | 0.969 / 0.980 | **0.980 / 0.990** | **0.980 / 0.990** | — | 0.70 / 1.12 |
-| Main English measure (10d) | **v0.5.0 `Flow B2 (ask / always)`** | 0.408 | 0.513 / 0.531 | 0.640 / 0.675 | **0.699 / 0.760** | — | 4.38 / 4.31 |
+| Items | Flow | 0 | 1 | 2 | 3 | Questions on average |
+|---|---|---|---|---|---|---|
+| Ruling-like text (145) | always ask | 0.497 | 0.600 | 0.710 | **0.752** | 1.96 |
+| 〃 | follow `ask` | 0.497 | 0.593 | 0.697 | **0.724** | 1.48 |
+| E-commerce titles (422) | always ask | 0.320 | 0.462 | 0.640 | **0.768** | 2.02 |
+| 〃 | follow `ask` | 0.320 | 0.434 | 0.578 | **0.668** | 1.49 |
+| Everyday goods (98, 6d) | always ask | 0.929 | 0.980 | 0.990 | **0.990** | 1.12 |
+| 〃 | follow `ask` | 0.929 | 0.969 | 0.980 | **0.980** | 0.69 |
+| Main English measure (mean 10d) | always ask | 0.408 | 0.531 | 0.675 | **0.760** (0.719–0.797) | — |
+| 〃 | follow `ask` | 0.408 | 0.513 | 0.637 | **0.696** (0.653–0.737) | — |
 
-**`Flow B2` shrinks options ~7x (30 -> ~4.3) while raising 3-turn 10-digit accuracy** on the main English measure (`+7.5 pts` for `ask` `0.624 -> 0.699`; `+7.2 pts` for `always` `0.688 -> 0.760`, even exceeding 4-turn `v0.4.0 always` `0.700` and 3-turn `confirm` `0.728`). On HSCodeComp 6 digits, `Flow B2 always` reaches `0.483 → 0.661 → 0.810` (`v0.4.0 always`: `0.704`).
+- A question has `4.3–4.4` options on average. At 6 digits, e-commerce titles reach `0.483 → 0.661 → 0.810` in the always-ask flow (2 questions).
+- "Answered correctly" is an upper bound: a user may be unable to choose even after reading the official wording.
+- Numbers for the form that asks the split of the tree directly (`"questionMode": "prefix"`) are in [CHANGELOG.en.md](CHANGELOG.en.md#v050).
 
 ### Japanese
 
-Advance classification rulings published by Japan Customs (`1,788` held-out test items, 6-digit labels; `1,787` for facts-only):
+Japanese text is read by the same 24-layer reader as English.
 
-| Input | v0.1.0 | v0.2.1 | v0.3.0 | **v0.4.0** (95% CI) | `v0.4.0 − v0.3.0` | `v0.4.0 − v0.2.1` | Non-near-dup (1,099) |
-|---|---|---|---|---|---|---|---|
-| Product name only | 0.345 | 0.633 | 0.584 | **0.695** (0.673–0.715) | **+0.111 [+0.093, +0.130]** | +0.063 | 0.575 → **0.668** |
-| Name + description | 0.333 | 0.769 | 0.739 | **0.842** (0.825–0.858) | **+0.103 [+0.085, +0.120]** | +0.073 | 0.652 → **0.769** |
-| Facts only (materials, process, use) | 0.148 | 0.538 | 0.559 | **0.677** (0.655–0.697) | **+0.118 [+0.096, +0.138]** | +0.138 | 0.423 → **0.544** |
+Advance classification rulings published by Japan Customs (9,039 rows processed 2023-11-16 to 2026-11-13; gold labels are the first 6 digits of the Japanese code, which are shared internationally). Before looking at results, 20% of the registration numbers were set aside as test items and 10% as development items; the remaining 70% was added to training. The test set has `1,788` items (`1,787` with non-empty text for "facts only").
 
-- **v0.4.0 surpasses both v0.3.0 and v0.2.1 (which had a dedicated Japanese reader) across all three input forms**, including `+9–14 pts` on items with no near-duplicate (`Jaccard >= 0.8`) in training.
-- On `sixDigitConfidence >= 0.9`, accuracy is `0.954` (390 items) for name-only, `0.980` (152) for name + description, and `0.962` (78) for facts-only.
+| Input | 6d top-1 (95% interval) | 4d / 2d | Gold 6d code in top 5 | Items with `sixDigitConfidence >= 0.9` (accuracy) |
+|---|---|---|---|---|
+| Product name only | **0.695** (0.673–0.715) | 0.815 / 0.903 | 0.837 | 610 (0.948) |
+| Name + summary | **0.842** (0.825–0.858) | 0.911 / 0.949 | 0.924 | 457 (0.989) |
+| Facts only (materials, process, use) | **0.677** (0.655–0.697) | 0.755 / 0.827 | 0.801 | 213 (0.930) |
 
-Source: Japan Customs website, "Advance Classification Ruling Cases" (<https://www.customs.go.jp/searchsv/jitsv001.jsp>), listing retrieved 2026-11-16 and processed.
+- **Many items resemble past rulings.** `39%` of the test items (`689`) have a near-duplicate (word overlap `0.8` or more) on the training side. Counted separately:
+
+  | Input | With a near-duplicate (689) | Without (1,099) |
+  |---|---|---|
+  | Product name only | 0.739 | 0.668 |
+  | Name + summary | 0.958 | 0.769 |
+  | Facts only | 0.888 | 0.544 |
+
+- Whether Japan and the US ever assign the same goods to different 6-digit codes was not examined. Where they do, what was learned from Japanese rulings is an error for the US.
+
+Source: Japan Customs website, "Advance Classification Ruling Cases" (<https://www.customs.go.jp/searchsv/jitsv001.jsp>), listing retrieved 2026-11-16 and processed. The texts themselves are not in this repository.
 
 ### Calibration
 
-5-fold OOF ECE across the 4 equal-weight dev sets (`H 210 / A 134 / R 1,447 / J 2,574`, `J` 6d only): `H` 6d/10d `0.082 / 0.046`, `A` `0.064 / 0.043`, `R` `0.051 / 0.020`, `J` 6d `0.060` (down from `0.152 / 0.200` on `H` with the old `v0.3.0` coefficients).
+The yardstick is: at 6 digits, how often a high confidence is right, how many items get one, and how evenly across kinds of goods. Short titles often cannot be decided to 10 digits even by a person, so overall top-1 accuracy mostly reflects how much the input says.
 
-Accuracy and item counts per confidence band on held-out **test** items (`v0.4.0`):
-
-| Items | Digits | 0–0.5 | 0.5–0.7 | 0.7–0.9 | ≥ 0.9 |
-|---|---|---|---|---|---|
-| Ruling-like text (all 200) | 10 | 0.403 (119) | 0.688 (48) | 0.864 (22) | 0.818 (11) |
-| Ruling-like text (all 200) | 6 | 0.441 (68) | 0.528 (36) | 0.820 (61) | 0.943 (35) |
-| E-commerce titles (422) | 10 | 0.216 (287) | 0.506 (77) | 0.532 (47) | 0.818 (11) |
-| E-commerce titles (422) | 6 | 0.291 (141) | 0.467 (105) | 0.600 (150) | 0.923 (26) |
-| Everyday goods (98) | 6 | 0.000 (2) | 0.667 (9) | 0.972 (36) | 0.980 (51) |
-
-- At 6 digits, `112` of `720` items have `sixDigitConfidence >= 0.9` with **`95.5%`** accuracy.
-- At 10 digits, `22` of `622` items have `confidenceScore >= 0.9` with `81.8%` accuracy (below `90%`), and the `0.7–0.9` band on e-commerce titles is `0.532`; use questions or 3-state review routing rather than trusting single-shot 10-digit predictions alone.
-
-**`v0.5.1` confidence** (same four dev sets, refitted with the wide-pool term; test items and post-training rulings were scored once after freezing the candidate, 2026-12-04). The yardstick is now: at 6 digits, how often a high confidence is right, how many items get one, and how evenly across kinds of goods. Short titles often cannot be decided to 10 digits even by a person, so overall top-1 accuracy mostly reflects how much the input says.
+Top-1 accuracy per confidence band on the test items (item counts in parentheses; 10 digits by `confidenceScore`, 6 digits by `sixDigitConfidence`):
 
 | Items | Digits | 0–0.5 | 0.5–0.7 | 0.7–0.9 | ≥ 0.9 |
 |---|---|---|---|---|---|
@@ -407,23 +399,25 @@ Accuracy and item counts per confidence band on held-out **test** items (`v0.4.0
 | E-commerce titles (422) | 6 | 0.297 (155) | 0.495 (99) | 0.545 (121) | 0.915 (47) |
 | Everyday goods (98) | 6 | 0.333 (3) | 0.667 (9) | 0.960 (25) | 0.984 (61) |
 
-- At 6 digits, `146` of `720` items have `sixDigitConfidence >= 0.9` with **`95.2%`** accuracy (`v0.5.0`: `112`, `95.5%`). Japan Customs test items: title only `390 → 610` (`95.4% → 94.8%`), title + summary `152 → 457` (`98.0% → 98.9%`), facts only `78 → 213` (`96.2% → 93.0%`). Post-training rulings (name + description): `241 → 329` rows (`92.9% → 90.9%`).
-- At 10 digits nothing changes: `20` of `622` items at `>= 0.9` with `80.0%` (`16/20`, 95% interval `0.56–0.94`); the same band on post-training rulings is `94` rows at `92.6%`.
-- **The high-confidence band is uneven across kinds of goods.** On post-training rulings (dev, out-of-fold, `1,447` items), 6-digit accuracy at `>= 0.9` by true section is `0.41` for plastics/rubber (Ch. 39–40), `0.66` for base metals (Ch. 72–83), `0.78` for machinery/electrical (Ch. 84–85), and `0.93–1.00` elsewhere; by predicted section it is `0.58`, `0.81`, `0.87` (Ch. 94–97) and `>= 0.92` elsewhere. Goods of these kinds should be checked with the candidates and questions even when the confidence is high.
-- **Title-only ruling text** reaches `81.4%` at `sixDigitConfidence >= 0.9` (`263` rows; `v0.5.0`: `164` rows, `86.0%`). No rows of this form were used to fit the confidence.
+- **`sixDigitConfidence >= 0.9`**: `146` of `720` test items, right `95.2%` of the time (`139/146`; everyday goods `98.4%`, ruling-like text `94.7%`, e-commerce titles `91.5%`). On the reserved post-training rulings (name + description): `329` rows at `90.9%`.
+- **`confidenceScore >= 0.9` (10 digits) is short of 90%**: `20` of `622` test items at `80.0%`. The band is small (`16/20`, 95% interval `0.56–0.94`); the same band on post-training rulings (name + description) is `94` rows at `92.6%`. On e-commerce titles the `0.7–0.9` band at 10 digits is only `0.542`. Do not decide 10 digits on confidence alone; use the candidates and the questions.
+- **The high-confidence band is uneven across kinds of goods.** On post-training rulings (development half, `1,447` items, counted out-of-fold), 6-digit accuracy at `>= 0.9` by true section is `0.41` for plastics/rubber (Ch. 39–40), `0.66` for base metals (Ch. 72–83), `0.78` for machinery/electrical (Ch. 84–85), and `0.93–1.00` elsewhere; by predicted section it is `0.58` for plastics/rubber, `0.81` for machinery/electrical, `0.87` for miscellaneous goods, furniture and toys (Ch. 94–97), and `0.92` or more elsewhere. Confusions between chapters defined by material and chapters defined by function happen at high confidence. Check goods of these kinds with the candidates and questions even when the confidence is high.
+- **Title-only ruling text** reaches only `81.4%` at `sixDigitConfidence >= 0.9` (`263` rows). No rows of this form were used to fit the confidence. Treat name-only input with care even at a high confidence.
 
 ## Speed and size
 
-Measured on an AMD EPYC VM (default 3 threads, 128 items `new_td[:64] + holdout2[:64]`, median `62.0` / p95 `199.6` tokens):
+Measured with the current bundle and binary (2026-12-04) on an AMD EPYC VM (2 threads; the machine is shared, so runs vary by 20–30%). Input: 128 public texts (64 post-training rulings + 64 e-commerce texts; median `62.0` / p95 `199.6` tokens).
 
-| | AVX2 kernels (`avx2`) | Plain Rust (`ZEIBAN_PORTABLE=1`, 64 items) |
+| | AVX2 kernels | Plain Rust (`ZEIBAN_PORTABLE=1`, 64 items) |
 |---|---|---|
-| Load | `23.02 ms` | `17.40 ms` |
-| Latency: median / mean | `165.66 ms` / `197.28 ms` | `982.22 ms` / `1208.62 ms` |
-| Latency: **p95** / max | **`519.47 ms`** / `726.91 ms` | `3362.19 ms` / `4741.03 ms` |
-| Peak resident memory (`VmHWM`) | **`115.54 MB`** | `114.82 MB` |
+| Load (until the first item can be read) | `18.42 ms` | `19.34 ms` |
+| Latency: median / mean | `116.29 ms` / `141.64 ms` | `889.51 ms` / `1055.00 ms` |
+| Latency: **p95** / max | **`421.08 ms`** / `568.24 ms` | `3003.99 ms` / `3883.01 ms` |
+| Peak resident memory (`VmHWM`) | **`117.62 MB`** | `114.49 MB` |
 
-| In `zeiban.bin` (`v0.4.0`) | MB |
+(Another run measured `165.66 ms` median / `519.47 ms` p95 with AVX2.)
+
+| In `zeiban.bin` | MB |
 |---|---|
 | 24 layers of the reader (`L0,1,2,23` 4-bit + `L3..L22` 2-bit) | 39.12 |
 | Token embeddings (49,106 tokens, 8-bit) | 12.77 |
@@ -434,12 +428,13 @@ Measured on an AMD EPYC VM (default 3 threads, 128 items `new_td[:64] + holdout2
 | Lexical tokenizer tables & NFKC tables | 2.44 |
 | Reader BPE tokenizer tables | 1.89 |
 | Projections, norms, and other | 0.70 |
-| Leaf attribute index (`leaf_attr`, added in `v0.5.0`) | 0.08 |
+| Leaf attribute table (`leaf_attr`) | 0.08 |
 | **Total** | **80.21** (`80,206,488` bytes) |
 
 (Optional reference companion `zeiban-ref.sqlite`: `22.01 MB`, `RssAnon +0 KB`.)
 
-The bundle is memory-mapped, so `80 MB` of the resident footprint is the file itself.
+- The bundle is memory-mapped, so `80 MB` of the resident footprint is the file itself.
+- The latency covers tokenizing, index lookup, the 24-layer reader, scoring and taking the top 5 (not JSON reading and writing).
 
 ## How it works
 
@@ -459,7 +454,7 @@ product text (name, material, categories, description)
 top 5 codes → calibrated confidence, question, duty rates
 ```
 
-- **Reader**: all 24 text layers of [`google/embeddinggemma-2`](https://huggingface.co/google/embeddinggemma-2) (Apache-2.0, width 512, 4 heads, full attention at layers `5, 11, 17, 23`, local attention elsewhere, per-layer embeddings `PLE`), distilled from an unquantized 24-layer teacher (`12,000` steps) using 21,000 total steps of QAT: pure 2-bit SEQ across all 24 layers stalled on e-commerce/title-only inputs, so layers `0, 1, 2, 23` (where perturbation sensitivity concentrates) are kept at 4-bit and layers `3–22` at 2-bit (`k128_v1` layout).
+- **Reader**: all 24 text layers of [`google/embeddinggemma-2`](https://huggingface.co/google/embeddinggemma-2) (Apache-2.0, width 512, 4 heads, full attention at layers `5, 11, 17, 23`, local attention elsewhere, per-layer embeddings `PLE`), distilled from an unquantized 24-layer teacher (`12,000` steps) using 21,000 total steps of QAT: pure 2-bit across all 24 layers stalled on e-commerce/title-only inputs, so layers `0, 1, 2, 23` (where perturbation sensitivity concentrates) are kept at 4-bit and layers `3–22` at 2-bit (`k128_v1` layout).
 - **Dynamic `int8` (`K=64`) kernels**: on x86-64 AVX2, weights and activations are multiplied in `int8` blocks (`vpmaddubsw`), matching `ZEIBAN_FP32=1` / Python within `~0.2–0.3` log-score units (`15/16` top-1 agreement; `ZEIBAN_FP32=1` matches Python `16/16` within `5.9e-5`).
 - **Reduced vocabulary & node vectors**: 49,106 of 262,144 tokens (no unknowns; unused tokens split shorter), 38,276 pre-computed 4-bit node vectors, BMX lexical index (arXiv:2408.06643), and `bundle + ec10` training rows. See the [Japanese README](README.md#モデルの作り) for complete training details.
 
@@ -481,34 +476,26 @@ Training data, raw rulings, and training scripts are not in this repository; lea
 
 ## Following tariff revisions
 
-The daily watcher (`.github/workflows/watch.yml`) and weekly Customs Bulletin watcher (`.github/workflows/bulletin.yml`) track HTS updates under `releases/` (through `2026HTSRev23`), `diffs/`, and `bulletins/`. `hts/rev_update.py` (`v0.5.0`) rebuilds tree, labels, duties, BMX, and `leaf_attr` from any new USITC release without retraining, initializing newly born leaves via zero-shot **`blend` (parent + reader text mean)**: in simulated 80-leaf birth tests, `blend` recovers **`92.7%` Top-5 / `69.8%` Top-1 / `81.5%` 6d** with zero regression on surviving leaves (`Rev22 -> Rev23` type A: `0.00e+00` diff in `16.4 s`; `Rev22 -> Rev10` type C: `15/15` Native+WASM pass in `62.7 s`). On a type B/C revision, the `rebuild` job in `watch.yml` rebuilds the bundle, runs the checks in `hts/rev_verify.py`, and stages the result as a draft release; publishing stays a manual step, and type A revisions are not rebuilt unless the job is started by hand. The job has passed dry runs against past releases but has not yet run on a real type B/C revision.
+The daily watcher (`.github/workflows/watch.yml`) and weekly Customs Bulletin watcher (`.github/workflows/bulletin.yml`) track HTS updates under `releases/` (through `2026HTSRev23`), `diffs/`, and `bulletins/`. `hts/rev_update.py` rebuilds tree, labels, duties, BMX, and `leaf_attr` from any new USITC release without retraining, initializing newly born leaves via zero-shot **`blend` (parent + reader text mean)**: in simulated 80-leaf birth tests, `blend` recovers **`92.7%` Top-5 / `69.8%` Top-1 / `81.5%` 6d** with zero regression on surviving leaves (`Rev22 -> Rev23` type A: `0.00e+00` diff in `16.4 s`; `Rev22 -> Rev10` type C: `15/15` Native+WASM pass in `62.7 s`). On a type B/C revision, the `rebuild` job in `watch.yml` rebuilds the bundle, runs the checks in `hts/rev_verify.py`, and stages the result as a draft release; publishing stays a manual step, and type A revisions are not rebuilt unless the job is started by hand. The job has passed dry runs against past releases but has not yet run on a real type B/C revision.
+
+The current bundle was built from `2026HTSRev22`; `2026HTSRev23` is a type A revision (same product lines), so its codes remain valid.
 
 ## Strengths and limits
 
-- **Strengths**: CPU-only offline execution (`80.2 MB`, `~116 MB` RAM), deterministic outputs, calibrated 6d/10d confidences, bilingual `Flow B2` guided questions (max 5 choices, `diffLabel`, duty deltas), `5.55x` faster WASM SIMD128, optional SQLite FTS5 reference companion (`22.01 MB`), zero-retraining HTS updater, and full negative-result reporting.
-- **Limits**: Top-1 10-digit is not filing-ready (`32.0%` on short e-commerce titles, `49.7%` on ruling-like text); `conf >= 0.9` at 10 digits is `80.0%` (`16/20`, `< 90%`); even at `sixDigitConfidence >= 0.9`, plastics/rubber, base metals and machinery/electrical goods are right only `0.41–0.78` of the time on post-training rulings (dev), and title-only ruling text reaches `81.4%`; US HTS only (core model does not read legal notes — use `zeiban-ref.sqlite` companion to inspect legal notes; basic duty columns only); slower than `v0.2.1` (`6–36 ms`) and `v0.3.0` (`55.1 MB`); ARM64 hardware not verified (no `aarch64` sysroot on CI/dev host).
+- **Strengths**: CPU-only offline execution (`80.2 MB`, about `118 MB` RAM, `0.12 s` median per item with AVX2), deterministic outputs, calibrated 6d/10d confidences, bilingual clarifying questions (at most 5 options, `diffLabel`, duty rate per option), a WebAssembly build, an optional SQLite FTS5 reference companion (`22.01 MB`), an HTS updater that needs no retraining, and full reporting of negative results.
+- **Limits**: Top-1 10-digit is not filing-ready (`32.0%` on short e-commerce titles, `49.7%` on ruling-like text); `confidenceScore >= 0.9` at 10 digits is right `80.0%` of the time (`16/20`, short of `90%`); even at `sixDigitConfidence >= 0.9`, plastics/rubber, base metals and machinery/electrical goods are right only `0.41–0.78` of the time on post-training rulings (dev), and title-only ruling text reaches `81.4%`; US HTS only; the model does not read legal notes (use the `zeiban-ref.sqlite` companion to inspect them); basic duty columns only; about 1 s or more per item on CPUs without AVX2 and in single-threaded WebAssembly; the dynamic `int8` path can swap the top answer on about 1 item in 16 against FP32; ARM64 hardware not verified.
 
-## What did not help
+## Version history and what did not help
 
-- **v0.3.0 (6-layer reader)**: longer training (`0.414 → 0.419`), example memory (`−0.005` / `−0.020`), chapter/heading margin loss (`±0.000`), and embedding-mean distillation (`0.116`).
-- **v0.4.0 (24-layer reader)**:
-  - **Uniform 2-bit QAT across all 24 layers** (`b30`/`b31`): matched 24L FP32 on new rulings (`0.473` vs `0.472`) but stalled on e-commerce/title-only inputs (`-0.0269`, missing the `-0.025` gate; resolved by protecting 4 sensitive layers at 4-bit).
-  - **Shared-weight Stage-2 Top-3 reranker (`rr12` / `rr24`)**: standalone reranker accuracy trailed Stage-1 on every dataset (e.g. new rulings `0.487 → 0.431`, JPC `0.755 → 0.727`), adding `+250–370 ms` p95 latency for only `+0.018` on new rulings and zero significant gain elsewhere.
-  - **Extra collected data + 2-teacher sparse Top-K distillation (`ec12`, `b43` / `b44`)**: `b43` hurt Japan Customs (`-0.0159 [-0.0287, -0.0031]`), and `b44` trailed `b32` on the 4-set dev mean `G` (`-0.0040`, or `-0.0066` in Rust).
-  - **Chile customs declaration English translations (`DIN` Ch. 84–85, `9,724` rows, `b45`)**: target `HAR_S16` 6d gained `+0.0053 [-0.0264, +0.0369]` (`p=0.8714`, missing `+0.030`), with `J` `-0.0054`.
-  - **Marginalization/hierarchical post-processing (`M1`/`M3`) and 6-digit diversification (`G(λ=1)`) on `review` items**: no gain over `b32` (`G -0.004` to `-0.008`), and `G(λ=1)` lowered Top-5 recall on review-routed items across all sets (e.g. `R` 10d `27.0% → 15.4%`).
-
-- **v0.5.1 (confidence)**, none of which met the pre-set line on dev: per-section offsets in the confidence formula (accuracy at `>= 0.9` fell to `0.89` on post-training rulings); 13 features built from the model's own scores for the 10-digit confidence (log loss `0.577 → 0.591` with all of them); agreement with a second, separately trained model (still `0.65` 6-digit accuracy on plastics, base metals and machinery when both agree); and agreement with lexically retrieved rulings (`0.62 → 0.80` on those sections, short of `0.85`; the right 6-digit code is among the top-5 retrieved rulings for only `15%` of the confident misses).
-
-Older v0.1.0–v0.2.x experiments are listed in the [Japanese README](README.md#試して入れなかったもの).
+[CHANGELOG.en.md](CHANGELOG.en.md) lists what changed in each version, the comparisons with earlier versions measured at the time, how to use the bundles of earlier versions, and the experiments that did not meet the line set before measuring. The Japanese [CHANGELOG.md](CHANGELOG.md) is the complete record.
 
 ## License and attribution
 
 - Code and the bundle (which contains weights) are under the Apache License 2.0 (`LICENSE`, `NOTICE`).
 - Optional reference companion `zeiban-ref.sqlite` (`NOTICE.ref-pack.txt`) bundles USITC `2026HTSRev22` legal notes (Public Domain) and non-reserved training rulings (`< 2025-10-01`) from `fklc/cbp-rulings-past-2012` under the MIT License (Copyright (c) 2026 Fatih Kilic).
 - The tariff schedule, the Customs Bulletin and the rulings are works of the US Government.
-- Base model of the reader: [`google/embeddinggemma-2`](https://huggingface.co/google/embeddinggemma-2) (Apache-2.0). In `v0.3.0`, only the first 6 layers were kept at 4 bits; from `v0.4.0`, all 24 text layers are kept at mixed 2/4-bit (`L0, 1, 2, 23` 4-bit, `L3–22` 2-bit), fine-tuned, with vocabulary reduced to 49,106 tokens. Upstream model card: "Deployments must adhere to the [Gemma Prohibited Use Policy](https://ai.google.dev/gemma/prohibited_use_policy)".
-- Lexical index vocabulary/tokenizer and node-vector starting values: [`cl-nagoya/ruri-v3-30m`](https://huggingface.co/cl-nagoya/ruri-v3-30m) (Apache-2.0), built on [`sbintuitions/modernbert-ja-30m`](https://huggingface.co/sbintuitions/modernbert-ja-30m) (MIT).
+- Base model of the reader: [`google/embeddinggemma-2`](https://huggingface.co/google/embeddinggemma-2) (Apache-2.0). All 24 text layers are used at mixed 2/4-bit (`L0, 1, 2, 23` 4-bit, `L3–22` 2-bit), fine-tuned, with the vocabulary reduced to 49,106 tokens (the `v0.3.0` bundle uses the first 6 layers at 4 bits). Upstream model card: "Deployments must adhere to the [Gemma Prohibited Use Policy](https://ai.google.dev/gemma/prohibited_use_policy)".
+- Lexical index vocabulary/tokenizer and node-vector starting values (and the base of the reader in bundles up to `v0.2.x`): [`cl-nagoya/ruri-v3-30m`](https://huggingface.co/cl-nagoya/ruri-v3-30m) (Apache-2.0), built on [`sbintuitions/modernbert-ja-30m`](https://huggingface.co/sbintuitions/modernbert-ja-30m) (MIT).
 - Data attributions: "CROSS Rulings HTS Dataset for Tariff Classification by Flexify.AI Inc. (https://www.flexify.ai)" (Apache-2.0, modified), Amazon ESCI (Apache-2.0), Shopify `product-catalogue` (Apache-2.0), [`fklc/cbp-rulings-past-2012`](https://huggingface.co/datasets/fklc/cbp-rulings-past-2012) (MIT), Japan Customs Advance Classification Ruling Cases (<https://www.customs.go.jp/>), HM Revenue & Customs Advance Tariff Rulings ([OGL v3.0](https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/)), Budget-Lab-Yale/tariff-rate-tracker (`releases/LICENSE.Budget-Lab-Yale`, MIT). Part of training data was produced with Anthropic Claude Haiku 5.5 and Google Gemini Decision 1.
 
 The answers of this model are a reference for classification. They are not legal advice and not a decision of a customs authority.
