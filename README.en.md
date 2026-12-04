@@ -95,6 +95,7 @@ Input fields:
 | `description` | Description (optional) |
 | `prefix` | Leading digits you already know: 2, 4, 6, 8 or 10 digits (optional; see [Questions and follow-up calls](#questions-and-follow-up-calls)) |
 | `attrs` | Answers to attribute questions, e.g. `{"material": "textile_cotton"}` or `{"material": ["..."]}` (`null` to skip; optional) |
+| `skip` | Leading digits to exclude from the candidates (strings of 2, 4, 6, 8 or 10 digits). After choosing "none of these" on the 6-digit question, pass its `noneOfThese.skip` as is (optional) |
 | `questionMode` | `"guided"` (default: attribute → 6-digit → 10-digit questions of at most 5 options) or `"prefix"` (asks the split of the tree directly, up to 30 options; optional) |
 | `attrMode` | How an attribute answer is applied: `"wsoft"` (default: weighted penalty on leaves that do not match), `"soft"`, or `"hard"` (optional) |
 | `confirm` | With `"questionMode": "prefix"`, `true` asks from the top level without skipping confident levels (optional) |
@@ -131,7 +132,8 @@ Example response (formatted; long strings shortened with "…", one alternate an
       "options": [
         {"prefix": "420292", "label": "Other: > With outer surface of sheeting of plastics or of textile materials:", "diffLabel": "Other: > With outer surface of sheeting of plastics or of textile materials:", "code": "4202924500", "probabilityMass": 0.99, "dutyRate": {"general": "20%", "special": "…", "other": "45%"}},
         {"prefix": "420291", "label": "Other: > With outer surface of leather or of composition leather:", "diffLabel": "Other: > With outer surface of leather or of composition leather:", "code": "4202919030", "probabilityMass": 0.007, "dutyRate": {"general": "4.5%", "special": "…", "other": "35%"}}
-      ]
+      ],
+      "noneOfThese": {"label": "None of these", "labelJa": "どれでもない", "skip": ["420292", "420291", "420222", "420221", "420229"]}
     }
   ],
   "htsRelease": "2026HTSRev22"
@@ -159,12 +161,15 @@ A second argument to the binary changes the number of top answers (default 5).
 When the text alone does not decide the code, the model returns where it is unsure as a question. There are at most 3 steps, each with at most 5 options, with English (`prompt`, `label`) and Japanese (`promptJa`, `labelJa`) wording.
 
 1. **Attribute (`kind: "attribute"`, first call only)**: asks for the one attribute among seven kept per leaf (`material`, `construction`, `role`, `gender_age`, `power_type`, `domain_use`, `threshold`) that best separates the top candidates (values from the sixth on are merged into one `isOther: true` option). Pass the answer back in `attrs`; leaves that do not match are penalized.
-2. **6 digits (`kind: "heading6"`)**: groups the top candidates by their first 6 digits into at most 5 options. Each option carries `diffLabel` (the part of the wording that differs from the other options) and `dutyRate`. Pass the chosen option's `prefix` back.
+2. **6 digits (`kind: "heading6"`)**: groups the top candidates by their first 6 digits into at most 5 options. Each option carries `diffLabel` (the part of the wording that differs from the other options) and `dutyRate`. Pass the chosen option's `prefix` back. When more candidates remain beyond the options shown, the question carries `noneOfThese` ("none of these"). If no option fits, call again with its `skip` as the input `skip`: the 6-digit codes already shown are excluded and the next options (at most 5) are returned, without an attribute question in between. Choosing it again adds to the excluded codes.
 3. **10 digits (`kind: "leaf10"`)**: at most 5 of the remaining 10-digit lines, with `diffLabel` and `dutyRate`.
 
 ```sh
 echo '{"name": "Mens crew neck t-shirt", "attrs": {"material": "textile_cotton"}}' | ../rs/target/release/zeiban .
 echo '{"name": "Mens crew neck t-shirt", "attrs": {"material": "textile_cotton"}, "prefix": "610910"}' | ../rs/target/release/zeiban .
+
+# after choosing "none of these" on the 6-digit question
+echo '{"name": "Womens tote bag", "skip": ["420292", "420291", "420222", "420221", "420229"]}' | ../rs/target/release/zeiban .
 ```
 
 `ask` marks a question worth asking: it is `true` when the 10-digit confidence is below `0.7` (for the 6-digit question, when either the 6-digit or the 10-digit confidence is). `confidence` is the 6-digit confidence on the 6-digit question and the 10-digit confidence on the other two.
@@ -359,6 +364,7 @@ Top-1 accuracy (10 digits; 6 digits for everyday goods) when the questions are a
 
 - A question has `4.3–4.4` options on average. At 6 digits, e-commerce titles reach `0.483 → 0.661 → 0.810` in the always-ask flow (2 questions).
 - "Answered correctly" is an upper bound: a user may be unable to choose even after reading the official wording.
+- The table above was measured without "none of these". The flow that chooses it when no 6-digit option holds the gold code was measured on development post-training rulings only (not on the test items; always-ask flow, up to 3 questions): 6-digit accuracy rises from `0.634` to `0.690` for plastics/rubber, `0.776` to `0.851` for base metals, `0.871` to `0.945` for machinery/electrical, and `0.870` to `0.923` for other goods, at `0.3–0.4` more questions on average. Right after "none of these", the new top answer is rarely right (`9.9%` at 6 digits, all with a 6-digit confidence below `0.5`), so choose from the next options instead of accepting it.
 - Numbers for the form that asks the split of the tree directly (`"questionMode": "prefix"`) are in [CHANGELOG.en.md](CHANGELOG.en.md#v050).
 
 ### Japanese

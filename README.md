@@ -100,6 +100,7 @@ echo '{"name": "メンズ 半袖 Tシャツ", "material": "綿100% ニット"}' 
 | `description` | 説明（任意） |
 | `prefix` | もう分かっている頭の桁。2・4・6・8・10 桁の数字（任意。下の「質問と呼び直し」） |
 | `attrs` | 属性の質問への答え（例: `{"material": "textile_cotton"}` や `{"material": ["..."]}`、`null` で飛ばす。任意） |
+| `skip` | 候補から外す頭の桁の並び（2・4・6・8・10 桁の数字）。6 桁の質問で「どれでもない」を選んだときに、その `noneOfThese.skip` をそのまま渡す（任意） |
 | `questionMode` | `"guided"`（既定。属性 → 6 桁 → 10 桁の、最大 5 択の質問）または `"prefix"`（木の分かれ目をそのまま聞く、最大 30 択の質問。任意） |
 | `attrMode` | 属性の答えの効かせ方: `"wsoft"`（既定。合わない葉を重みつきで減点）/ `"soft"` / `"hard"`（任意） |
 | `confirm` | `"questionMode": "prefix"` 時に `true` にすると確度が高い段も飛ばさず頭の桁から質問する（任意） |
@@ -136,7 +137,8 @@ echo '{"name": "メンズ 半袖 Tシャツ", "material": "綿100% ニット"}' 
       "options": [
         {"prefix": "420292", "label": "Other: > With outer surface of sheeting of plastics or of textile materials:", "diffLabel": "Other: > With outer surface of sheeting of plastics or of textile materials:", "code": "4202924500", "probabilityMass": 0.99, "dutyRate": {"general": "20%", "special": "…", "other": "45%"}},
         {"prefix": "420291", "label": "Other: > With outer surface of leather or of composition leather:", "diffLabel": "Other: > With outer surface of leather or of composition leather:", "code": "4202919030", "probabilityMass": 0.007, "dutyRate": {"general": "4.5%", "special": "…", "other": "35%"}}
-      ]
+      ],
+      "noneOfThese": {"label": "None of these", "labelJa": "どれでもない", "skip": ["420292", "420291", "420222", "420221", "420229"]}
     }
   ],
   "htsRelease": "2026HTSRev22"
@@ -164,12 +166,15 @@ echo '{"name": "メンズ 半袖 Tシャツ", "material": "綿100% ニット"}' 
 品名だけでは決まらないとき、モデルは「どこで迷っているか」を質問として返す。質問は最大 3 段階で、どれも最大 5 択。英語（`prompt`・`label`）と日本語（`promptJa`・`labelJa`）の文が付く。
 
 1. **属性の質問（`kind: "attribute"`。最初の 1 回だけ）**: 葉ごとに持っている 7 つの属性（`material`・`construction`・`role`・`gender_age`・`power_type`・`domain_use`・`threshold`）のうち、上位の候補をいちばんよく分ける属性を聞く（6 個目からの値は `isOther: true` の「その他」にまとめる）。答えを `attrs` に入れて呼び直すと、合わない葉が減点される。
-2. **6 桁の質問（`kind: "heading6"`）**: 上位の候補を 6 桁ごとにまとめて、最大 5 択で返す。選択肢には、ほかの選択肢と違う所だけを抜いた文 `diffLabel` と、税率 `dutyRate` が付く。選ばれた選択肢の `prefix` を付けて呼び直す。
+2. **6 桁の質問（`kind: "heading6"`）**: 上位の候補を 6 桁ごとにまとめて、最大 5 択で返す。選択肢には、ほかの選択肢と違う所だけを抜いた文 `diffLabel` と、税率 `dutyRate` が付く。選ばれた選択肢の `prefix` を付けて呼び直す。出した選択肢のほかにも候補が残っているときは、質問に `noneOfThese`（「どれでもない」）が付く。どの選択肢も合わないときは、その `skip` を入力の `skip` に付けて呼び直すと、出した 6 桁を外した次の最大 5 択が返る（属性の質問は挟まない。続けて選べば、外す 6 桁が足されていく）。
 3. **10 桁の質問（`kind: "leaf10"`）**: 残った候補から、最大 5 択の 10 桁を `diffLabel`・`dutyRate` つきで返す。
 
 ```sh
 echo '{"name": "Mens crew neck t-shirt", "attrs": {"material": "textile_cotton"}}' | ../rs/target/release/zeiban .
 echo '{"name": "Mens crew neck t-shirt", "attrs": {"material": "textile_cotton"}, "prefix": "610910"}' | ../rs/target/release/zeiban .
+
+# 6 桁の質問で「どれでもない」を選んだとき
+echo '{"name": "Womens tote bag", "skip": ["420292", "420291", "420222", "420221", "420229"]}' | ../rs/target/release/zeiban .
 ```
 
 質問の `ask` は「聞いたほうがよい」の印で、10 桁の確度が `0.7` より低いとき `true` になる（6 桁の質問では、6 桁か 10 桁の確度のどちらかが低いとき）。`confidence` は、6 桁の質問では 6 桁の確度、属性と 10 桁の質問では 10 桁の確度。
@@ -387,6 +392,7 @@ print(r['hsCode']['code'], r['sixDigit'], r['dutyRate']['general'])   # 42029215
 
 - 選択肢の数の平均は、1 問あたり `4.3〜4.4`。通販の商品名の 6 桁は、いつも聞く流れで `0.483 → 0.661 → 0.810`（2 問）になる。
 - 「正しく答えた」は上限の見積もり。利用者は、公式の文を読んでも選べないことがある。
+- 上の表は、「どれでもない」を使わない流れで測った数。6 桁の質問の選択肢に正解が無いときに「どれでもない」を選ぶ流れは、開発用の新しい判例だけで測った（テスト用では測っていない。いつも聞く・3 問まで）: 6 桁が、プラスチック・ゴム `0.634 → 0.690`、卑金属 `0.776 → 0.851`、機械・電気 `0.871 → 0.945`、ほかの部 `0.870 → 0.923` に上がり、質問の数の平均は `0.3〜0.4` 増える。「どれでもない」を選んだ直後の 1 位は当たりにくい（6 桁の正解 `9.9%`。6 桁の確度はすべて `0.5` 未満）ので、そのまま確定せずに、次の選択肢から選ぶ。
 - 木の分かれ目をそのまま聞く形（`"questionMode": "prefix"`）で測った数は [CHANGELOG.md](CHANGELOG.md) にある。
 
 ### 日本語での評価

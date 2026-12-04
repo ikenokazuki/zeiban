@@ -25,6 +25,29 @@ Earlier bundles (`v0.1.0`–`v0.5.0`) remain in the releases. The `v0.5.1` binar
 - The Python implementation (`py/zeiban.py`) also loads `v0.3.0` bundles (`8/8` agreement with the native binary) and `v0.2.x` bundles (`Zeiban('bundle', 'zeiban-encoder')`).
 - On Hugging Face, earlier versions are at revisions `v0.5.0`, `v0.4.0`, and `v0.2.1` (`v0.3.0` is on GitHub Releases only).
 
+## Unreleased
+
+- **"None of these" on the 6-digit question.** When more candidates remain beyond the options shown (at most 5), the question carries `noneOfThese` (`label`, `labelJa`, `skip`). Calling again with its `skip` as the input `skip` excludes the 6-digit codes already shown and returns the next options (at most 5), without an attribute question in between. The input `skip` accepts strings of 2, 4, 6, 8 or 10 digits.
+- The bundle (`zeiban.bin`, `zeiban.json`) is the same as `v0.5.1`; only the runtimes (Rust, WebAssembly, Python) change. Responses to calls without `skip` are identical to `v0.5.1` except for the added `noneOfThese` field (checked on `1,020` development and synthetic items).
+- Effect on development post-training rulings (questions answered correctly, always-ask flow, up to 3 questions; not measured on the test items):
+
+  | True section | Items | 6 digits | 10 digits | Questions on average |
+  |---|---|---|---|---|
+  | Plastics/rubber (Ch. 39–40) | 71 | 0.634 → 0.690 | 0.620 → 0.662 | 1.51 → 1.90 |
+  | Base metals (Ch. 72–83) | 161 | 0.776 → 0.851 | 0.758 → 0.826 | 1.74 → 2.15 |
+  | Machinery/electrical (Ch. 84–85) | 311 | 0.871 → 0.945 | 0.859 → 0.907 | 2.08 → 2.34 |
+  | Other sections (random 400) | 400 | 0.870 → 0.923 | 0.825 → 0.858 | 1.89 → 2.17 |
+
+  The line set before measuring (6 digits on plastics + base metals up by `+0.05` or more, lower end of the 95% interval above 0) was met: `+0.069 [+0.039, +0.103]`.
+- Right after "none of these", the new top answer is rarely right (`9.9%` at 6 digits over `111` such responses). Its 6-digit confidence is below `0.5` every time, so the confidence does not overclaim there.
+
+### What did not help
+
+Attempts to improve the three sections that are wrong more often even at a high confidence (plastics/rubber, base metals, machinery/electrical), neither of which met the pre-set line on development post-training rulings:
+
+- **Adding post-training rulings to the lexical index** (first half by ruling number added, second half scored): 6-digit top-1 on the three sections stays at `0.474 → 0.470`; other sections rise slightly (`0.639 → 0.657`). The misses do not come from a lack of similar goods in the index.
+- **Adding one residual ("other") heading as an extra option on the 6-digit question**: `+0.013` at 6 digits on plastics + base metals after the questions (the line was `+0.05`). Offering the next five options through "none of these" worked better.
+
 ## v0.5.1
 
 2026-12-04. A confidence-only update.
