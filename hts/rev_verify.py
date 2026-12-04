@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""rev_update.py で組み立て直した一式の確かめ（下書きのリリースを作る前の関門。標準ライブラリだけ）。
+
+確かめること:
+  1. 目録: htsRelease が新しい版・zeiban.bin の大きさと sha256 が目録と同じ
+  2. 葉: 一式の葉の並びが、新しい版の木の葉と同じ。類・項の文が空でない
+  3. 動くこと: 実行ファイルと WASM が、合成の品（FIXTURES）の全部に、新しい木にある番号で答える
+  4. もとの一式との比べ（同じ実行ファイルどうし）: 葉の増減が無ければ、答え・点・説明の文は同じ。あれば、1 位が保たれた割合を出す
+  5. 実行ファイルと WASM の 1 位の一致（点は、int8 の丸めの境目で 0.2 ほどずれることがあるので比べない）
+
+使い方:
+  python3 hts/rev_verify.py demo
+  python3 hts/rev_verify.py check <もとの一式> <新しい一式> <新しい版.json.gz> --bin <zeiban> --wasm <zeiban.wasm> [--stats stats.json]
+    → 標準出力に報告（Markdown）。関門を通らなければ、終了コード 1
+"""
+import argparse
+import hashlib
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from hts import watch as W  # noqa: E402
+
+FIXTURES = [
+    {'name': 'Mens crew neck t-shirt', 'material': '100% cotton, knitted'},
+    {'name': 'Plastic storage box with lid', 'material': 'polypropylene'},
+    {'name': 'Stainless steel hex bolt M8', 'material': 'stainless steel'},
+    {'name': 'Cordless electric hand drill 18V', 'description': 'lithium battery powered'},
+    {'name': 'Womens leather ankle boots', 'material': 'leather upper, rubber sole'},
+    {'name': 'Ceramic coffee mug', 'material': 'porcelain'},
+    {'name': 'Wooden dining chair', 'material': 'oak wood'},
+    {'name': 'Childrens plastic building blocks toy', 'material': 'ABS plastic'},
+    {'name': 'Automatic drip coffee maker 900W', 'categories': 'kitchen appliances'},
+    {'name': 'Cotton canvas travel backpack', 'material': 'cotton'},
+]
+KINDS = {'attribute', 'heading6', 'leaf10'}
+SAME_SCORE = 1e-5                                          # 葉の増減が無いときの、もとの一式との点の差の上限
+KEEP_MIN, AGREE_MIN = 0.5, 0.8                              # 1 位が保たれた割合・実行ファイルと WASM の 1 位の一致の、下限（大きな壊れを止めるための線）
+
+
+def bundle_leaves(d):
+    """一式のフォルダ → (目録, 葉の番号の並び)。目録の大きさと sha256 が zeiban.bin と合わない・類か項の文が空なら止める。"""
+    man = json.loads((d / 'zeiban.json').read_text(encoding='utf-8'))
+    raw = (d / man['file']).read_bytes()
+    assert len(raw) == man['bytes'], f"大きさが目録と違う: {len(raw)} != {man['bytes']}"
+    assert hashlib.sha256(raw).hexdigest() == man['sha256'], 'sha256 が目録と違う'
+    s = man['sections'].get('label')
+    if s:                                                   # label は 1 行 1 節（類・項・号・8 桁・10 桁の順）。類と項には必ず文がある
+        head = raw[s['offset']:s['offset'] + s['size']].decode('utf-8').split('\n')[:sum(man['n_nodes'][:2])]
+        assert all(head), f"類か項の文が空: {sum(not x for x in head)} 行"
+    s = man['sections']['leaves']
+    n, w = s['shape']
+    return man, [raw[s['offset'] + i * w:s['offset'] + (i + 1) * w].decode('ascii') for i in range(n)]
+
+
+def ask(cmd, d):
+    p = subprocess.run([*cmd, str(d)], input='\n'.join(json.dumps(r) for r in FIXTURES) + '\n', text=True, capture_output=True, check=True)
+    return [json.loads(x) for x in p.stdout.splitlines() if x.strip()]
+
+
+def sane(outs, release, leaves):
+    """答えの並びの形の確かめ → 通らない理由の並び（空なら通った）。"""
+    bad = []
+    if len(outs) != len(FIXTURES):
+        return [f'答えの数が違う: {len(outs)}']
+    for i, o in enumerate(outs):
+        if o.get('htsRelease') != release:
+            bad.append(f'{i}: 版が違う')
+        if len(o.get('codes', [])) != 5 or not all(c in leaves for c in o['codes']):
+            bad.append(f'{i}: 木に無い番号、または 5 件でない')
+        if not 0.0 <= o.get('confidenceScore', -1.0) <= 1.0:
+            bad.append(f'{i}: 確度が 0〜1 でない')
+        if any(q.get('kind') not in KINDS for q in o.get('questions', [])):
+            bad.append(f'{i}: 知らない種類の質問')
+    return bad
+
+
+def compare(base, new, same_tree):
+    """もとの一式の答えと、新しい一式の答え（同じ実行ファイル）→ (1 位が保たれた割合, 点の差の最大, 通らない理由の並び)。"""
+    keep = sum(a['codes'][0] == b['codes'][0] for a, b in zip(base, new)) / len(base)
+    diff = max((abs(x - y) for a, b in zip(base, new) if a['codes'] == b['codes'] for x, y in zip(a['scores'], b['scores'])), default=0.0)
+    bad = []
+    text = lambda o: (o.get('hsCode') or {}).get('description')
+    if same_tree and (any(a['codes'] != b['codes'] or text(a) != text(b) for a, b in zip(base, new)) or diff > SAME_SCORE):
+        bad.append(f'葉の増減が無いのに、答え・説明の文・点のどれかが変わった（点の差の最大 {diff:.2e}）')
+    if keep < KEEP_MIN:
+        bad.append(f'1 位が保たれた割合が低い: {keep:.2f}')
+    return keep, diff, bad
+
+
+def check(a):
+    man0, leaves0 = bundle_leaves(a.base)
+    man, leaves = bundle_leaves(a.new)
+    tree = set(W.load(a.tree).leaf_of)
+    release = a.tree.name.split('.')[0]
+    bad = []
+    if man['htsRelease'] != release:
+        bad.append(f"目録の版が違う: {man['htsRelease']}")
+    if leaves != sorted(tree):
+        bad.append(f'葉の並びが新しい版の木と違う（一式 {len(leaves)}・木 {len(tree)}）')
+    native, wasm = [str(a.bin)], ['node', str(ROOT / 'js/zeiban.mjs'), str(a.wasm)]
+    n_new, w_new = ask(native, a.new), ask(wasm, a.new)
+    bad += [f'実行ファイル {x}' for x in sane(n_new, release, tree)] + [f'WASM {x}' for x in sane(w_new, release, tree)]
+    keep = diff = agree = None
+    if not bad:
+        keep, diff, b = compare(ask(native, a.base), n_new, leaves == leaves0)
+        agree = sum(x['codes'][0] == y['codes'][0] for x, y in zip(n_new, w_new)) / len(n_new)
+        bad += b + ([f'実行ファイルと WASM の 1 位の一致が低い: {agree:.2f}'] if agree < AGREE_MIN else [])
+    stats = json.loads(a.stats.read_text(encoding='utf-8')) if a.stats else {}
+    sha = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
+    fmt = lambda x, f: '—' if x is None else format(x, f)
+    md = [f"# 一式の組み立て直し: {man0['htsRelease']} → {release}", '',
+          f"**確かめ: {'通らなかった' if bad else '通った'}**", '',
+          f"- 葉の数: {len(leaves0)} → {len(leaves)}（増えた {stats.get('born_leaves', '—')}・消えた {stats.get('gone_leaves', '—')}。公式の文から作ったベクトルの節 {stats.get('zeroshot_nodes', '—')}・そのまま写した節 {stats.get('copied_nodes', '—')}）",
+          f"- 合成の品 {len(FIXTURES)} 件: 実行ファイルと WASM の 1 位の一致 {fmt(agree, '.0%')}・もとの一式から 1 位が保たれた割合 {fmt(keep, '.0%')}・番号の並びが同じ品での点の差の最大 {fmt(diff, '.2e')}",
+          f"- `zeiban.bin` {man['bytes']} B・sha256 `{man['sha256']}`", f"- `zeiban.json` sha256 `{sha(a.new / 'zeiban.json')}`"]
+    md += ['', '## 通らなかった理由', ''] + [f'- {x}' for x in bad] if bad else []
+    md += ['', '学習はし直していない。増えた葉のベクトルは、親のベクトルと公式の文から作ったもの（`hts/rev_update.py` の `blend`）。公開の前に、README の版・sha256 の記述を直すこと。']
+    print('\n'.join(md))
+    return 1 if bad else 0
+
+
+def demo():
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        raw = b'\0' * 64 + b'01012100000101290010'
+        man = {'file': 'zeiban.bin', 'bytes': len(raw), 'sha256': hashlib.sha256(raw).hexdigest(), 'htsRelease': 'X', 'sections': {'leaves': {'offset': 64, 'shape': [2, 10]}}}
+        (d / 'zeiban.bin').write_bytes(raw)
+        (d / 'zeiban.json').write_text(json.dumps(man), encoding='utf-8')
+        assert bundle_leaves(d)[1] == ['0101210000', '0101290010']
+        (d / 'zeiban.bin').write_bytes(raw[:-1] + b'9')         # 中身が変われば、sha256 で止まる
+        try:
+            bundle_leaves(d)
+            raise SystemExit('sha256 の違いを見逃した')
+        except AssertionError:
+            pass
+    ok = {'htsRelease': 'X', 'codes': ['a'] * 5, 'scores': [0.0] * 5, 'confidenceScore': 0.5, 'questions': [{'kind': 'leaf10'}]}
+    outs = [dict(ok) for _ in FIXTURES]
+    assert sane(outs, 'X', {'a'}) == [] and len(sane(outs, 'Y', {'a'})) == len(FIXTURES) and len(sane(outs, 'X', {'b'})) == len(FIXTURES) and sane(outs[:1], 'X', {'a'})
+    moved = [dict(o, scores=[0.1] * 5) for o in outs]
+    assert compare(outs, outs, True) == (1.0, 0.0, []) and compare(outs, moved, True)[2] and compare(outs, moved, False)[2] == []
+    retold = [dict(o, hsCode={'description': 'x'}) for o in outs]
+    assert compare(outs, retold, True)[2] and compare(outs, retold, False)[2] == []        # 葉が同じなら、説明の文も同じはず
+    other = [dict(o, codes=['b'] * 5) for o in outs]
+    assert compare(outs, other, False)[0] == 0.0 and compare(outs, other, False)[2]
+    print('demo ok')
+
+
+def main():
+    ap = argparse.ArgumentParser(description='組み立て直した一式の確かめ')
+    sub = ap.add_subparsers(dest='cmd', required=True)
+    sub.add_parser('demo')
+    c = sub.add_parser('check')
+    for name in ('base', 'new', 'tree'):
+        c.add_argument(name, type=Path)
+    c.add_argument('--bin', type=Path, required=True)
+    c.add_argument('--wasm', type=Path, required=True)
+    c.add_argument('--stats', type=Path)
+    a = ap.parse_args()
+    sys.exit(demo() if a.cmd == 'demo' else check(a))
+
+
+if __name__ == '__main__':
+    main()

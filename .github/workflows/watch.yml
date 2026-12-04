@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: '23 3 * * *'   # 毎日 03:23 UTC（日本時間 12:23）
   workflow_dispatch:
+    inputs:
+      rebuild:
+        description: 'この版へ一式を組み立て直して、下書きのリリースを作る（例: 2026HTSRev23。空なら見張りだけ）'
+        required: false
+        default: ''
 
 permissions:
   contents: write
@@ -17,6 +22,10 @@ jobs:
   watch:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    outputs:
+      new: ${{ steps.w.outputs.new }}
+      kind: ${{ steps.w.outputs.kind }}
+      issue: ${{ steps.n.outputs.issue }}
     steps:
       - uses: actions/checkout@v4
       - name: 差分と付け替えの道具の試験
@@ -38,10 +47,70 @@ jobs:
           git commit -m "archive: ${NEW} (kind ${KIND})"
           git push
       - name: 知らせ
+        id: n
         if: steps.w.outputs.new != '' && steps.w.outputs.kind != 'A'
         env:
           GH_TOKEN: ${{ github.token }}
           NEW: ${{ steps.w.outputs.new }}
           KIND: ${{ steps.w.outputs.kind }}
         run: |
-          gh issue create --title "関税表の改訂 ${NEW}: 商品の行が変わった（型 ${KIND}）" --body-file summary.md
+          url=$(gh issue create --title "関税表の改訂 ${NEW}: 商品の行が変わった（型 ${KIND}）" --body-file summary.md)
+          echo "issue=${url}" >> "$GITHUB_OUTPUT"
+
+  # 商品の行が変わった版（型 B・C）が出たら、学習し直さずに一式を組み立て直し、確かめを通ったものを「下書き」のリリースに置く。
+  # 公開するかどうかは人が決める（下書きは外から見えない）。型 A（行の変化なし）では作らない。手で動かすときは rebuild に版の名前を入れる。
+  rebuild:
+    needs: watch
+    if: inputs.rebuild != '' || (needs.watch.outputs.new != '' && needs.watch.outputs.kind != 'A')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash          # 明示すると pipefail が付く（付けないと「確かめ | tee」の失敗が tee の成功で隠れる）
+    env:
+      GH_TOKEN: ${{ github.token }}
+      NEW: ${{ inputs.rebuild || needs.watch.outputs.new }}
+      ISSUE: ${{ needs.watch.outputs.issue }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}   # 上のジョブが push した保存の分まで含める
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 道具
+        run: |
+          pip install numpy==2.4.6 tokenizers==0.22.1
+          pip install torch==2.9.1 --index-url https://download.pytorch.org/whl/cpu
+          python3 hts/rev_update.py demo
+          python3 hts/rev_verify.py demo
+      - name: もとの一式（学習した最新のリリース）
+        run: |
+          [[ "$NEW" =~ ^[0-9]{4}HTS[A-Za-z0-9]{1,12}$ ]] || { echo "版の名前の形が違う: $NEW"; exit 1; }
+          BASE=$(gh release list --exclude-drafts --exclude-pre-releases --json tagName -q '[.[].tagName | select(contains("-hts-") | not)][0]')
+          gh release download "$BASE" -D base -p zeiban.bin -p zeiban.json -p tokenizer.json -p bmx-tokenizer.json
+          gh release download "$BASE" -D rt -p zeiban.wasm
+          OLD=$(python3 -c "import json; print(json.load(open('base/zeiban.json'))['htsRelease'])")
+          test -f "releases/$OLD.json.gz" && test -f "releases/$NEW.json.gz"
+          { echo "BASE=$BASE"; echo "OLD=$OLD"; echo "TAG=$BASE-hts-$NEW"; } >> "$GITHUB_ENV"
+      - name: 組み立て直し
+        run: python3 hts/rev_update.py update base "releases/$OLD.json.gz" "releases/$NEW.json.gz" out --strategy blend | tee stats.json
+      - name: 実行ファイル
+        run: cargo build --release --locked --manifest-path rs/Cargo.toml
+      - name: 確かめ
+        run: |
+          python3 hts/rev_verify.py check base out "releases/$NEW.json.gz" --bin rs/target/release/zeiban --wasm rt/zeiban.wasm --stats stats.json | tee report.md
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+      - name: 下書きのリリース
+        run: |
+          (cd out && sha256sum zeiban.bin zeiban.json tokenizer.json bmx-tokenizer.json > SHA256SUMS.txt)
+          if [ "$(gh release view "$TAG" --json isDraft -q .isDraft 2>/dev/null)" = "true" ]; then gh release delete "$TAG" --yes; fi   # 前に作った下書きは作り直す。公開済みなら、下の create が止まる
+          { cat report.md; echo; echo "実行ファイル・WebAssembly・参照データベースは、もとのリリース ${BASE} のものをそのまま使う。"; } > notes.md
+          url=$(gh release create "$TAG" --draft --latest=false --title "zeiban ${BASE}（関税表 ${NEW}）" --notes-file notes.md out/zeiban.bin out/zeiban.json out/tokenizer.json out/bmx-tokenizer.json out/SHA256SUMS.txt)
+          { echo; echo "下書きのリリース: ${url}"; } >> report.md
+          if [ -n "$ISSUE" ]; then gh issue comment "$ISSUE" --body-file report.md; fi
+      - name: 失敗の知らせ
+        if: failure() && env.ISSUE != ''
+        run: |
+          gh issue comment "$ISSUE" --body "一式の組み立て直しが通らなかった（下書きのリリースは作っていない）: ${RUN_URL}"
