@@ -382,7 +382,7 @@ class Zeiban:
         top = idx[np.lexsort((idx, -score[idx]))[:k]]
         return (top, score[top], r, (score, idx)) if full else (top, score[top], r)
 
-    def respond(self, top, score, fixed=0, reader=None, wide=None, full=None, confirm=False, guided=None, attr_mode='wsoft', asked_attrs=()):
+    def respond(self, top, score, fixed=0, reader=None, wide=None, full=None, confirm=False, guided=None, attr_mode='wsoft', asked_attrs=(), cpool=None):
         """上位の候補 → 応答。fixed は、呼び手がもう答えた段の数（prefix の桁 ÷ 2）。reader は predict の返す「読んだ層」（確度の係数を持つ。無ければ、もとの層）。
         wide は、質問を作る広い候補の (葉の番号, 葉の点)（top を頭に含む、点の高い順の QN 葉。無ければ top と同じ）。full は predict の返す (葉の点の全部, prefix の中の葉の番号)。"""
         reader = reader or self.base
@@ -399,10 +399,18 @@ class Zeiban:
         p /= p.sum()
         conf = None
         if reader['calib']:                                                           # 段 t の確度 = σ(a + b·logit(m) + c·1 位の点 + d·答えた段の数)。m は、候補の確率のうち 1 位と同じ節の分
-            c, conf = reader['calibPrefix' if fixed else 'calib'], [0.0] * LEVELS
+            # 目録に calib2 があれば、最初の応答（prefix なし・もとの層）はそちらを使う: 広い候補（cpool = 点の高い順の pool 葉）で数えた m2 の項 e·logit(m2) が足される
+            c2 = man.get('calib2') if (not fixed and reader is self.base and cpool is not None and len(cpool[0])) else None
+            c, conf = (c2['coef'] if c2 else reader['calibPrefix' if fixed else 'calib']), [0.0] * LEVELS
+            lg = lambda m: (lambda m: math.log(m) - math.log1p(-m))(min(max(float(m), 1e-3), 1 - 1e-3))
+            if c2:
+                ct, pc = np.asarray(cpool[0]), np.exp((np.asarray(cpool[1], np.float64) - best) / man['temp'])
+                pc /= pc.sum()
             for t in reversed(range(LEVELS)):
-                m = min(max(float(p[lp[top, t] == lp[first, t]].sum()), 1e-3), 1 - 1e-3)
-                x = 1 / (1 + math.exp(-(c[t][0] + c[t][1] * (math.log(m) - math.log1p(-m)) + c[t][2] * best + c[t][3] * fixed)))
+                z = c[t][0] + c[t][1] * lg(p[lp[top, t] == lp[first, t]].sum()) + c[t][2] * best + c[t][3] * fixed
+                if c2:
+                    z += c[t][4] * lg(pc[lp[ct, t] == lp[first, t]].sum())
+                x = 1 / (1 + math.exp(-z))
                 conf[t] = x if t == LEVELS - 1 else max(x, conf[t + 1])               # 上の桁の確度は、下の桁より低くしない
             conf[:fixed] = [1.0] * fixed
         out.update({'hsCode': {'code': code(first), 'description': desc(first)}, 'sixDigit': code(first)[:6], 'confidenceScore': conf[4] if conf else float(p[0])})
@@ -595,8 +603,11 @@ class Zeiban:
 
         text, lex = build(item)
         pool_size = max(QN, int(self.attr_schema.get('poolSize', 50))) if (guided and self.attr_schema is not None) else QN
-        top, score, reader, full = self.predict(text, lex, max(k, pool_size), prefix, full=True, attr_filters=attr_filters, attr_mode=attr_mode)
-        return self.respond(top[:k], score[:k], len(prefix) // 2, reader, (top, score), full, item.get('confirm') is True, guided=guided, attr_mode=attr_mode, asked_attrs=asked_attrs)
+        cal = int((self.man.get('calib2') or {}).get('pool', 0)) if not prefix else 0   # 確度の式が広い候補を使う一式では、その数まで取る
+        top, score, reader, full = self.predict(text, lex, max(k, pool_size, cal), prefix, full=True, attr_filters=attr_filters, attr_mode=attr_mode)
+        wn = max(k, pool_size)                                                        # 質問を作る広い候補の件数は、calib2 の無い一式と同じ
+        return self.respond(top[:k], score[:k], len(prefix) // 2, reader, (top[:wn], score[:wn]), full, item.get('confirm') is True, guided=guided, attr_mode=attr_mode, asked_attrs=asked_attrs,
+                            cpool=(top[:cal], score[:cal]))
 
 
 def demo():

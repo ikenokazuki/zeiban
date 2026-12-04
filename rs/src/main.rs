@@ -359,6 +359,7 @@ struct Model {
     duty: Vec<&'static str>,      // 税率の 3 欄の組（一般・特恵・第 2 欄をタブで区切った行）。古い一式には無い（空）
     leaf_duty: &'static [u16],    // 葉 → duty の行の番号
     calib: Option<[[[f64; 4]; 5]; 2]>, // 確度の係数（段ごとの a・b・c・d）。[0] は最初の応答、[1] は prefix つきの呼び直し。無ければ、合わせ込みをしない
+    calib2: Option<(usize, [[f64; 5]; 5])>, // 最初の応答の確度の、広い候補つきの係数（目録の calib2 = 候補の数 pool と、段ごとの a・b・c・d・e）。あれば、最初の応答はこちらを使う
     alt: Option<Alt>,                  // 日本語の入力を読む 2 つ目の層（目録の route.ja。無い一式では、全部の入力をもとの層で読む）
     leaf_attr: &'static [u32],         // 葉ごとのパック済み属性（18 bit / 32 bit）。古い一式では空
     attr_schema: Option<AttrSchema>,   // 属性定義・日英ラベル・IG/wsoft 設定。古い一式では None
@@ -467,6 +468,10 @@ impl Model {
             calib: match (&b.man["calib"], &b.man["calibPrefix"]) {
                 (Value::Null, _) => None,
                 (a, p) => Some([serde_json::from_value(a.clone()).context("目録の calib（段ごとの 4 つの数が 5 段ぶん）")?, serde_json::from_value(p.clone()).context("目録の calibPrefix")?]),
+            },
+            calib2: match &b.man["calib2"] {
+                Value::Null => None,
+                c => Some((c["pool"].as_u64().context("目録の calib2.pool")? as usize, serde_json::from_value(c["coef"].clone()).context("目録の calib2.coef（段ごとの 5 つの数が 5 段ぶん）")?)),
             },
             alt: match &b.man["route"]["ja"] {
                 Value::Null => None,
@@ -616,6 +621,25 @@ impl Model {
     }
 }
 
+// 段 t の確度 = 1 位の段 t までが正しい確率: σ(a + b·logit(m) + c·1 位の点 + d·答えた段の数 [+ e·logit(m2)])。
+// m は、応答に出す候補の確率のうち 1 位と同じ節の分。m2 は、広い候補（calib2 の pool 件）で数えた同じもの（calib2 のある一式の、最初の応答だけ）。
+// 上の桁の確度は、下の桁より低くしない。呼び手が答えた段は 1（答えは正しいとして出す）
+fn level_conf(c: &[[f64; 5]; 5], m: &[f64; 5], m2: Option<&[f64; 5]>, best: f64, fixed: usize) -> [f64; 5] {
+    let lg = |x: f64| {
+        let x = x.clamp(1e-3, 1.0 - 1e-3);
+        x.ln() - (-x).ln_1p()
+    };
+    let mut v = [0f64; 5];
+    for t in (0..5).rev() {
+        let z = c[t][0] + c[t][1] * lg(m[t]) + c[t][2] * best + c[t][3] * fixed as f64;
+        let z = if let Some(q) = m2 { z + c[t][4] * lg(q[t]) } else { z };
+        let x = 1.0 / (1.0 + (-z).exp());
+        v[t] = if t < 4 { x.max(v[t + 1]) } else { x };
+    }
+    v.iter_mut().take(fixed).for_each(|x| *x = 1.0);
+    v
+}
+
 impl Model {
     fn code(&self, leaf: usize) -> &str {
         std::str::from_utf8(&self.leaves[leaf * 10..][..10]).unwrap_or("")
@@ -643,7 +667,8 @@ impl Model {
     // 確率（probabilityMass）は、候補の葉の点の softmax（temp で割る）。fixed は、呼び手がもう答えた段の数（prefix の桁 ÷ 2）
     // wide は、質問を作る広い候補（top を頭に含む、点の高い順の QN 葉）。leaf は、葉の点の全部
     // confirm は、自信のある段も飛ばさずに、上の段から順に聞く（呼び手が入力に "confirm": true を足したとき）
-    fn respond(&self, top: &[(f32, usize)], wide: &[(f32, usize)], leaf: &[f32], fixed: usize, ja: bool, confirm: bool, guided: bool, attr_mode: AttrMode, asked_attrs: &[usize], o: &mut Value) {
+    // cpool は、確度の式の m2 を数える広い候補（calib2 の pool 件。calib2 の無い一式・prefix つきの呼び直しでは空）
+    fn respond(&self, top: &[(f32, usize)], wide: &[(f32, usize)], cpool: &[(f32, usize)], leaf: &[f32], fixed: usize, ja: bool, confirm: bool, guided: bool, attr_mode: AttrMode, asked_attrs: &[usize], o: &mut Value) {
         let Some(&(best, first)) = top.first() else { return };
         let w: Vec<f64> = top.iter().map(|x| ((x.0 as f64 - best as f64) / self.temp).exp()).collect();
         let sum: f64 = w.iter().sum();
@@ -651,16 +676,18 @@ impl Model {
         // 段 t の確度 = 1 位の段 t までが正しい確率: σ(a + b·logit(m) + c·1 位の点 + d·答えた段の数)。m は、候補の確率のうち 1 位と同じ節の分（係数を合わせたときと同じ式）。
         // 上の桁の確度は、下の桁より低くしない。呼び手が答えた段は 1（答えは正しいとして出す）
         let calib = if ja { self.alt.as_ref().and_then(|a| a.calib) } else { self.calib };
+        let mass = |cand: &[(f32, usize)], pr: &[f64]| -> [f64; 5] { std::array::from_fn(|t| cand.iter().zip(pr).filter(|(x, _)| self.leaf_path[x.1 * 5 + t] == self.leaf_path[first * 5 + t]).map(|(_, q)| q).sum()) };
         let conf = calib.map(|c| {
-            let (c, mut v) = (c[(fixed > 0) as usize], [0f64; 5]);
-            for t in (0..5).rev() {
-                let m: f64 = top.iter().zip(&p).filter(|(x, _)| self.leaf_path[x.1 * 5 + t] == self.leaf_path[first * 5 + t]).map(|(_, q)| q).sum();
-                let m = m.clamp(1e-3, 1.0 - 1e-3);
-                let x = 1.0 / (1.0 + (-(c[t][0] + c[t][1] * (m.ln() - (-m).ln_1p()) + c[t][2] * best as f64 + c[t][3] * fixed as f64)).exp());
-                v[t] = if t < 4 { x.max(v[t + 1]) } else { x };
+            let m = mass(top, &p);
+            match self.calib2.filter(|_| fixed == 0 && !ja && !cpool.is_empty()) {
+                Some((_, c2)) => {
+                    let pw: Vec<f64> = cpool.iter().map(|x| ((x.0 as f64 - best as f64) / self.temp).exp()).collect();
+                    let psum: f64 = pw.iter().sum();
+                    let pw: Vec<f64> = pw.iter().map(|x| x / psum).collect();
+                    level_conf(&c2, &m, Some(&mass(cpool, &pw)), best as f64, fixed)
+                }
+                None => level_conf(&c[(fixed > 0) as usize].map(|r| [r[0], r[1], r[2], r[3], 0.0]), &m, None, best as f64, fixed),
             }
-            v.iter_mut().take(fixed).for_each(|x| *x = 1.0);
-            v
         });
         o["hsCode"] = json!({ "code": self.code(first), "description": self.description(first) });
         o["sixDigit"] = json!(&self.code(first)[..6]);
@@ -895,11 +922,13 @@ fn answer(m: &mut Model, line: &str, k: usize, debug: bool) -> Result<String> {
         }
     }
     let pool_size = if guided { m.attr_schema.as_ref().map_or(QN, |s| s.pool_size.max(QN)) } else { QN };
-    let p = m.predict(&text, &lex, k, prefix.as_bytes(), &attr_filters, attr_mode, pool_size);
-    let head = &p.top[..k.min(p.top.len())]; // 応答に出すのは上位 k 件。質問は、広い候補（p.top の全部）から作る
+    let cal = if prefix.is_empty() { m.calib2.map_or(0, |c| c.0) } else { 0 }; // 確度の式が広い候補を使う一式では、その数まで取る
+    let p = m.predict(&text, &lex, k, prefix.as_bytes(), &attr_filters, attr_mode, pool_size.max(cal));
+    let head = &p.top[..k.min(p.top.len())]; // 応答に出すのは上位 k 件
+    let wide = &p.top[..p.top.len().min(k.max(pool_size))]; // 質問は、広い候補から作る（件数は、calib2 の無い一式と同じ）
     let codes: Vec<&str> = head.iter().map(|&(_, i)| m.code(i)).collect();
     let mut o = json!({ "codes": codes, "scores": head.iter().map(|x| x.0).collect::<Vec<_>>(), "htsRelease": m.release });
-    m.respond(head, &p.top, &p.leaf, prefix.len() / 2, p.ja, v["confirm"].as_bool().unwrap_or(false), guided, attr_mode, &asked_attrs, &mut o);
+    m.respond(head, wide, &p.top[..p.top.len().min(cal)], &p.leaf, prefix.len() / 2, p.ja, v["confirm"].as_bool().unwrap_or(false), guided, attr_mode, &asked_attrs, &mut o);
     if p.ja {
         o["reader"] = json!("ja"); // 2 つ目の層（日本語）で読んだ印。もとの層で読んだ応答には、この欄を足さない（前の版と同じ形のまま）
     }
@@ -1058,6 +1087,19 @@ mod tests {
                 AttrDef { name: "role".into(), shift: 4, mask: 3, unspec: 2, prompt: "role".into(), prompt_ja: "role".into(), values: role_vals },
             ],
         }
+    }
+
+    #[test]
+    fn test_level_conf() {
+        let near = |a: [f64; 5], b: [f64; 5]| a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-12);
+        let c = [[0.0, 1.0, 0.0, 0.0, 1.0]; 5];
+        let m = [0.2, 0.9, 0.5, 0.6, 0.7];
+        assert!(near(level_conf(&c, &m, None, 0.0, 0), [0.9, 0.9, 0.7, 0.7, 0.7])); // 上の桁 ≥ 下の桁
+        assert!(near(level_conf(&c, &m, None, 0.0, 3), [1.0, 1.0, 1.0, 0.7, 0.7])); // 答えた段は 1
+        // 広い候補の項: logit(0.5) + logit(0.9) → 0.9。e が 0 なら、広い候補を渡しても変わらない
+        assert!(near(level_conf(&c, &[0.5; 5], Some(&[0.9; 5]), 0.0, 0), [0.9; 5]));
+        let c0 = [[0.3, 0.7, 0.2, 0.1, 0.0]; 5];
+        assert!(near(level_conf(&c0, &m, Some(&[0.9; 5]), -1.5, 0), level_conf(&c0, &m, None, -1.5, 0)));
     }
 
     #[test]
