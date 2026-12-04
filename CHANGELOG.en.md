@@ -10,6 +10,7 @@ This file is a shorter English version of the Japanese [CHANGELOG.md](CHANGELOG.
 
 | Version | Date | Main change | Bundle (`zeiban.bin`) |
 |---|---|---|---|
+| [v0.6.0](#v060) | 2026-12-04 | "None of these" (the next five options) on the 6-digit question; bundle and answers without questions unchanged | `80.2 MB` (same file as v0.5.1) |
 | [v0.5.1](#v051) | 2026-12-04 | Revised first-response confidence formula (answers unchanged) | `80.2 MB` (same file as v0.5.0) |
 | [v0.5.0](#v050) | 2026-12-03 | Guided questions (up to 3, at most 5 options each), WebAssembly SIMD128, optional reference companion, bundle update without retraining | `80.2 MB` |
 | [v0.4.0](#v040) | 2026-12-03 | 24-layer reader (mixed 2/4-bit), refitted confidence coefficients | `80.1 MB` |
@@ -19,13 +20,15 @@ This file is a shorter English version of the Japanese [CHANGELOG.md](CHANGELOG.
 
 ## Using earlier bundles
 
-Earlier bundles (`v0.1.0`–`v0.5.0`) remain in the releases. The `v0.5.1` binary also reads `v0.5.0` (`80.2 MB`; same `zeiban.bin` as `v0.5.1`, manifest without `calib2`), `v0.4.0` (`80.1 MB`, sha256 `0f9f87623057465ff58b2eea96b1e84efbdbd8b87b2c397eaaa6e8ab12b55fc4`), `v0.3.0` (`55.1 MB`, sha256 `5413a838519cb1cf2d27ea4c9043e37d84aef5dcb85735da28628db9dbd919f1`), and `v0.2.1` (`61.0 MB`, `6–36 ms`, sha256 `ba2f7883e9d37315c2c64137bd3fbe8d420eb0d552aa9e808b6e43b78a9653e0`) bundles (automatically falling back to legacy `"prefix"` questions when `leaf_attr` is absent). To use one, replace `v0.5.1` in the download URLs of the README with that version. A `v0.5.0` binary given the `v0.5.1` bundle ignores `calib2` and answers exactly as `v0.5.0` did.
+Earlier bundles (`v0.1.0`–`v0.5.1`) remain in the releases. The `v0.6.0` binary also reads `v0.5.1` (the same bundle files as `v0.6.0`), `v0.5.0` (`80.2 MB`; same `zeiban.bin` as `v0.5.1`, manifest without `calib2`), `v0.4.0` (`80.1 MB`, sha256 `0f9f87623057465ff58b2eea96b1e84efbdbd8b87b2c397eaaa6e8ab12b55fc4`), `v0.3.0` (`55.1 MB`, sha256 `5413a838519cb1cf2d27ea4c9043e37d84aef5dcb85735da28628db9dbd919f1`), and `v0.2.1` (`61.0 MB`, `6–36 ms`, sha256 `ba2f7883e9d37315c2c64137bd3fbe8d420eb0d552aa9e808b6e43b78a9653e0`) bundles (automatically falling back to legacy `"prefix"` questions when `leaf_attr` is absent). To use one, replace `v0.6.0` in the download URLs of the README with that version. A `v0.5.0` binary given a bundle from `v0.5.1` on ignores `calib2` and answers exactly as `v0.5.0` did. Binaries up to `v0.5.1` ignore the input `skip`.
 
 - The response field `reader` is present (`"ja"`) only when a `v0.2.x` bundle answers with its Japanese second reader. Bundles from `v0.3.0` on never emit it.
 - The Python implementation (`py/zeiban.py`) also loads `v0.3.0` bundles (`8/8` agreement with the native binary) and `v0.2.x` bundles (`Zeiban('bundle', 'zeiban-encoder')`).
-- On Hugging Face, earlier versions are at revisions `v0.5.0`, `v0.4.0`, and `v0.2.1` (`v0.3.0` is on GitHub Releases only).
+- On Hugging Face, earlier versions are at revisions `v0.5.1`, `v0.5.0`, `v0.4.0`, and `v0.2.1` (`v0.3.0` is on GitHub Releases only).
 
-## Unreleased
+## v0.6.0
+
+2026-12-04. A question-flow-only update.
 
 - **"None of these" on the 6-digit question.** When more candidates remain beyond the options shown (at most 5), the question carries `noneOfThese` (`label`, `labelJa`, `skip`). Calling again with its `skip` as the input `skip` excludes the 6-digit codes already shown and returns the next options (at most 5), without an attribute question in between. The input `skip` accepts strings of 2, 4, 6, 8 or 10 digits.
 - The bundle (`zeiban.bin`, `zeiban.json`) is the same as `v0.5.1`; only the runtimes (Rust, WebAssembly, Python) change. Responses to calls without `skip` are identical to `v0.5.1` except for the added `noneOfThese` field (checked on `1,020` development and synthetic items).
