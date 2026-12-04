@@ -14,8 +14,10 @@
     → 標準出力に報告（Markdown）。関門を通らなければ、終了コード 1
 """
 import argparse
+import gzip
 import hashlib
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -54,6 +56,29 @@ def bundle_leaves(d):
     s = man['sections']['leaves']
     n, w = s['shape']
     return man, [raw[s['offset'] + i * w:s['offset'] + (i + 1) * w].decode('ascii') for i in range(n)]
+
+
+def bundle_units(d, man):
+    """一式 → 葉ごとの数量の単位の並び（単位の区画の無い一式では None）。"""
+    if 'units' not in man['sections']:
+        return None
+    raw = (d / man['file']).read_bytes()
+    s, t = man['sections']['units'], man['sections']['leaf_units']
+    kinds = [tuple(u for u in line.split('\t') if u) for line in raw[s['offset']:s['offset'] + s['size']].decode('utf-8').split('\n')]
+    return [kinds[int.from_bytes(raw[i:i + 2], 'little')] for i in range(t['offset'], t['offset'] + t['size'], 2)]
+
+
+def tree_units(recs):
+    """版の JSON の行の並び → 10 桁の番号 → 数量の単位（その行に無ければ、単位の書いてある一番近い上の行）。
+    更新の台本（木をたどる）とは別の数え方（字下げを積む）で出して、突き合わせる。"""
+    out, stack = {}, []
+    for r in recs:
+        own = tuple(' '.join(str(u).split()) for u in (r.get('units') or []) if str(u).strip())
+        stack = stack[:int(r.get('indent') or 0)] + [own]
+        code = re.sub(r'\D', '', r.get('htsno') or '')
+        if len(code) >= 8:
+            out.setdefault(code.ljust(10, '0'), next((u for u in reversed(stack) if u), ()))
+    return out
 
 
 def ask(cmd, d):
@@ -101,8 +126,19 @@ def check(a):
         bad.append(f"目録の版が違う: {man['htsRelease']}")
     if leaves != sorted(tree):
         bad.append(f'葉の並びが新しい版の木と違う（一式 {len(leaves)}・木 {len(tree)}）')
+    units = bundle_units(a.new, man)
+    if units is None:
+        bad += ['もとの一式にある数量の単位が、新しい一式に無い'] if 'units' in man0['sections'] else []
+    else:
+        j = json.loads(gzip.open(a.tree, 'rt', encoding='utf-8').read())
+        want = tree_units(j['records'] if isinstance(j, dict) else j)
+        wrong = sum(want.get(c) != u for c, u in zip(leaves, units))
+        bad += [f'数量の単位が版の JSON と違う葉: {wrong}'] if wrong else []
     native, wasm = [str(a.bin)], ['node', str(ROOT / 'js/zeiban.mjs'), str(a.wasm)]
     n_new, w_new = ask(native, a.new), ask(wasm, a.new)
+    if units is not None and not bad:                      # 応答の units が、一式の中身と同じ
+        of = dict(zip(leaves, units))
+        bad += [f'{who} {i}: 応答の数量の単位が一式と違う' for who, outs in (('実行ファイル', n_new), ('WASM', w_new)) for i, o in enumerate(outs) if o.get('codes') and o.get('units') != list(of.get(o['codes'][0], ()))]
     bad += [f'実行ファイル {x}' for x in sane(n_new, release, tree)] + [f'WASM {x}' for x in sane(w_new, release, tree)]
     keep = diff = agree = None
     if not bad:
@@ -138,6 +174,9 @@ def demo():
             raise SystemExit('sha256 の違いを見逃した')
         except AssertionError:
             pass
+    recs = [{'htsno': '0101', 'indent': '0'}, {'htsno': '0101.21.00', 'indent': '1', 'units': ['No.']}, {'htsno': '0101.21.00.10', 'indent': '2', 'units': None},
+            {'htsno': '', 'indent': '1', 'units': []}, {'htsno': '0101.29.00.10', 'indent': '2', 'units': ['No.', 'kg']}]
+    assert tree_units(recs) == {'0101210000': ('No.',), '0101210010': ('No.',), '0101290010': ('No.', 'kg')}      # 無ければ上の行から。上にも無ければ空
     ok = {'htsRelease': 'X', 'codes': ['a'] * 5, 'scores': [0.0] * 5, 'confidenceScore': 0.5, 'questions': [{'kind': 'leaf10'}]}
     outs = [dict(ok) for _ in FIXTURES]
     assert sane(outs, 'X', {'a'}) == [] and len(sane(outs, 'Y', {'a'})) == len(FIXTURES) and len(sane(outs, 'X', {'b'})) == len(FIXTURES) and sane(outs[:1], 'X', {'a'})

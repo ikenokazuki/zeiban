@@ -318,6 +318,9 @@ class Zeiban:
         self.labels = bytes(sec('label')).decode('utf-8').split('\n')
         self.duty = [dict(zip(('general', 'special', 'other'), (line.split('\t') + ['', '', ''])[:3])) for line in bytes(sec('duty')).decode('utf-8').split('\n')]
         self.leaf_duty = sec('leaf_duty')
+        # 数量の単位（関税表の「Unit of Quantity」の欄。公式の文字のまま）。単位の区画の無い一式では None
+        self.units = [[u for u in line.split('\t') if u] for line in bytes(sec('units')).decode('utf-8').split('\n')] if 'units' in man['sections'] else None
+        self.leaf_units = sec('leaf_units') if self.units is not None else None
         self.attr_schema = man.get('attrSchema')
         self.leaf_attr = sec('leaf_attr').astype(np.uint32) if 'leaf_attr' in man['sections'] else None
         if (self.leaf_attr is None) != (self.attr_schema is None):
@@ -392,6 +395,7 @@ class Zeiban:
         label = lambda leaf, t: self.labels[self.offs[t] + lp[leaf, t]]
         desc = lambda leaf: ' > '.join(x for x in (label(leaf, t) for t in range(LEVELS)) if x)
         duty = lambda leaf: self.duty[self.leaf_duty[leaf]]
+        units = lambda leaf: {} if self.units is None else {'units': list(self.units[self.leaf_units[leaf]])}
         code = lambda leaf: str(self.codes[leaf])
         out = {'codes': [code(i) for i in top], 'scores': [float(x) for x in score], 'htsRelease': man['htsRelease']}
         if not len(top):
@@ -419,7 +423,8 @@ class Zeiban:
         if conf:
             out['sixDigitConfidence'] = conf[2]
         out['dutyRate'] = duty(first)
-        out['alternates'] = [{'code': code(i), 'description': desc(i), 'probabilityMass': float(q), 'dutyRate': duty(i)} for i, q in zip(top[1:], p[1:])]
+        out.update(units(first))
+        out['alternates'] = [{'code': code(i), 'description': desc(i), 'probabilityMass': float(q), 'dutyRate': duty(i), **units(i)} for i, q in zip(top[1:], p[1:])]
         out['questions'] = []
         if guided is None:
             guided = self.attr_schema is not None
@@ -549,10 +554,12 @@ class Zeiban:
 
     def classify(self, item, k=5):
         """入力の 1 件（name・material・categories・description・prefix・skip・attrs・questionMode・attrMode）→ 応答。"""
-        prefix = item.get('prefix') or ''
+        if not isinstance(item, dict):
+            raise ValueError('text か name が要る')
+        prefix = '' if item.get('prefix') is None else item['prefix']
         if not (isinstance(prefix, str) and (prefix == '' or prefix.isascii() and prefix.isdigit() and len(prefix) in (2, 4, 6, 8, 10))):
             raise ValueError('prefix は 2・4・6・8・10 桁の数字')
-        skip = item.get('skip') or []
+        skip = [] if item.get('skip') is None else item['skip']
         if not (isinstance(skip, list) and all(isinstance(c, str) and c.isascii() and c.isdigit() and len(c) in (2, 4, 6, 8, 10) for c in skip)):
             raise ValueError('skip は 2・4・6・8・10 桁の数字の並び')
         attr_mode = item.get('attrMode')
@@ -676,7 +683,11 @@ def main():
     z = Zeiban(a.bundle, a.encoder)
     for line in sys.stdin:
         if line.strip():
-            print(json.dumps(z.classify(json.loads(line), a.k), ensure_ascii=False), flush=True)
+            try:                                            # 不正な行で止まらない: その行の代わりに {"error": 理由} を返して、次の行へ
+                o = z.classify(json.loads(line), a.k)
+            except Exception as e:
+                o = {'error': str(e) or type(e).__name__}
+            print(json.dumps(o, ensure_ascii=False), flush=True)
 
 
 if __name__ == '__main__':

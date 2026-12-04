@@ -37,7 +37,15 @@ if (typeof process !== 'undefined' && process.argv[1] && import.meta.url === (aw
   const [wasm, dir, k] = process.argv.slice(2);
   if (!wasm || !dir) throw new Error('使い方: node js/zeiban.mjs <zeiban.wasm> <一式のフォルダ> [k]');
   const z = await load(readFileSync(wasm), readFileSync(`${dir}/zeiban.json`), readFileSync(`${dir}/zeiban.bin`));
-  const out = readFileSync(0, 'utf8').split('\n').filter((line) => line.trim()).map((line) => JSON.stringify(z.classify(JSON.parse(line), Number(k) || 5)));
+  // 不正な行で止まらない: その行の代わりに {"error": 理由} を返して、次の行へ
+  const one = (line) => {
+    try {
+      return z.classify(JSON.parse(line), Number(k) || 5);
+    } catch (e) {
+      return { error: String(e?.message ?? e).replace(/^zeiban: /, '') };
+    }
+  };
+  const out = readFileSync(0, 'utf8').split('\n').filter((line) => line.trim()).map((line) => JSON.stringify(one(line)));
   // まとめて 1 回で書く（Bun 1.3 は、パイプへの console.log を続けると、まれに改行を落とす）
   if (out.length) writeFileSync(1, `${out.join('\n')}\n`);
 }

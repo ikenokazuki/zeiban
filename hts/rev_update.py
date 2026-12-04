@@ -269,6 +269,12 @@ def build_canonical_levels(tr: T.Tree, recs: list[dict], chapter_titles: dict[st
     kinds = sorted(set(du))
     at = {x: i for i, x in enumerate(kinds)}
     leaf_duty = np.asarray([at[x] for x in du], np.uint16)
+    # 数量の単位（JSON の units。公式の文字のまま）。税率と同じく、葉の行に無ければ、単位の書いてある一番近い上の行から引く
+    unit = lambda i: tuple(' '.join(str(u).split()) for u in (rec_map[i].get('units') or []) if str(u).strip()) if i in rec_map else ()
+    un = [next((x for x in map(unit, [tr.leaf_of[c]] + tr.ancestors(tr.leaf_of[c])[::-1]) if x), ()) for c in leaves]
+    ukinds = sorted(set(un))
+    uat = {x: i for i, x in enumerate(ukinds)}
+    leaf_units = np.asarray([uat[x] for x in un], np.uint16)
 
     leaf_texts_bmx = []
     for s in texts[4]:
@@ -286,6 +292,8 @@ def build_canonical_levels(tr: T.Tree, recs: list[dict], chapter_titles: dict[st
         'label_bytes': '\n'.join(labels).encode('utf-8'),
         'duty_bytes': '\n'.join('\t'.join(x) for x in kinds).encode('utf-8'),
         'leaf_duty': leaf_duty,
+        'units_bytes': '\n'.join('\t'.join(x) for x in ukinds).encode('utf-8'),
+        'leaf_units': leaf_units,
     }
 
 
@@ -574,7 +582,7 @@ def update_bundle(
     bmx_secs = rebuild_bmx(src_dir, bman, old_sec, new_lv, diff_obj, wipe_leaves=wipe_leaves)
 
     replace_keys = {
-        'node4', 'node4.n', 'leaf_path', 'leaves', 'label', 'duty', 'leaf_duty',
+        'node4', 'node4.n', 'leaf_path', 'leaves', 'label', 'duty', 'leaf_duty', 'units', 'leaf_units',
         'bmx.ptr', 'bmx.doc', 'bmx.tf', 'bmx.big', 'bmx.len', 'bmx.idf', 'bmx.ent', 'bmx.const',
         'leaf_attr',
     }
@@ -589,6 +597,8 @@ def update_bundle(
     S['label'] = np.frombuffer(new_lv['label_bytes'], np.uint8)
     S['duty'] = np.frombuffer(new_lv['duty_bytes'], np.uint8)
     S['leaf_duty'] = new_lv['leaf_duty']
+    S['units'] = np.frombuffer(new_lv['units_bytes'], np.uint8)
+    S['leaf_units'] = new_lv['leaf_units']
     S.update(bmx_secs)
     if 'leaf_attr' in old_sec or 'attrSchema' in bman:
         S['leaf_attr'] = build_leaf_attr(new_lv)

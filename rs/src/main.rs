@@ -15,10 +15,12 @@
 //     "skip": ["610910", ...] で、その頭の桁（2・4・6・8・10 桁）の葉を候補から外せる（prefix の逆。6 桁の質問の noneOfThese が選ばれたあとの呼び直し）。
 //   → 標準出力に 1 行 1 件の JSON:
 //     codes・scores: 上位 k 件（既定 5）の 10 桁と葉の点。
-//     hsCode {code, description}・sixDigit・confidenceScore・sixDigitConfidence・dutyRate・alternates [{code, description, probabilityMass, dutyRate}]・htsRelease。
+//     hsCode {code, description}・sixDigit・confidenceScore・sixDigitConfidence・dutyRate・units・alternates [{code, description, probabilityMass, dutyRate, units}]・htsRelease。
+//     読めない行・不正な行（壊れた JSON・桁の誤った prefix や skip など）は、その行の代わりに {"error": 理由} を 1 行返して、次の行へ進む（止まらない）。
 //     confidenceScore は 1 位の 10 桁が正しい確率、sixDigitConfidence は 6 桁までが正しい確率（調整用の行で合わせ込んだ値。目録の calib・calibPrefix）。
 //       prefix つきの呼び直しでは、呼び手の答えは正しいとして出す（答えた段の確度は 1）。
 //     dutyRate {general, special, other}: 関税表の基本の税率の欄（公式の文字のまま）。第 99 類の追加の関税（232 条・301 条など）・不当廉売の関税・脚注は入らない = 実際に払う額ではない。
+//     units: 数量の単位（関税表の「Unit of Quantity」の欄。公式の文字のまま。例 ["doz.", "kg"]）。単位の区画（units・leaf_units）の無い一式では出ない。
 //     questions: 質問（0 か 1 個）。確度が tau より低い最初の段を聞く（自信のある段は飛ばす）。候補は、1 位とその上の段まで同じ葉のうち点の高い 30 葉（QN。応答に出す k 件より広い）。
 //       どの段も確度が tau 以上なら、上位 30 葉の頭の桁が分かれる最初の段（聞く目安は立たない）。
 //       入力に "confirm": true を足すと、自信のある段も飛ばさず、いつも「上位 30 葉の頭の桁が分かれる最初の段」を聞く（上の段から順に全部を確かめたい呼び手のため）。{digits, ask, confidence, options: [{prefix, label, code, probabilityMass, dutyRate}]}。
@@ -359,6 +361,8 @@ struct Model {
     tau: f64,
     duty: Vec<&'static str>,      // 税率の 3 欄の組（一般・特恵・第 2 欄をタブで区切った行）。古い一式には無い（空）
     leaf_duty: &'static [u16],    // 葉 → duty の行の番号
+    units: Vec<&'static str>,     // 数量の単位の組（タブで区切った行。公式の文字のまま）。古い一式には無い（空）
+    leaf_units: &'static [u16],   // 葉 → units の行の番号
     calib: Option<[[[f64; 4]; 5]; 2]>, // 確度の係数（段ごとの a・b・c・d）。[0] は最初の応答、[1] は prefix つきの呼び直し。無ければ、合わせ込みをしない
     calib2: Option<(usize, [[f64; 5]; 5])>, // 最初の応答の確度の、広い候補つきの係数（目録の calib2 = 候補の数 pool と、段ごとの a・b・c・d・e）。あれば、最初の応答はこちらを使う
     alt: Option<Alt>,                  // 日本語の入力を読む 2 つ目の層（目録の route.ja。無い一式では、全部の入力をもとの層で読む）
@@ -466,6 +470,8 @@ impl Model {
             tau: b.man["tau"].as_f64().unwrap_or(0.7),
             duty: if b.man["sections"]["duty"].is_object() { std::str::from_utf8(b.get::<u8>("duty")).context("duty 区画が UTF-8 でない")?.split('\n').collect() } else { Vec::new() },
             leaf_duty: if b.man["sections"]["leaf_duty"].is_object() { b.get("leaf_duty") } else { &[] },
+            units: if b.man["sections"]["units"].is_object() { std::str::from_utf8(b.get::<u8>("units")).context("units 区画が UTF-8 でない")?.split('\n').collect() } else { Vec::new() },
+            leaf_units: if b.man["sections"]["leaf_units"].is_object() { b.get("leaf_units") } else { &[] },
             calib: match (&b.man["calib"], &b.man["calibPrefix"]) {
                 (Value::Null, _) => None,
                 (a, p) => Some([serde_json::from_value(a.clone()).context("目録の calib（段ごとの 4 つの数が 5 段ぶん）")?, serde_json::from_value(p.clone()).context("目録の calibPrefix")?]),
@@ -538,6 +544,9 @@ impl Model {
         }
         if !m.duty.is_empty() && (m.leaf_duty.len() != m.n_nodes[4] || m.leaf_duty.iter().any(|&i| i as usize >= m.duty.len())) {
             bail!("税率の区画が葉の数と合わない");
+        }
+        if !m.units.is_empty() && (m.leaf_units.len() != m.n_nodes[4] || m.leaf_units.iter().any(|&i| i as usize >= m.units.len())) {
+            bail!("数量の単位の区画が葉の数と合わない");
         }
         Ok(m)
     }
@@ -672,7 +681,13 @@ impl Model {
         json!({ "general": c.next().unwrap_or(""), "special": c.next().unwrap_or(""), "other": c.next().unwrap_or("") })
     }
 
-    // 上位の候補 → 応答の欄（hsCode・sixDigit・confidenceScore・sixDigitConfidence・dutyRate・alternates・questions）。
+    // 葉の数量の単位（関税表の「Unit of Quantity」の欄。公式の文字のまま）。単位の区画の無い一式では None
+    fn units(&self, leaf: usize) -> Option<Value> {
+        let line = self.leaf_units.get(leaf).and_then(|&i| self.units.get(i as usize))?;
+        Some(line.split('\t').filter(|x| !x.is_empty()).collect())
+    }
+
+    // 上位の候補 → 応答の欄（hsCode・sixDigit・confidenceScore・sixDigitConfidence・dutyRate・units・alternates・questions）。
     // 確率（probabilityMass）は、候補の葉の点の softmax（temp で割る）。fixed は、呼び手がもう答えた段の数（prefix の桁 ÷ 2）
     // wide は、質問を作る広い候補（top を頭に含む、点の高い順の QN 葉）。leaf は、葉の点の全部
     // confirm は、自信のある段も飛ばさずに、上の段から順に聞く（呼び手が入力に "confirm": true を足したとき）
@@ -707,7 +722,21 @@ impl Model {
         if !self.duty.is_empty() {
             o["dutyRate"] = self.duty_rate(first);
         }
-        o["alternates"] = top.iter().zip(&p).skip(1).map(|(x, q)| json!({ "code": self.code(x.1), "description": self.description(x.1), "probabilityMass": q, "dutyRate": self.duty_rate(x.1) })).collect();
+        if let Some(u) = self.units(first) {
+            o["units"] = u;
+        }
+        o["alternates"] = top
+            .iter()
+            .zip(&p)
+            .skip(1)
+            .map(|(x, q)| {
+                let mut a = json!({ "code": self.code(x.1), "description": self.description(x.1), "probabilityMass": q, "dutyRate": self.duty_rate(x.1) });
+                if let Some(u) = self.units(x.1) {
+                    a["units"] = u;
+                }
+                a
+            })
+            .collect();
         let mut qs = Vec::new();
         if guided {
             if let Some(schema) = &self.attr_schema {
@@ -883,7 +912,12 @@ fn status() -> [u64; 4] {
 fn answer(m: &mut Model, line: &str, k: usize, debug: bool) -> Result<String> {
     let v: Value = serde_json::from_str(line)?;
     let (text, lex) = build(&v)?;
-    let prefix = v["prefix"].as_str().unwrap_or("");
+    // prefix は文字（無い・null は、付けないのと同じ）。数などは、黙って無視せずに不正とする（呼び手は絞ったつもりでいるため）
+    let prefix = match &v["prefix"] {
+        Value::Null => "",
+        Value::String(s) => s.as_str(),
+        _ => bail!("prefix は 2・4・6・8・10 桁の数字"),
+    };
     if !matches!(prefix.len(), 0 | 2 | 4 | 6 | 8 | 10) || !prefix.bytes().all(|c| c.is_ascii_digit()) {
         bail!("prefix は 2・4・6・8・10 桁の数字");
     }
@@ -1059,7 +1093,16 @@ fn run() -> Result<()> {
     let mut out = std::io::BufWriter::new(std::io::stdout().lock());
     let mut reqs = Vec::new();
     for line in std::io::stdin().lock().lines() {
-        let line = line?;
+        // 応答を返す使い方（bench・ids 以外）では、読めない行・不正な行で止まらない: その行の代わりに {"error": 理由} を 1 行返して、次の行へ進む
+        let line = match line {
+            Ok(l) => l,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData && mode != "bench" && mode != "ids" => {
+                writeln!(out, "{}", json!({ "error": "入力が UTF-8 でない" }))?;
+                out.flush()?;
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
         if line.trim().is_empty() {
             continue;
         }
@@ -1073,8 +1116,10 @@ fn run() -> Result<()> {
             writeln!(out, "{}", json!(m.ids(&text)))?;
             continue;
         }
-        let o = answer(&mut m, &line, k, mode == "debug")?;
-        writeln!(out, "{o}")?;
+        match answer(&mut m, &line, k, mode == "debug") {
+            Ok(o) => writeln!(out, "{o}")?,
+            Err(e) => writeln!(out, "{}", json!({ "error": format!("{e:#}") }))?,
+        }
         out.flush()?;
     }
     if mode == "bench" {
