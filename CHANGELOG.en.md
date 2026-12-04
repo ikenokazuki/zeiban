@@ -10,6 +10,7 @@ This file is a shorter English version of the Japanese [CHANGELOG.md](CHANGELOG.
 
 | Version | Date | Main change | Bundle (`zeiban.bin`) |
 |---|---|---|---|
+| [v0.6.1](#v061) | 2026-12-05 | An invalid line no longer stops the process; units of quantity (`units`) in the response; answers and confidence unchanged | `80.2 MB` (two sections added) |
 | [v0.6.0](#v060) | 2026-12-04 | "None of these" (the next five options) on the 6-digit question; bundle and answers without questions unchanged | `80.2 MB` (same file as v0.5.1) |
 | [v0.5.1](#v051) | 2026-12-04 | Revised first-response confidence formula (answers unchanged) | `80.2 MB` (same file as v0.5.0) |
 | [v0.5.0](#v050) | 2026-12-03 | Guided questions (up to 3, at most 5 options each), WebAssembly SIMD128, optional reference companion, bundle update without retraining | `80.2 MB` |
@@ -20,13 +21,15 @@ This file is a shorter English version of the Japanese [CHANGELOG.md](CHANGELOG.
 
 ## Using earlier bundles
 
-Earlier bundles (`v0.1.0`–`v0.5.1`) remain in the releases. The `v0.6.0` binary also reads `v0.5.1` (the same bundle files as `v0.6.0`), `v0.5.0` (`80.2 MB`; same `zeiban.bin` as `v0.5.1`, manifest without `calib2`), `v0.4.0` (`80.1 MB`, sha256 `0f9f87623057465ff58b2eea96b1e84efbdbd8b87b2c397eaaa6e8ab12b55fc4`), `v0.3.0` (`55.1 MB`, sha256 `5413a838519cb1cf2d27ea4c9043e37d84aef5dcb85735da28628db9dbd919f1`), and `v0.2.1` (`61.0 MB`, `6–36 ms`, sha256 `ba2f7883e9d37315c2c64137bd3fbe8d420eb0d552aa9e808b6e43b78a9653e0`) bundles (automatically falling back to legacy `"prefix"` questions when `leaf_attr` is absent). To use one, replace `v0.6.0` in the download URLs of the README with that version. A `v0.5.0` binary given a bundle from `v0.5.1` on ignores `calib2` and answers exactly as `v0.5.0` did. Binaries up to `v0.5.1` ignore the input `skip`.
+Earlier bundles (`v0.1.0`–`v0.6.0`) remain in the releases. The `v0.6.1` binary also reads `v0.6.0` and `v0.5.1` (these two share the same bundle files, without the units sections, so `units` is not returned), `v0.5.0` (`80.2 MB`; same `zeiban.bin` as `v0.5.1`, manifest without `calib2`), `v0.4.0` (`80.1 MB`, sha256 `0f9f87623057465ff58b2eea96b1e84efbdbd8b87b2c397eaaa6e8ab12b55fc4`), `v0.3.0` (`55.1 MB`, sha256 `5413a838519cb1cf2d27ea4c9043e37d84aef5dcb85735da28628db9dbd919f1`), and `v0.2.1` (`61.0 MB`, `6–36 ms`, sha256 `ba2f7883e9d37315c2c64137bd3fbe8d420eb0d552aa9e808b6e43b78a9653e0`) bundles (automatically falling back to legacy `"prefix"` questions when `leaf_attr` is absent). To use one, replace `v0.6.1` in the download URLs of the README with that version. A `v0.5.0` binary given a bundle from `v0.5.1` on ignores `calib2` and answers exactly as `v0.5.0` did. Binaries up to `v0.5.1` ignore the input `skip`. Binaries up to `v0.6.0` exit on an invalid line.
 
 - The response field `reader` is present (`"ja"`) only when a `v0.2.x` bundle answers with its Japanese second reader. Bundles from `v0.3.0` on never emit it.
 - The Python implementation (`py/zeiban.py`) also loads `v0.3.0` bundles (`8/8` agreement with the native binary) and `v0.2.x` bundles (`Zeiban('bundle', 'zeiban-encoder')`).
-- On Hugging Face, earlier versions are at revisions `v0.5.1`, `v0.5.0`, `v0.4.0`, and `v0.2.1` (`v0.3.0` is on GitHub Releases only).
+- On Hugging Face, earlier versions are at revisions `v0.6.0`, `v0.5.1`, `v0.5.0`, `v0.4.0`, and `v0.2.1` (`v0.3.0` is on GitHub Releases only).
 
-## Unreleased
+## v0.6.1
+
+2026-12-05. A usability update; answers and confidence unchanged.
 
 - **An invalid line no longer stops the process.** A line with broken JSON or with a `prefix` or `skip` of the wrong number of digits used to make the command-line entry points (the native binary, `node js/zeiban.mjs`, `python3 py/zeiban.py`) exit, leaving the following lines unanswered. They now print `{"error": "reason"}` in place of that line and go on (one output line per input line). Library calls (`classify` in JS and Python) still throw.
 - **Units of quantity (`units`) in the response.** The "Unit of Quantity" column of the tariff schedule is returned for the top answer and for each alternate, in the official wording (e.g. `["doz.", "kg"]`). The bundle gains two sections (`units`, `leaf_units`; `zeiban.bin` grows from `80,206,488` to `80,247,212` bytes). The existing sections are untouched, so answers, scores and confidence are the same (checked on development items: responses equal the previous version once `units` is removed). `hts/rev_update.py` rebuilds the units on a tariff revision and `hts/rev_verify.py` checks them against the JSON.

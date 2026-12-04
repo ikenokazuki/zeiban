@@ -4,9 +4,9 @@
 
 商品の文（品名・素材・説明）から、米国の関税率表（HTS）の 10 桁の番号を出す小さなモデル。CPU だけで動き、実行時に LLM もネットワークも使わない。
 
-いまの版は `v0.6.0`。この文書には、いまの版のことだけを書く。版ごとの変更・前の版との比べ・試して入れなかったものは [CHANGELOG.md](CHANGELOG.md) にまとめてある。
+いまの版は `v0.6.1`。この文書には、いまの版のことだけを書く。版ごとの変更・前の版との比べ・試して入れなかったものは [CHANGELOG.md](CHANGELOG.md) にまとめてある。
 
-- **小さい**: 配る一式は `80.2 MB`（`zeiban.bin` `80,247,212` バイト）、常駐メモリは最大 約 `118 MB`、1 件 中央値 `0.12 秒`（AVX2・p95 `0.42 秒`。[速さと大きさ](#速さと大きさ)）。
+- **小さい**: 配る一式は `80.2 MB`（`zeiban.bin` `80,247,212` バイト）、常駐メモリは最大 約 `116 MB`、1 件 中央値 `0.13 秒`（AVX2・p95 `0.45 秒`。[速さと大きさ](#速さと大きさ)）。
 - **答えの形**: 10 桁のコード・校正済み確度・代わりの候補・基本の税率に、**確認の質問**を付けて返す。質問は、属性 → 6 桁（最大 5 択）→ 10 桁（最大 5 択）の最大 3 段階で、英語と日本語の文が付く。6 桁の選択肢がどれも合わないときは、「どれでもない」で次の候補に進める（[質問と呼び直し](#質問と呼び直し)）。
 - **改訂に付いていく仕組み**: 関税率表の版を毎日見張り、版ごとの写しと差分を残している。モデルの中の表（木・行の文・税率・属性）は重みではなくデータとして持ち、`hts/rev_update.py` で再学習なしに版を更新できる（[改訂への追従](#改訂への追従)）。
 - **英語と日本語**の商品文を受け付ける。多言語の読み手 1 つで読む（[日本語での評価](#日本語での評価)）。
@@ -16,7 +16,7 @@
 >
 > - 1 位の 10 桁を、そのまま申告に使える精度ではない。テスト用の品での質問なし 1 位の正解率は、判例に近い文で 10 桁 `49.7%`・6 桁 `61.4%`、短い通販の商品名で 10 桁 `32.0%`・6 桁 `48.3%`、日用品で 6 桁 `92.9%`（[テスト用での結果](#テスト用での結果)）。6 桁と確度を見て、10 桁は候補と質問で絞る使い方を想定している（質問に正しく答えると、各問平均 `4.3` 択・最大 3 問で判例に近い文 `75.2%`・通販の商品名 `76.8%`・新しい判例 `83.0%` に届く）。
 > - 確度は、6 桁を主に見る。6 桁の確度 `0.9` 以上が付く品は、テスト用で `146/720` 品・的中率 `95.2%`。10 桁の確度 `0.9` 以上は `20/622` 品・`80.0%` で、`90%` に届いていない。プラスチック・卑金属・機械電気の品は、6 桁の確度が高くても外れやすい（[確度の当たり具合](#確度の当たり具合)）。
-> - 24 層の読み手を CPU で動かす。AVX2 のある CPU で 1 件 中央値 `0.12 秒`・p95 `0.42 秒`、AVX2 の無い CPU では中央値 `0.91 秒`。もっと速い・小さい一式が要るときは、前の版の一式（`v0.2.1` は 1 件 `6〜36 ms`・`61.0 MB`、`v0.3.0` は `55.1 MB`）を、いまの実行ファイルでそのまま読める（[CHANGELOG.md](CHANGELOG.md#前の版の一式を使う)）。
+> - 24 層の読み手を CPU で動かす。AVX2 のある CPU で 1 件 中央値 `0.13 秒`・p95 `0.45 秒`、AVX2 の無い CPU では中央値 `0.90 秒`。もっと速い・小さい一式が要るときは、前の版の一式（`v0.2.1` は 1 件 `6〜36 ms`・`61.0 MB`、`v0.3.0` は `55.1 MB`）を、いまの実行ファイルでそのまま読める（[CHANGELOG.md](CHANGELOG.md#前の版の一式を使う)）。
 > - 通関の判断の代わりにはならない。税率は関税率表の基本の欄で、追加の関税は入っていない。
 
 ## 目次
@@ -37,7 +37,7 @@
 
 動かし方は 3 つある。入力と応答の形は同じ。
 
-- **Rust の実行ファイル**（下の 1〜3）: 速くて小さい。Rust で組み立てるか、[Releases](https://github.com/ikenokazuki/zeiban/releases/tag/v0.6.0) の `zeiban-linux-x86_64` を置く。
+- **Rust の実行ファイル**（下の 1〜3）: 速くて小さい。Rust で組み立てるか、[Releases](https://github.com/ikenokazuki/zeiban/releases/tag/v0.6.1) の `zeiban-linux-x86_64` を置く。
 - **WebAssembly**（[下の節](#webassembly-で使う)）: 組み立てが要らない。JavaScript の実行環境の中で、別のプロセスなしに動く。
 - **Python**（[下の節](#python-で使う)）: 組み立てが要らない。同じ計算を、torch と numpy でする。
 
@@ -51,7 +51,7 @@ cd zeiban/rs
 cargo build --release
 ```
 
-できるのは `rs/target/release/zeiban`（約 `0.9 MB`、`strip` 後 `975,816` B）。x86-64 の Linux で確かめた。AVX2 のある CPU では専用の計算（動的 `int8`・`K=64`）を使い、無い CPU では素の Rust の計算に自動で切り替わる（`ZEIBAN_PORTABLE=1` で強制可、`ZEIBAN_FP32=1` で FP32 計算）。Linux x86-64（`glibc` 環境）向けのビルド済みバイナリ `zeiban-linux-x86_64` もリリースに添付している（sha256 `3a3cf3b87d563847c4ca1be32f9896f55955841cb3a2168cd81ff4971e122371`）。
+できるのは `rs/target/release/zeiban`（約 `0.9 MB`、`strip` 後 `979,912` B）。x86-64 の Linux で確かめた。AVX2 のある CPU では専用の計算（動的 `int8`・`K=64`）を使い、無い CPU では素の Rust の計算に自動で切り替わる（`ZEIBAN_PORTABLE=1` で強制可、`ZEIBAN_FP32=1` で FP32 計算）。Linux x86-64（`glibc` 環境）向けのビルド済みバイナリ `zeiban-linux-x86_64` もリリースに添付している（sha256 `36733459b6df6e619dc42c6c60fa595c712a1f7e347daaedbf3d7467ac080378`）。
 
 ### 2. 一式を取る
 
@@ -59,22 +59,22 @@ cargo build --release
 
 ```sh
 mkdir -p ../bundle && cd ../bundle
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.6.0/zeiban.bin
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.6.0/zeiban.json
-echo "eccd69e03d6c78e48ea2f0df17b6d0c91cf617bfd8600eae4aa349e9428b133d  zeiban.bin" | sha256sum -c
-echo "5126028007a81702b0e3e0610ebacb45fa2be1f750fde8bed6cd311e9c9e7819  zeiban.json" | sha256sum -c
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.6.1/zeiban.bin
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.6.1/zeiban.json
+echo "4998c1c7408b69c29f33c69f8d8eeb106fa2fc915703cb2064dd9e6778d51841  zeiban.bin" | sha256sum -c
+echo "8e361728f175e67dd02367b9536fae454b224ea1f00366f51a595922c2f944df  zeiban.json" | sha256sum -c
 ```
 
 任意の公式根拠参照データベース（SQLite FTS5 コンパニオンパック）を使う場合は、追加で以下を取る（不要なら上記 2 ファイルのみで推論できる）:
 
 ```sh
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.6.0/zeiban-ref.sqlite
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.6.0/NOTICE.ref-pack.txt
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.6.1/zeiban-ref.sqlite
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.6.1/NOTICE.ref-pack.txt
 echo "37188c64e51671604759ceeeb89bbae3bd45e6720842052ae2844012fa9cabe7  zeiban-ref.sqlite" | sha256sum -c
 echo "b65971d8da1973f80a7adedc11943916b84ea608c03bf3ff23304866219f5c5a  NOTICE.ref-pack.txt" | sha256sum -c
 ```
 
-前の版（`v0.1.0`〜`v0.5.1`）の一式と実行ファイルも、リリースに残してある。前の版の一式は、いまの実行ファイルでそのまま読める（一式ごとの大きさと sha256 は [CHANGELOG.md](CHANGELOG.md#前の版の一式を使う)）。
+前の版（`v0.1.0`〜`v0.6.0`）の一式と実行ファイルも、リリースに残してある。前の版の一式は、いまの実行ファイルでそのまま読める（一式ごとの大きさと sha256 は [CHANGELOG.md](CHANGELOG.md#前の版の一式を使う)）。
 
 ### 3. 動かす
 
@@ -236,12 +236,12 @@ with ZeibanRef("bundle/zeiban-ref.sqlite") as ref:
 
 ### WebAssembly で使う
 
-実行ファイルと同じ計算を、WebAssembly（`zeiban.wasm`、`558,500` B・SIMD128 対応）としても配っている。Node・Bun・Deno・ブラウザなど、WebAssembly を動かせる所で、そのプロセスの中で動く。外からの取り込みが無いモジュールなので、ファイルにも通信にも触れない（一式の中身は、呼び手が読んで渡す）。
+実行ファイルと同じ計算を、WebAssembly（`zeiban.wasm`、`561,230` B・SIMD128 対応）としても配っている。Node・Bun・Deno・ブラウザなど、WebAssembly を動かせる所で、そのプロセスの中で動く。外からの取り込みが無いモジュールなので、ファイルにも通信にも触れない（一式の中身は、呼び手が読んで渡す）。
 
 ```sh
 # リポジトリの直下で。bundle/ は、上の「2. 一式を取る」で作ったもの
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.6.0/zeiban.wasm
-echo "4eadbb94ab914c8e997ec1d11f46155ab63cb50c534fe8e9fcb1da9dd61f5aaa  zeiban.wasm" | sha256sum -c
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.6.1/zeiban.wasm
+echo "7a56eb55c10aaa96a7bef573d52f251cc1314c7d1d8bb4b1b3fc3fa07543f605  zeiban.wasm" | sha256sum -c
 
 echo '{"name": "Womens tote bag"}' | node js/zeiban.mjs zeiban.wasm bundle
 ```
@@ -270,8 +270,8 @@ console.log(r.hsCode.code, r.sixDigit, r.dutyRate.general);   // 4202921500 4202
 pip install numpy torch tokenizers
 
 # リポジトリの直下で。bundle/ は、上の「2. 一式を取る」で作ったもの
-curl -L -o bundle/tokenizer.json https://github.com/ikenokazuki/zeiban/releases/download/v0.6.0/tokenizer.json
-curl -L -o bundle/bmx-tokenizer.json https://github.com/ikenokazuki/zeiban/releases/download/v0.6.0/bmx-tokenizer.json
+curl -L -o bundle/tokenizer.json https://github.com/ikenokazuki/zeiban/releases/download/v0.6.1/tokenizer.json
+curl -L -o bundle/bmx-tokenizer.json https://github.com/ikenokazuki/zeiban/releases/download/v0.6.1/bmx-tokenizer.json
 
 echo '{"name": "Womens tote bag"}' | python3 py/zeiban.py bundle
 ```
@@ -312,7 +312,7 @@ r = z.classify({'name': 'Womens tote bag', 'material': 'cotton canvas'})
 print(r['hsCode']['code'], r['sixDigit'], r['dutyRate']['general'])   # 4202921500 420292 6.3%
 ```
 
-中身はリリース `v0.6.0` と同じ（`zeiban.bin`・`zeiban.json` の sha256 が一致）。Rust の実行ファイルで使うときも、ここから取った `zeiban.bin` と `zeiban.json` をそのまま渡せる。過去の版はリビジョン `v0.5.1`・`v0.5.0`・`v0.4.0`・`v0.2.1` にある（`v0.3.0` は GitHub のリリースだけ）。
+中身はリリース `v0.6.1` と同じ（`zeiban.bin`・`zeiban.json` の sha256 が一致）。Rust の実行ファイルで使うときも、ここから取った `zeiban.bin` と `zeiban.json` をそのまま渡せる。過去の版はリビジョン `v0.6.0`・`v0.5.1`・`v0.5.0`・`v0.4.0`・`v0.2.1` にある（`v0.3.0` は GitHub のリリースだけ）。
 
 ## 精度
 
@@ -326,7 +326,7 @@ print(r['hsCode']['code'], r['sixDigit'], r['dutyRate']['general'])   # 42029215
   - 日本の税関の回答: 1,788 品（正解は 6 桁。[日本語での評価](#日本語での評価)）。
 - **新しい判例**: 学習よりあとに出た判例 2,997 行。半分（1,594 行）は作る途中の比べと確度の当てはめに使い、残りの半分（1,403 行）は、版を固めたあとの採点にだけ使う（[新しい判例での評価](#新しい判例での評価)）。
 - **開発用の品**（ATLAS の検証用の重複なし 134 品・HSCodeComp の残り 210 品・日用品 52 品・税関の回答 858 品）: 学習・確度の当てはめ・形の選び方に使う。
-- **テスト用は、版を固めたあとに 1 回だけ採点する。** 結果を見たあとに、重み・係数・コードは変えない。これまでに `v0.1.0`・`v0.3.0`・`v0.4.0`・`v0.5.0`・`v0.5.1` の 5 回使った（税関のテスト用は 7 回）。どの回も、結果で形や係数を選んでいない。ここに載せた数のうち、質問なしの答え（1 位・上位 5 件）は `v0.4.0` から変わっておらず（品ごとに同じであることを確かめている）、質問の流れは `v0.5.0`、確度は `v0.5.1` で採点したもの。`v0.6.0` は一式が `v0.5.1` と同じで、質問なしの答えと確度も同じなので、テスト用は採点し直していない（足した「どれでもない」は、開発用だけで確かめた）。
+- **テスト用は、版を固めたあとに 1 回だけ採点する。** 結果を見たあとに、重み・係数・コードは変えない。これまでに `v0.1.0`・`v0.3.0`・`v0.4.0`・`v0.5.0`・`v0.5.1` の 5 回使った（税関のテスト用は 7 回）。どの回も、結果で形や係数を選んでいない。ここに載せた数のうち、質問なしの答え（1 位・上位 5 件）は `v0.4.0` から変わっておらず（品ごとに同じであることを確かめている）、質問の流れは `v0.5.0`、確度は `v0.5.1` で採点したもの。`v0.6.0`・`v0.6.1` は、質問なしの答えと確度が `v0.5.1` と同じなので、テスト用は採点し直していない（`v0.6.0` で足した「どれでもない」は、開発用だけで確かめた）。
 - 品の数が少ないので、数ポイントの差は違いと言えない。95% 区間は、品を引き直して出した。
 
 ### テスト用での結果
@@ -352,7 +352,7 @@ print(r['hsCode']['code'], r['sixDigit'], r['dutyRate']['general'])   # 42029215
 | ATLAS のテスト用（全 200 品）の 10 桁が、Atlas の 40.0% を超える | `54.5%` | ○ |
 | HSCodeComp のテスト用（422 品）の 10 桁が 30% 以上 | `32.0%` | ○ |
 | 確度 0.9 以上の品の的中率が 90% 以上 | 6 桁 `95.2%`（`146` 品）・10 桁 `80.0%`（`20` 品） | 6 桁 ○・10 桁 × |
-| 大きさ・メモリ・速度（`80 MB` / `200 MB` / p95 `550 ms`） | `80.2 MB`・`117.8 MB`・p95 `0.42 秒` | ○ |
+| 大きさ・メモリ・速度（`80 MB` / `200 MB` / p95 `550 ms`） | `80.2 MB`・`116.0 MB`・p95 `0.45 秒` | ○ |
 
 大きさ・メモリ・速度の目安は、作り始めたときは `60 MB` / `80 MB` / `1 秒` だった。読み手を 24 層にしたときに、上の値に改めた。
 
@@ -459,14 +459,14 @@ print(r['hsCode']['code'], r['sixDigit'], r['dutyRate']['general'])   # 42029215
 
 ## 速さと大きさ
 
-いまの版の一式と実行ファイルで測った（2026-12-04）。CPU は AMD EPYC の仮想マシン（2 スレッド。ほかの処理も動く台なので、回によって 2〜3 割ぶれる）。入力は公開の文 `128` 件（新しい判例 64 件＋通販の商品文 64 件。トークン数の中央値 `62.0`・p95 `199.6`）。
+いまの版の一式と実行ファイルで測った（2026-12-05）。CPU は AMD EPYC の仮想マシン（2 スレッド。ほかの処理も動く台なので、回によって 2〜3 割ぶれる）。入力は公開の文 `128` 件（新しい判例 64 件＋通販の商品文 64 件。トークン数の中央値 `62.0`・p95 `199.6`）。
 
 | 項目 | AVX2 の計算 | 素の Rust の計算（`ZEIBAN_PORTABLE=1`・64 件） |
 |---|---|---|
-| 読み込み（1 件目を受けられるまで） | `17.02 ms` | `17.10 ms` |
-| 1 件の処理時間 中央値 / 平均 | `123.56 ms` / `146.27 ms` | `912.76 ms` / `1072.00 ms` |
-| 1 件の処理時間 **p95** / 最大 | **`424.03 ms`** / `677.00 ms` | `3033.61 ms` / `4018.00 ms` |
-| 常駐メモリの最大（`VmHWM`） | **`117.79 MB`** | `114.74 MB` |
+| 読み込み（1 件目を受けられるまで） | `19.11 ms` | `19.66 ms` |
+| 1 件の処理時間 中央値 / 平均 | `126.77 ms` / `153.12 ms` | `900.39 ms` / `1062.87 ms` |
+| 1 件の処理時間 **p95** / 最大 | **`450.24 ms`** / `612.38 ms` | `3045.17 ms` / `4022.85 ms` |
+| 常駐メモリの最大（`VmHWM`） | **`116.02 MB`** | `114.70 MB` |
 
 （別の回の計測では、AVX2 で中央値 `165.66 ms`・p95 `519.47 ms` だった。）
 
@@ -610,7 +610,7 @@ print(r['hsCode']['code'], r['sixDigit'], r['dutyRate']['general'])   # 42029215
 
 ### 利点
 
-- **どこでも動く。** CPU だけ・`80.2 MB`・常駐 約 `118 MB`・1 件 中央値 `0.12 秒`（AVX2・p95 `0.42 秒`）。GPU も、外への通信も、API の費用も要らない。商品文を外に送らない。
+- **どこでも動く。** CPU だけ・`80.2 MB`・常駐 約 `116 MB`・1 件 中央値 `0.13 秒`（AVX2・p95 `0.45 秒`）。GPU も、外への通信も、API の費用も要らない。商品文を外に送らない。
 - **同じ入力には同じ答え。** LLM と違って、呼ぶたびに答えが揺れない。
 - **迷いを隠さない。** 1 位だけでなく、校正済み確度・代わりの候補・「どこで迷っているか」の質問と、選択肢ごとの税率を返す。質問に答えれば、10 桁の正解率は大きく上がる（テスト用の通販の商品名で、3 問までで `32% → 77%`）。
 - **版が分かる。** どの版の表で答えたかを必ず返し、表の改訂を毎日見張っている。

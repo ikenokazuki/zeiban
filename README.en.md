@@ -4,9 +4,9 @@
 
 A small model that predicts the 10-digit code of the US Harmonized Tariff Schedule (HTS) from a product text (name, material, categories, description). It runs on CPU only and uses no LLM and no network at inference time.
 
-The current version is `v0.6.0`. This file describes the current version only. What changed in each version, comparisons with earlier versions, and experiments that were not adopted are in [CHANGELOG.en.md](CHANGELOG.en.md).
+The current version is `v0.6.1`. This file describes the current version only. What changed in each version, comparisons with earlier versions, and experiments that were not adopted are in [CHANGELOG.en.md](CHANGELOG.en.md).
 
-- **Compact**: one `80.2 MB` bundle (`zeiban.bin`, `80,247,212` bytes), about `118 MB` peak resident memory, `0.12 s` median per item (AVX2; p95 `0.42 s`; see [Speed and size](#speed-and-size)).
+- **Compact**: one `80.2 MB` bundle (`zeiban.bin`, `80,247,212` bytes), about `116 MB` peak resident memory, `0.13 s` median per item (AVX2; p95 `0.45 s`; see [Speed and size](#speed-and-size)).
 - **Answers with its doubts**: the 10-digit code, calibrated confidence, alternates, the basic duty rate, and **clarifying questions**: up to 3 steps (attribute → 6 digits → 10 digits, at most 5 options each) with English and Japanese wording; when no 6-digit option fits, "none of these" moves on to the next candidates ([Questions and follow-up calls](#questions-and-follow-up-calls)).
 - **Follows tariff revisions**: a daily watcher archives every HTS release and diff. The tables inside the model (tree, row texts, duty rates, attributes) are data, not weights, and `hts/rev_update.py` rebuilds them for a new release without retraining ([Following tariff revisions](#following-tariff-revisions)).
 - **English and Japanese** product texts, read by one multilingual reader ([Japanese](#japanese)).
@@ -18,7 +18,7 @@ This file is a shorter English version of the [Japanese README](README.md), whic
 >
 > - The top-1 10-digit code is not accurate enough to file a customs entry as is. On held-out test items, top-1 accuracy without questions is `49.7%` at 10 digits and `61.4%` at 6 digits for ruling-like text, `32.0%` / `48.3%` for short e-commerce titles, and `92.9%` at 6 digits for everyday goods ([Test results](#test-results)). The intended use is to check the 6-digit code and the confidence, and narrow 10 digits with the alternates and the questions (answering the questions correctly reaches `75.2%` on ruling-like text, `76.8%` on e-commerce titles, and `83.0%` on post-training rulings within 3 questions of about `4.3` options each).
 > - Read the confidence mainly at 6 digits. `sixDigitConfidence >= 0.9` is given to `146` of `720` test items and is right `95.2%` of the time. `confidenceScore >= 0.9` (10 digits) is given to `20` of `622` items and is right `80.0%` of the time, short of `90%`. Plastics, base metals and machinery/electrical goods are wrong more often even at a high 6-digit confidence ([Calibration](#calibration)).
-> - A 24-layer reader runs on CPU: `0.12 s` median / p95 `0.42 s` per item with AVX2, `0.91 s` median without. If a faster or smaller bundle is needed, the current binary reads the bundles of earlier versions as they are (`v0.2.1`: `6–36 ms` per item, `61.0 MB`; `v0.3.0`: `55.1 MB`; see [CHANGELOG.en.md](CHANGELOG.en.md#using-earlier-bundles)).
+> - A 24-layer reader runs on CPU: `0.13 s` median / p95 `0.45 s` per item with AVX2, `0.90 s` median without. If a faster or smaller bundle is needed, the current binary reads the bundles of earlier versions as they are (`v0.2.1`: `6–36 ms` per item, `61.0 MB`; `v0.3.0`: `55.1 MB`; see [CHANGELOG.en.md](CHANGELOG.en.md#using-earlier-bundles)).
 > - This is not a customs ruling or legal advice. Duty rates are the basic columns of the tariff schedule; additional duties are not included.
 
 ## Contents
@@ -37,7 +37,7 @@ This file is a shorter English version of the [Japanese README](README.md), whic
 
 There are three ways to run it. Input and response have the same form in all of them.
 
-- **Native Rust binary** (steps 1–3 below): fast and small. Build it with Rust, or take `zeiban-linux-x86_64` from [Releases](https://github.com/ikenokazuki/zeiban/releases/tag/v0.6.0).
+- **Native Rust binary** (steps 1–3 below): fast and small. Build it with Rust, or take `zeiban-linux-x86_64` from [Releases](https://github.com/ikenokazuki/zeiban/releases/tag/v0.6.1).
 - **WebAssembly** ([below](#webassembly)): nothing to build; runs inside a JavaScript runtime without a separate process.
 - **Python** ([below](#python)): nothing to build; the same computation in torch and numpy.
 
@@ -51,7 +51,7 @@ cd zeiban/rs
 cargo build --release
 ```
 
-This produces `rs/target/release/zeiban` (about `0.9 MB`, `975,816` bytes stripped). Checked on x86-64 Linux. CPUs with AVX2 use dedicated dynamic `int8` (`K=64`) kernels; others fall back to plain Rust automatically (`ZEIBAN_PORTABLE=1` forces plain Rust; `ZEIBAN_FP32=1` forces FP32). A prebuilt `zeiban-linux-x86_64` binary (`glibc`) is also attached to the release (sha256 `3a3cf3b87d563847c4ca1be32f9896f55955841cb3a2168cd81ff4971e122371`).
+This produces `rs/target/release/zeiban` (about `0.9 MB`, `979,912` bytes stripped). Checked on x86-64 Linux. CPUs with AVX2 use dedicated dynamic `int8` (`K=64`) kernels; others fall back to plain Rust automatically (`ZEIBAN_PORTABLE=1` forces plain Rust; `ZEIBAN_FP32=1` forces FP32). A prebuilt `zeiban-linux-x86_64` binary (`glibc`) is also attached to the release (sha256 `36733459b6df6e619dc42c6c60fa595c712a1f7e347daaedbf3d7467ac080378`).
 
 ### 2. Get the bundle
 
@@ -59,22 +59,22 @@ The bundle (weights, tariff tree, index, attribute table) and its manifest go in
 
 ```sh
 mkdir -p ../bundle && cd ../bundle
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.6.0/zeiban.bin
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.6.0/zeiban.json
-echo "eccd69e03d6c78e48ea2f0df17b6d0c91cf617bfd8600eae4aa349e9428b133d  zeiban.bin" | sha256sum -c
-echo "5126028007a81702b0e3e0610ebacb45fa2be1f750fde8bed6cd311e9c9e7819  zeiban.json" | sha256sum -c
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.6.1/zeiban.bin
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.6.1/zeiban.json
+echo "4998c1c7408b69c29f33c69f8d8eeb106fa2fc915703cb2064dd9e6778d51841  zeiban.bin" | sha256sum -c
+echo "8e361728f175e67dd02367b9536fae454b224ea1f00366f51a595922c2f944df  zeiban.json" | sha256sum -c
 ```
 
 Optionally, download the SQLite FTS5 reference companion pack (`zeiban-ref.sqlite`) for offline USITC legal notes and CBP rulings (not required for inference):
 
 ```sh
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.6.0/zeiban-ref.sqlite
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.6.0/NOTICE.ref-pack.txt
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.6.1/zeiban-ref.sqlite
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.6.1/NOTICE.ref-pack.txt
 echo "37188c64e51671604759ceeeb89bbae3bd45e6720842052ae2844012fa9cabe7  zeiban-ref.sqlite" | sha256sum -c
 echo "b65971d8da1973f80a7adedc11943916b84ea608c03bf3ff23304866219f5c5a  NOTICE.ref-pack.txt" | sha256sum -c
 ```
 
-The bundles and binaries of earlier versions (`v0.1.0`–`v0.5.1`) remain in the releases, and the current binary reads earlier bundles as they are (sizes and sha256 of each: [CHANGELOG.en.md](CHANGELOG.en.md#using-earlier-bundles)).
+The bundles and binaries of earlier versions (`v0.1.0`–`v0.6.0`) remain in the releases, and the current binary reads earlier bundles as they are (sizes and sha256 of each: [CHANGELOG.en.md](CHANGELOG.en.md#using-earlier-bundles)).
 
 ### 3. Run
 
@@ -217,12 +217,12 @@ The binary answers one line per input line. Keep it running and feed it lines so
 
 ### WebAssembly
 
-The same computation is distributed as `zeiban.wasm` (`558,500` bytes, SIMD128, zero imports: it touches no files and no network; the caller reads the bundle and passes it in).
+The same computation is distributed as `zeiban.wasm` (`561,230` bytes, SIMD128, zero imports: it touches no files and no network; the caller reads the bundle and passes it in).
 
 ```sh
 # in the repository root; bundle/ is the folder from step 2
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.6.0/zeiban.wasm
-echo "4eadbb94ab914c8e997ec1d11f46155ab63cb50c534fe8e9fcb1da9dd61f5aaa  zeiban.wasm" | sha256sum -c
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.6.1/zeiban.wasm
+echo "7a56eb55c10aaa96a7bef573d52f251cc1314c7d1d8bb4b1b3fc3fa07543f605  zeiban.wasm" | sha256sum -c
 
 echo '{"name": "Womens tote bag"}' | node js/zeiban.mjs zeiban.wasm bundle
 ```
@@ -248,8 +248,8 @@ console.log(r.hsCode.code, r.sixDigit, r.dutyRate.general);   // 4202921500 4202
 pip install numpy torch tokenizers
 
 # in the repository root; bundle/ is the folder from step 2
-curl -L -o bundle/tokenizer.json https://github.com/ikenokazuki/zeiban/releases/download/v0.6.0/tokenizer.json
-curl -L -o bundle/bmx-tokenizer.json https://github.com/ikenokazuki/zeiban/releases/download/v0.6.0/bmx-tokenizer.json
+curl -L -o bundle/tokenizer.json https://github.com/ikenokazuki/zeiban/releases/download/v0.6.1/tokenizer.json
+curl -L -o bundle/bmx-tokenizer.json https://github.com/ikenokazuki/zeiban/releases/download/v0.6.1/bmx-tokenizer.json
 
 echo '{"name": "Womens tote bag"}' | python3 py/zeiban.py bundle
 ```
@@ -284,7 +284,7 @@ r = z.classify({'name': 'Womens tote bag', 'material': 'cotton canvas'})
 print(r['hsCode']['code'], r['sixDigit'], r['dutyRate']['general'])   # 4202921500 420292 6.3%
 ```
 
-The content is the same as GitHub release `v0.6.0` (same sha256 for `zeiban.bin` and `zeiban.json`). Earlier versions are at revisions `v0.5.1`, `v0.5.0`, `v0.4.0`, and `v0.2.1` (`v0.3.0` is on GitHub Releases only).
+The content is the same as GitHub release `v0.6.1` (same sha256 for `zeiban.bin` and `zeiban.json`). Earlier versions are at revisions `v0.6.0`, `v0.5.1`, `v0.5.0`, `v0.4.0`, and `v0.2.1` (`v0.3.0` is on GitHub Releases only).
 
 ## Accuracy
 
@@ -298,7 +298,7 @@ The content is the same as GitHub release `v0.6.0` (same sha256 for `zeiban.bin`
   - Japan Customs rulings: 1,788 items (6-digit gold labels; [Japanese](#japanese)).
 - **Post-training rulings**: 2,997 rows issued after the training data, from `fklc/cbp-rulings-past-2012`. Half (`1,594` rows) is used during development and to fit the confidence; the other half (`1,403` rows, `910` rulings) is used only to score a frozen version ([Rulings issued after the training data](#rulings-issued-after-the-training-data)).
 - **Development items** (`134` ATLAS without near-duplicates, `210` HSCodeComp, `52` everyday goods, `858` Japan Customs): used for training choices, fitting the confidence, and choosing the design.
-- **Test items are scored once, after a version is frozen.** Weights, coefficients and code are not changed after seeing the result. They have been used five times so far (`v0.1.0`, `v0.3.0`, `v0.4.0`, `v0.5.0`, `v0.5.1`; the Japan Customs test items seven times), and no design or coefficient was ever chosen from a test result. Of the numbers in this file, the answers without questions (top-1, top-5) have not changed since `v0.4.0` (checked item by item), the question flows were scored with `v0.5.0`, and the confidence with `v0.5.1`. `v0.6.0` uses the same bundle as `v0.5.1`, with the same answers without questions and the same confidence, so the test items were not scored again (the added "none of these" was checked on development items only).
+- **Test items are scored once, after a version is frozen.** Weights, coefficients and code are not changed after seeing the result. They have been used five times so far (`v0.1.0`, `v0.3.0`, `v0.4.0`, `v0.5.0`, `v0.5.1`; the Japan Customs test items seven times), and no design or coefficient was ever chosen from a test result. Of the numbers in this file, the answers without questions (top-1, top-5) have not changed since `v0.4.0` (checked item by item), the question flows were scored with `v0.5.0`, and the confidence with `v0.5.1`. `v0.6.0` and `v0.6.1` give the same answers without questions and the same confidence as `v0.5.1`, so the test items were not scored again (the "none of these" added in `v0.6.0` was checked on development items only).
 - The sets are small, so differences of a few points are not meaningful. Intervals are 95% from item-level bootstrap resamples.
 
 ### Test results
@@ -324,7 +324,7 @@ Targets set before development:
 | ATLAS test (all 200), 10 digits > 40.0% (Atlas) | `54.5%` | met |
 | HSCodeComp test (422), 10 digits ≥ 30% | `32.0%` | met |
 | Accuracy ≥ 90% among answers with confidence ≥ 0.9 | 6d `95.2%` (`146` items), 10d `80.0%` (`20` items) | 6d met, 10d not met |
-| Bundle size / resident memory / latency (`80 MB` / `200 MB` / p95 `550 ms`) | `80.2 MB`, `117.8 MB`, p95 `0.42 s` | met |
+| Bundle size / resident memory / latency (`80 MB` / `200 MB` / p95 `550 ms`) | `80.2 MB`, `116.0 MB`, p95 `0.45 s` | met |
 
 The size, memory and latency target was `60 MB` / `80 MB` / `1 s` at the start; it was revised to the values above when the reader became 24 layers.
 
@@ -415,14 +415,14 @@ Top-1 accuracy per confidence band on the test items (item counts in parentheses
 
 ## Speed and size
 
-Measured with the current bundle and binary (2026-12-04) on an AMD EPYC VM (2 threads; the machine is shared, so runs vary by 20–30%). Input: 128 public texts (64 post-training rulings + 64 e-commerce texts; median `62.0` / p95 `199.6` tokens).
+Measured with the current bundle and binary (2026-12-05) on an AMD EPYC VM (2 threads; the machine is shared, so runs vary by 20–30%). Input: 128 public texts (64 post-training rulings + 64 e-commerce texts; median `62.0` / p95 `199.6` tokens).
 
 | | AVX2 kernels | Plain Rust (`ZEIBAN_PORTABLE=1`, 64 items) |
 |---|---|---|
-| Load (until the first item can be read) | `17.02 ms` | `17.10 ms` |
-| Latency: median / mean | `123.56 ms` / `146.27 ms` | `912.76 ms` / `1072.00 ms` |
-| Latency: **p95** / max | **`424.03 ms`** / `677.00 ms` | `3033.61 ms` / `4018.00 ms` |
-| Peak resident memory (`VmHWM`) | **`117.79 MB`** | `114.74 MB` |
+| Load (until the first item can be read) | `19.11 ms` | `19.66 ms` |
+| Latency: median / mean | `126.77 ms` / `153.12 ms` | `900.39 ms` / `1062.87 ms` |
+| Latency: **p95** / max | **`450.24 ms`** / `612.38 ms` | `3045.17 ms` / `4022.85 ms` |
+| Peak resident memory (`VmHWM`) | **`116.02 MB`** | `114.70 MB` |
 
 (Another run measured `165.66 ms` median / `519.47 ms` p95 with AVX2.)
 
@@ -492,7 +492,7 @@ The current bundle was built from `2026HTSRev22`; `2026HTSRev23` is a type A rev
 
 ## Strengths and limits
 
-- **Strengths**: CPU-only offline execution (`80.2 MB`, about `118 MB` RAM, `0.12 s` median per item with AVX2), deterministic outputs, calibrated 6d/10d confidences, bilingual clarifying questions (at most 5 options, `diffLabel`, duty rate per option), a WebAssembly build, an optional SQLite FTS5 reference companion (`22.01 MB`), an HTS updater that needs no retraining, and full reporting of negative results.
+- **Strengths**: CPU-only offline execution (`80.2 MB`, about `116 MB` RAM, `0.13 s` median per item with AVX2), deterministic outputs, calibrated 6d/10d confidences, bilingual clarifying questions (at most 5 options, `diffLabel`, duty rate per option), a WebAssembly build, an optional SQLite FTS5 reference companion (`22.01 MB`), an HTS updater that needs no retraining, and full reporting of negative results.
 - **Limits**: Top-1 10-digit is not filing-ready (`32.0%` on short e-commerce titles, `49.7%` on ruling-like text); `confidenceScore >= 0.9` at 10 digits is right `80.0%` of the time (`16/20`, short of `90%`); even at `sixDigitConfidence >= 0.9`, plastics/rubber, base metals and machinery/electrical goods are right only `0.41–0.78` of the time on post-training rulings (dev), and title-only ruling text reaches `81.4%`; US HTS only; the model does not read legal notes (use the `zeiban-ref.sqlite` companion to inspect them); basic duty columns only; about 1 s or more per item on CPUs without AVX2 and in single-threaded WebAssembly; the dynamic `int8` path can swap the top answer on about 1 item in 16 against FP32; ARM64 hardware not verified.
 
 ## Version history and what did not help
