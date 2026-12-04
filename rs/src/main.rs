@@ -12,6 +12,7 @@
 //     属性表（leaf_attr・attrSchema）を持つ一式では、さらに "attrs": {"material": "textile_cotton"}（不明は null、複数候補は配列）、
 //     "questionMode": "guided"（既定。属性→6桁→10桁の3段階、差分ラベル diffLabel つき）| "prefix"（従来の桁質問）、
 //     "attrMode": "wsoft"（既定。alpha=0.35）| "soft" | "hard" を指定できる。
+//     "skip": ["610910", ...] で、その頭の桁（2・4・6・8・10 桁）の葉を候補から外せる（prefix の逆。6 桁の質問の noneOfThese が選ばれたあとの呼び直し）。
 //   → 標準出力に 1 行 1 件の JSON:
 //     codes・scores: 上位 k 件（既定 5）の 10 桁と葉の点。
 //     hsCode {code, description}・sixDigit・confidenceScore・sixDigitConfidence・dutyRate・alternates [{code, description, probabilityMass, dutyRate}]・htsRelease。
@@ -555,7 +556,7 @@ impl Model {
         }
     }
 
-    fn predict(&mut self, text: &str, lex: &str, k: usize, prefix: &[u8], filters: &[(usize, Vec<u32>)], attr_mode: AttrMode, pool_size: usize) -> Pred {
+    fn predict(&mut self, text: &str, lex: &str, k: usize, prefix: &[u8], skip: &[String], filters: &[(usize, Vec<u32>)], attr_mode: AttrMode, pool_size: usize) -> Pred {
         // 語彙の点: 片 → 語（重複は最初の 1 つ）→ BMX の上位の葉
         let mut terms = Vec::new();
         for id in self.tok.encode(&self.nfkc.lex_norm(lex)) {
@@ -613,6 +614,14 @@ impl Model {
         // 葉の点 = 道の節の対数確率の和。上位 k 件（点の高い順、同じ点は番号の小さい順）
         // prefix があれば、その頭の桁の葉だけ（質問に答えたあとの呼び直し）
         let mut leaf: Vec<f32> = self.leaf_path.chunks_exact(5).enumerate().map(|(i, p)| if self.leaves[i * 10..].starts_with(prefix) { (0..5).fold(0f32, |a, t| a + s[offs[t] + p[t] as usize]) } else { f32::NEG_INFINITY }).collect();
+        // skip の頭の桁の葉は、候補から外す（呼び手が「どれでもない」と答えた分）
+        if !skip.is_empty() {
+            for (i, x) in leaf.iter_mut().enumerate() {
+                if skip.iter().any(|c| self.leaves[i * 10..].starts_with(c.as_bytes())) {
+                    *x = f32::NEG_INFINITY;
+                }
+            }
+        }
         if let Some(schema) = &self.attr_schema {
             apply_leaf_attr_filters(&mut leaf, self.leaf_attr, schema, self.temp, filters, attr_mode);
         }
@@ -668,7 +677,7 @@ impl Model {
     // wide は、質問を作る広い候補（top を頭に含む、点の高い順の QN 葉）。leaf は、葉の点の全部
     // confirm は、自信のある段も飛ばさずに、上の段から順に聞く（呼び手が入力に "confirm": true を足したとき）
     // cpool は、確度の式の m2 を数える広い候補（calib2 の pool 件。calib2 の無い一式・prefix つきの呼び直しでは空）
-    fn respond(&self, top: &[(f32, usize)], wide: &[(f32, usize)], cpool: &[(f32, usize)], leaf: &[f32], fixed: usize, ja: bool, confirm: bool, guided: bool, attr_mode: AttrMode, asked_attrs: &[usize], o: &mut Value) {
+    fn respond(&self, top: &[(f32, usize)], wide: &[(f32, usize)], cpool: &[(f32, usize)], leaf: &[f32], fixed: usize, skip: &[String], ja: bool, confirm: bool, guided: bool, attr_mode: AttrMode, asked_attrs: &[usize], o: &mut Value) {
         let Some(&(best, first)) = top.first() else { return };
         let w: Vec<f64> = top.iter().map(|x| ((x.0 as f64 - best as f64) / self.temp).exp()).collect();
         let sum: f64 = w.iter().sum();
@@ -709,7 +718,8 @@ impl Model {
 
                 // Stage 1: 人間語の属性質問（初回・未回答時のみ最大1回）
                 let mut emitted = false;
-                if fixed == 0 && asked_attrs.is_empty() && pool.len() > 1 {
+                // skip つき（6 桁の質問で「どれでもない」が選ばれたあと）は、属性の質問を挟まずに、6 桁の質問の続きを出す
+                if fixed == 0 && asked_attrs.is_empty() && skip.is_empty() && pool.len() > 1 {
                     if let Some(best_attr) = pick_best_ig(pool, &pw, self.leaf_attr, schema, asked_attrs, attr_mode) {
                         let def = &schema.attrs[best_attr.attr_idx];
                         let mut options: Vec<Value> = best_attr
@@ -743,12 +753,15 @@ impl Model {
                 // Stage 2: 6桁絞り込み（最大5択・差分ラベル）
                 if !emitted && fixed < 3 {
                     let mut reps: Vec<(&str, usize, f64)> = Vec::new();
+                    let mut more = false; // 候補に、5 択に入りきらない 6 桁が残っているか
                     for (x, &q) in pool.iter().zip(&pw) {
                         let c6 = &self.code(x.1)[..6];
                         if let Some(entry) = reps.iter_mut().find(|r| r.0 == c6) {
                             entry.2 += q;
                         } else if reps.len() < schema.shortlist {
                             reps.push((c6, x.1, q));
+                        } else {
+                            more = true;
                         }
                     }
                     if reps.len() > 1 {
@@ -761,7 +774,7 @@ impl Model {
                             .collect();
                         let c = conf.map_or(reps[0].2, |v| v[2]);
                         let ask = conf.map_or(reps[0].2 < self.tau, |v| v[2] < self.tau || v[4] < self.tau);
-                        qs.push(json!({
+                        let mut q6 = json!({
                             "kind": "heading6",
                             "digits": 6,
                             "prompt": "Which 6-digit product category best matches?",
@@ -769,7 +782,13 @@ impl Model {
                             "ask": ask,
                             "confidence": c,
                             "options": options
-                        }));
+                        });
+                        // 5 択のどれでもないとき用: この skip を付けて呼び直すと、いま出した 6 桁（と、前に外した分）を除いた次の候補が出る
+                        if more {
+                            let all: Vec<&str> = skip.iter().map(String::as_str).chain(reps.iter().map(|r| r.0)).collect();
+                            q6["noneOfThese"] = json!({ "label": "None of these", "labelJa": "どれでもない", "skip": all });
+                        }
+                        qs.push(q6);
                         emitted = true;
                     }
                 }
@@ -868,6 +887,14 @@ fn answer(m: &mut Model, line: &str, k: usize, debug: bool) -> Result<String> {
     if !matches!(prefix.len(), 0 | 2 | 4 | 6 | 8 | 10) || !prefix.bytes().all(|c| c.is_ascii_digit()) {
         bail!("prefix は 2・4・6・8・10 桁の数字");
     }
+    let skip: Vec<String> = match v.get("skip").filter(|x| !x.is_null()) {
+        None => Vec::new(),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|x| x.as_str().filter(|c| matches!(c.len(), 2 | 4 | 6 | 8 | 10) && c.bytes().all(|b| b.is_ascii_digit())).map(str::to_string).context("skip は 2・4・6・8・10 桁の数字の並び"))
+            .collect::<Result<_>>()?,
+        Some(_) => bail!("skip は 2・4・6・8・10 桁の数字の並び"),
+    };
     let attr_mode = match v["attrMode"].as_str() {
         None | Some("wsoft") => AttrMode::WSoft,
         Some("soft") => AttrMode::Soft,
@@ -923,12 +950,12 @@ fn answer(m: &mut Model, line: &str, k: usize, debug: bool) -> Result<String> {
     }
     let pool_size = if guided { m.attr_schema.as_ref().map_or(QN, |s| s.pool_size.max(QN)) } else { QN };
     let cal = if prefix.is_empty() { m.calib2.map_or(0, |c| c.0) } else { 0 }; // 確度の式が広い候補を使う一式では、その数まで取る
-    let p = m.predict(&text, &lex, k, prefix.as_bytes(), &attr_filters, attr_mode, pool_size.max(cal));
+    let p = m.predict(&text, &lex, k, prefix.as_bytes(), &skip, &attr_filters, attr_mode, pool_size.max(cal));
     let head = &p.top[..k.min(p.top.len())]; // 応答に出すのは上位 k 件
     let wide = &p.top[..p.top.len().min(k.max(pool_size))]; // 質問は、広い候補から作る（件数は、calib2 の無い一式と同じ）
     let codes: Vec<&str> = head.iter().map(|&(_, i)| m.code(i)).collect();
     let mut o = json!({ "codes": codes, "scores": head.iter().map(|x| x.0).collect::<Vec<_>>(), "htsRelease": m.release });
-    m.respond(head, wide, &p.top[..p.top.len().min(cal)], &p.leaf, prefix.len() / 2, p.ja, v["confirm"].as_bool().unwrap_or(false), guided, attr_mode, &asked_attrs, &mut o);
+    m.respond(head, wide, &p.top[..p.top.len().min(cal)], &p.leaf, prefix.len() / 2, &skip, p.ja, v["confirm"].as_bool().unwrap_or(false), guided, attr_mode, &asked_attrs, &mut o);
     if p.ja {
         o["reader"] = json!("ja"); // 2 つ目の層（日本語）で読んだ印。もとの層で読んだ応答には、この欄を足さない（前の版と同じ形のまま）
     }
@@ -1054,7 +1081,7 @@ fn run() -> Result<()> {
         let mut items = Vec::with_capacity(reqs.len());
         for (text, lex) in &reqs {
             let t = Instant::now();
-            let p = m.predict(text, lex, k, b"", &[], AttrMode::WSoft, QN);
+            let p = m.predict(text, lex, k, b"", &[], &[], AttrMode::WSoft, QN);
             items.push((p.ids.len(), t.elapsed().as_micros() as u64));
         }
         writeln!(out, "{}", json!({ "load_ms": load_ms, "rss_load_kb": st_load[..3], "rss_end_kb": status()[..3], "threads": st_load[3], "path": enc::path(), "items": items }))?;

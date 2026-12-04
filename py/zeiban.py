@@ -354,7 +354,7 @@ class Zeiban:
         o = np.lexsort((hit, -s))[:self.man['k']]
         return hit[o], (s[o] / (m * self.norm1)).astype(np.float32)
 
-    def predict(self, text, lex, k=5, prefix='', full=False, attr_filters=(), attr_mode='wsoft'):
+    def predict(self, text, lex, k=5, prefix='', full=False, attr_filters=(), attr_mode='wsoft', skip=()):
         """→ 上位 k 件の (葉の番号, 葉の点, 読んだ層)。full なら、4 つ目に (葉の点の全部, prefix の中の葉の番号) を足す（質問の候補を、枝の中から取り直すのに使う）。葉の点 = 5 段の log softmax(scale × cos + λ × BMX) を、道筋に沿って足したもの。
         日本語の入力（is_ja）は、2 つ目の層のある一式では、その層で読む。"""
         r = self.ja if self.ja is not None and is_ja(lex, self.ja_share) else self.base
@@ -376,13 +376,15 @@ class Zeiban:
             score += (s - (s.max() + math.log(np.exp(s - s.max()).sum()))).astype(np.float32)[self.leaf_path[:, t]]
         if prefix:
             score[~np.char.startswith(self.codes, prefix)] = np.float32(-np.inf)
+        for c in skip:                                                                # skip の頭の桁の葉は、候補から外す（呼び手が「どれでもない」と答えた分）
+            score[np.char.startswith(self.codes, c)] = np.float32(-np.inf)
         if attr_filters and self.attr_schema is not None:
             score = apply_leaf_attr_filters(score, self.leaf_attr, self.attr_schema, self.man['temp'], attr_filters, attr_mode)
-        idx = np.flatnonzero(score > -np.inf) if (prefix or attr_filters) else np.arange(self.n_nodes[4])
+        idx = np.flatnonzero(score > -np.inf) if (prefix or attr_filters or skip) else np.arange(self.n_nodes[4])
         top = idx[np.lexsort((idx, -score[idx]))[:k]]
         return (top, score[top], r, (score, idx)) if full else (top, score[top], r)
 
-    def respond(self, top, score, fixed=0, reader=None, wide=None, full=None, confirm=False, guided=None, attr_mode='wsoft', asked_attrs=(), cpool=None):
+    def respond(self, top, score, fixed=0, reader=None, wide=None, full=None, confirm=False, guided=None, attr_mode='wsoft', asked_attrs=(), cpool=None, skip=()):
         """上位の候補 → 応答。fixed は、呼び手がもう答えた段の数（prefix の桁 ÷ 2）。reader は predict の返す「読んだ層」（確度の係数を持つ。無ければ、もとの層）。
         wide は、質問を作る広い候補の (葉の番号, 葉の点)（top を頭に含む、点の高い順の QN 葉。無ければ top と同じ）。full は predict の返す (葉の点の全部, prefix の中の葉の番号)。"""
         reader = reader or self.base
@@ -430,7 +432,7 @@ class Zeiban:
             pw /= pw.sum()
 
             emitted = False
-            if fixed == 0 and not asked_attrs and len(wt) > 1:
+            if fixed == 0 and not asked_attrs and not skip and len(wt) > 1:           # skip つき（「どれでもない」のあと）は、属性の質問を挟まない
                 best_attr = pick_best_ig(wt, pw, self.leaf_attr, schema, asked_attrs, attr_mode)
                 if best_attr is not None:
                     d = schema['attrs'][best_attr['attr_idx']]
@@ -461,7 +463,7 @@ class Zeiban:
 
             shortlist = int(schema.get('shortlist', 5))
             if not emitted and fixed < 3:
-                reps, by6 = [], {}
+                reps, by6, more = [], {}, False                                       # more: 候補に、5 択に入りきらない 6 桁が残っているか
                 for i, q in zip(wt, pw):
                     c6 = code(int(i))[:6]
                     if c6 in by6:
@@ -470,6 +472,8 @@ class Zeiban:
                         rec = [c6, int(i), float(q)]
                         by6[c6] = rec
                         reps.append(rec)
+                    else:
+                        more = True
                 if len(reps) > 1:
                     seqs = [[x for x in (label(lf, t) for t in range(3)) if x] for _, lf, _ in reps]
                     diffs = diff_labels(seqs)
@@ -485,6 +489,8 @@ class Zeiban:
                         'options': [{'prefix': c6, 'label': label(lf, 2), 'diffLabel': diff, 'code': code(lf), 'probabilityMass': q, 'dutyRate': duty(lf)}
                                     for (c6, lf, q), diff in zip(reps, diffs)],
                     })
+                    if more:                                                          # 5 択のどれでもないとき用: この skip を付けて呼び直すと、次の候補が出る
+                        out['questions'][-1]['noneOfThese'] = {'label': 'None of these', 'labelJa': 'どれでもない', 'skip': list(skip) + [r[0] for r in reps]}
                     emitted = True
 
             if not emitted and fixed < 5:
@@ -542,10 +548,13 @@ class Zeiban:
         return out
 
     def classify(self, item, k=5):
-        """入力の 1 件（name・material・categories・description・prefix・attrs・questionMode・attrMode）→ 応答。"""
+        """入力の 1 件（name・material・categories・description・prefix・skip・attrs・questionMode・attrMode）→ 応答。"""
         prefix = item.get('prefix') or ''
         if not (isinstance(prefix, str) and (prefix == '' or prefix.isascii() and prefix.isdigit() and len(prefix) in (2, 4, 6, 8, 10))):
             raise ValueError('prefix は 2・4・6・8・10 桁の数字')
+        skip = item.get('skip') or []
+        if not (isinstance(skip, list) and all(isinstance(c, str) and c.isascii() and c.isdigit() and len(c) in (2, 4, 6, 8, 10) for c in skip)):
+            raise ValueError('skip は 2・4・6・8・10 桁の数字の並び')
         attr_mode = item.get('attrMode')
         if attr_mode is None:
             attr_mode = 'wsoft'
@@ -604,10 +613,10 @@ class Zeiban:
         text, lex = build(item)
         pool_size = max(QN, int(self.attr_schema.get('poolSize', 50))) if (guided and self.attr_schema is not None) else QN
         cal = int((self.man.get('calib2') or {}).get('pool', 0)) if not prefix else 0   # 確度の式が広い候補を使う一式では、その数まで取る
-        top, score, reader, full = self.predict(text, lex, max(k, pool_size, cal), prefix, full=True, attr_filters=attr_filters, attr_mode=attr_mode)
+        top, score, reader, full = self.predict(text, lex, max(k, pool_size, cal), prefix, full=True, attr_filters=attr_filters, attr_mode=attr_mode, skip=skip)
         wn = max(k, pool_size)                                                        # 質問を作る広い候補の件数は、calib2 の無い一式と同じ
         return self.respond(top[:k], score[:k], len(prefix) // 2, reader, (top[:wn], score[:wn]), full, item.get('confirm') is True, guided=guided, attr_mode=attr_mode, asked_attrs=asked_attrs,
-                            cpool=(top[:cal], score[:cal]))
+                            cpool=(top[:cal], score[:cal]), skip=skip)
 
 
 def demo():
