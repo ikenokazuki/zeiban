@@ -6,7 +6,7 @@ A small model that predicts the 10-digit code of the US Harmonized Tariff Schedu
 
 The current version is `v0.6.0`. This file describes the current version only. What changed in each version, comparisons with earlier versions, and experiments that were not adopted are in [CHANGELOG.en.md](CHANGELOG.en.md).
 
-- **Compact**: one `80.2 MB` bundle (`zeiban.bin`, `80,206,488` bytes), about `118 MB` peak resident memory, `0.12 s` median per item (AVX2; p95 `0.42 s`; see [Speed and size](#speed-and-size)).
+- **Compact**: one `80.2 MB` bundle (`zeiban.bin`, `80,247,212` bytes), about `118 MB` peak resident memory, `0.12 s` median per item (AVX2; p95 `0.42 s`; see [Speed and size](#speed-and-size)).
 - **Answers with its doubts**: the 10-digit code, calibrated confidence, alternates, the basic duty rate, and **clarifying questions**: up to 3 steps (attribute → 6 digits → 10 digits, at most 5 options each) with English and Japanese wording; when no 6-digit option fits, "none of these" moves on to the next candidates ([Questions and follow-up calls](#questions-and-follow-up-calls)).
 - **Follows tariff revisions**: a daily watcher archives every HTS release and diff. The tables inside the model (tree, row texts, duty rates, attributes) are data, not weights, and `hts/rev_update.py` rebuilds them for a new release without retraining ([Following tariff revisions](#following-tariff-revisions)).
 - **English and Japanese** product texts, read by one multilingual reader ([Japanese](#japanese)).
@@ -78,7 +78,7 @@ The bundles and binaries of earlier versions (`v0.1.0`–`v0.5.1`) remain in the
 
 ### 3. Run
 
-One JSON object per line on standard input, one JSON object per line on standard output.
+One JSON object per line on standard input, one JSON object per line on standard output. A line that cannot be read or answered (broken JSON, a `prefix` with the wrong number of digits, …) gets `{"error": "reason"}` in its place, and the next line is answered as usual.
 
 ```sh
 echo '{"name": "Womens tote bag"}' | ../rs/target/release/zeiban .
@@ -118,8 +118,9 @@ Example response (formatted; long strings shortened with "…", one alternate an
     "special": "Free (A,AU,BH,CL,CO,D,IL, JO,KR,MA,NP,OM,P,PA,PE,R,S, SG) 17.5% (E)",
     "other": "45%"
   },
+  "units": ["No.", "kg"],
   "alternates": [
-    {"code": "4202923131", "description": "… > With outer surface of textile materials: > Of man-made fibers > Other (670)", "probabilityMass": 0.33, "dutyRate": {"general": "17.6%", "special": "…", "other": "65%"}}
+    {"code": "4202923131", "description": "… > With outer surface of textile materials: > Of man-made fibers > Other (670)", "probabilityMass": 0.33, "dutyRate": {"general": "17.6%", "special": "…", "other": "65%"}, "units": ["No.", "kg"]}
   ],
   "questions": [
     {
@@ -149,7 +150,8 @@ Response fields:
 | `confidenceScore` | Estimated probability that the top 10-digit code is correct (0–1) |
 | `sixDigitConfidence` | Estimated probability that the first 6 digits are correct |
 | `dutyRate` | Duty columns of the schedule: `general`, `special`, `other` (column 2), in the official wording |
-| `alternates` | Up to 4 alternates; `probabilityMass` is the share among the top 5 |
+| `units` | Units of quantity of the line (the "Unit of Quantity" column, in the official wording, e.g. `["doz.", "kg"]`; an empty list where the line has none) |
+| `alternates` | Up to 4 alternates; `probabilityMass` is the share among the top 5. Each carries its own `dutyRate` and `units` |
 | `questions` | Zero or one question at the place where the candidates split |
 | `htsRelease` | The HTS release this bundle was built from |
 | `codes`, `scores` | The top 5 codes and scores (for checking) |
@@ -184,7 +186,8 @@ Every call returns an answer and the binary keeps no state. The question is an e
 - On the first response (no `prefix`), the confidence of level t is `sigmoid(a + b·logit(m_t) + c·score + e·logit(m50_t))`. `m_t` is the share of the top-5 probability that sits on the same node as the top answer, and `m50_t` is the same share counted over the 50 best leaves (`calib2` in the manifest). After an answer (`prefix` given), separate coefficients (`calibPrefix`) are used and the confidence of the answered levels is 1.
 - How often a high confidence is right is in [Calibration](#calibration). Read mainly the 6-digit confidence.
 - `probabilityMass` is a share among the top candidates, not a calibrated probability.
-- `dutyRate` is the basic columns only. Chapter 99 additional duties (Section 232, Section 301, etc.), anti-dumping duties, footnotes, and units of quantity are not included. **It is not the amount you will pay.**
+- `dutyRate` is the basic columns only. Chapter 99 additional duties (Section 232, Section 301, etc.), anti-dumping duties and footnotes are not included. **It is not the amount you will pay.**
+- `units` is the unit of quantity of the line (the unit the quantity is reported in), in the official wording (`kg`, `No.`, `doz.`, `m²`, …). Lines with two units return both.
 
 ### Routing by confidence
 
@@ -210,7 +213,7 @@ python3 py/zeiban_ref.py notes bundle/zeiban-ref.sqlite 61 62 --query "cotton kn
 
 ### Embedding it in another system
 
-The binary answers one line per input line. Keep it running and feed it lines so the bundle load time (about `20 ms`) is paid once. There is no HTTP server inside; add a thin wrapper if needed.
+The binary answers one line per input line. Keep it running and feed it lines so the bundle load time (about `20 ms`) is paid once. There is no HTTP server inside; add a thin wrapper if needed. An invalid line does not stop the binary: it answers `{"error": "reason"}` for that line only.
 
 ### WebAssembly
 
@@ -435,7 +438,8 @@ Measured with the current bundle and binary (2026-12-04) on an AMD EPYC VM (2 th
 | Reader BPE tokenizer tables | 1.89 |
 | Projections, norms, and other | 0.70 |
 | Leaf attribute table (`leaf_attr`) | 0.08 |
-| **Total** | **80.21** (`80,206,488` bytes) |
+| Units of quantity (`units`, `leaf_units`) | 0.04 |
+| **Total** | **80.25** (`80,247,212` bytes) |
 
 (Optional reference companion `zeiban-ref.sqlite`: `22.01 MB`, `RssAnon +0 KB`.)
 
@@ -468,7 +472,7 @@ top 5 codes → calibrated confidence, question, duty rates
 
 | Data | Source | License | Use | Size |
 |---|---|---|---|---|
-| Tariff schedule (HTS) | US International Trade Commission (`2026HTSRev22`) | Work of the US Government | Tree, row texts, duty rates | 19,926 leaves, 38,276 nodes |
+| Tariff schedule (HTS) | US International Trade Commission (`2026HTSRev22`) | Work of the US Government | Tree, row texts, duty rates, units of quantity | 19,926 leaves, 38,276 nodes |
 | Ruling Q&A (`ATLAS`) | `Dayanand314Krishna/cross_rulings_hts_dataset_for_tariffs` | Apache-2.0 | Training + dev/test eval | 18,233 train rows |
 | US CBP ruling rewrites | `orlandowhite/hts-cross-rulings` (LLM product rewrites only) | US Govt rulings | Training and index | 40,007 rewrites |
 | CBP extracted product rows | `fklc/cbp-rulings-past-2012` | MIT | Pre-2025-09 train; later eval | 38,815 train, 2,997 eval |
@@ -482,7 +486,7 @@ Training data, raw rulings, and training scripts are not in this repository; lea
 
 ## Following tariff revisions
 
-The daily watcher (`.github/workflows/watch.yml`) and weekly Customs Bulletin watcher (`.github/workflows/bulletin.yml`) track HTS updates under `releases/` (through `2026HTSRev23`), `diffs/`, and `bulletins/`. `hts/rev_update.py` rebuilds tree, labels, duties, BMX, and `leaf_attr` from any new USITC release without retraining, initializing newly born leaves via zero-shot **`blend` (parent + reader text mean)**: in simulated 80-leaf birth tests, `blend` recovers **`92.7%` Top-5 / `69.8%` Top-1 / `81.5%` 6d** with zero regression on surviving leaves (`Rev22 -> Rev23` type A: `0.00e+00` diff in `16.4 s`; `Rev22 -> Rev10` type C: `15/15` Native+WASM pass in `62.7 s`). On a type B/C revision, the `rebuild` job in `watch.yml` rebuilds the bundle, runs the checks in `hts/rev_verify.py`, and stages the result as a draft release; publishing stays a manual step, and type A revisions are not rebuilt unless the job is started by hand. The job has passed dry runs against past releases but has not yet run on a real type B/C revision.
+The daily watcher (`.github/workflows/watch.yml`) and weekly Customs Bulletin watcher (`.github/workflows/bulletin.yml`) track HTS updates under `releases/` (through `2026HTSRev23`), `diffs/`, and `bulletins/`. `hts/rev_update.py` rebuilds tree, labels, duties, units of quantity, BMX, and `leaf_attr` from any new USITC release without retraining, initializing newly born leaves via zero-shot **`blend` (parent + reader text mean)**: in simulated 80-leaf birth tests, `blend` recovers **`92.7%` Top-5 / `69.8%` Top-1 / `81.5%` 6d** with zero regression on surviving leaves (`Rev22 -> Rev23` type A: `0.00e+00` diff in `16.4 s`; `Rev22 -> Rev10` type C: `15/15` Native+WASM pass in `62.7 s`). On a type B/C revision, the `rebuild` job in `watch.yml` rebuilds the bundle, runs the checks in `hts/rev_verify.py`, and stages the result as a draft release; publishing stays a manual step, and type A revisions are not rebuilt unless the job is started by hand. The job has passed dry runs against past releases but has not yet run on a real type B/C revision.
 
 The current bundle was built from `2026HTSRev22`; `2026HTSRev23` is a type A revision (same product lines), so its codes remain valid.
 

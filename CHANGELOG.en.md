@@ -26,6 +26,17 @@ Earlier bundles (`v0.1.0`–`v0.5.1`) remain in the releases. The `v0.6.0` binar
 - The Python implementation (`py/zeiban.py`) also loads `v0.3.0` bundles (`8/8` agreement with the native binary) and `v0.2.x` bundles (`Zeiban('bundle', 'zeiban-encoder')`).
 - On Hugging Face, earlier versions are at revisions `v0.5.1`, `v0.5.0`, `v0.4.0`, and `v0.2.1` (`v0.3.0` is on GitHub Releases only).
 
+## Unreleased
+
+- **An invalid line no longer stops the process.** A line with broken JSON or with a `prefix` or `skip` of the wrong number of digits used to make the command-line entry points (the native binary, `node js/zeiban.mjs`, `python3 py/zeiban.py`) exit, leaving the following lines unanswered. They now print `{"error": "reason"}` in place of that line and go on (one output line per input line). Library calls (`classify` in JS and Python) still throw.
+- **Units of quantity (`units`) in the response.** The "Unit of Quantity" column of the tariff schedule is returned for the top answer and for each alternate, in the official wording (e.g. `["doz.", "kg"]`). The bundle gains two sections (`units`, `leaf_units`; `zeiban.bin` grows from `80,206,488` to `80,247,212` bytes). The existing sections are untouched, so answers, scores and confidence are the same (checked on development items: responses equal the previous version once `units` is removed). `hts/rev_update.py` rebuilds the units on a tariff revision and `hts/rev_verify.py` checks them against the JSON.
+- **A non-string `prefix` (a number, for example) is now an error.** The native binary and WebAssembly used to ignore it silently, so a caller who meant to narrow the answer did not. The Python implementation already rejected it.
+- A binary of an earlier version given the new bundle skips the new sections and answers as before (no `units`). The new binary given an earlier bundle omits `units`.
+
+### What did not help
+
+- **A linear term on the reader's query vectors in the first-response confidence** (an attempt to give more items a confidence high enough to accept as is): either the 256-dim vector of the same level or the five levels concatenated (1,280 dims), six settings in all (two forms × three ridge strengths), measured out-of-fold on development items. Accuracy among high-confidence items rises (`0.911 → 0.926` on post-training rulings), but the share of post-training rulings at `>= 0.9` does not (`0.218 → 0.214`), and every setting that does raise the share lowers the accuracy of some section by 0.05 or more. No setting met all the lines set before measuring, so it was not adopted.
+
 ## v0.6.0
 
 2026-12-04. A question-flow-only update.
