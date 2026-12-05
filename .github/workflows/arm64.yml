@@ -1,0 +1,57 @@
+name: arm64
+
+# ARM64 での動作と速さを確かめる（Linux ARM64・macOS ARM64・比べる相手の Linux x86-64）。手で回す。
+# 公開した一式と zeiban.wasm を取り、実行ファイルはその場で組み立てる。入力は bench/inputs.jsonl（HTS の公式の品名から作った 64 件）。
+# 結果の表は、実行の Summary と、成果物の stats.json に出る。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Machine
+        run: |
+          uname -a
+          (lscpu 2>/dev/null || sysctl -n machdep.cpu.brand_string) | head -20
+          rustc --version && cargo --version && node --version && python --version
+      - name: Download the v0.6.1 bundle and zeiban.wasm
+        run: |
+          mkdir -p b
+          for f in zeiban.bin zeiban.json zeiban.wasm; do
+            curl -fsSL --retry 3 -o "b/$f" "https://github.com/ikenokazuki/zeiban/releases/download/v0.6.1/$f"
+          done
+          cd b && shasum -a 256 -c <<'SUMS'
+          4998c1c7408b69c29f33c69f8d8eeb106fa2fc915703cb2064dd9e6778d51841  zeiban.bin
+          8e361728f175e67dd02367b9536fae454b224ea1f00366f51a595922c2f944df  zeiban.json
+          7a56eb55c10aaa96a7bef573d52f251cc1314c7d1d8bb4b1b3fc3fa07543f605  zeiban.wasm
+          SUMS
+      - name: Build the native binary
+        run: cargo build --release --locked --manifest-path rs/Cargo.toml
+      - name: Test
+        run: cargo test --release --locked --manifest-path rs/Cargo.toml
+      - name: Measure
+        shell: bash
+        run: |
+          set -o pipefail
+          python bench/run.py --bin rs/target/release/zeiban --bundle b --wasm b/zeiban.wasm --mjs js/zeiban.mjs --out out | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: measure-${{ matrix.os }}
+          path: out/
