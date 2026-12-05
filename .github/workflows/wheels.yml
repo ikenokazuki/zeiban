@@ -1,0 +1,168 @@
+name: wheels
+
+# pip のパッケージ `zeiban` の wheel を、OS・CPU ごとに組んで確かめる（もとは `maturin generate-ci github` の形）。
+# 手で回す。publish にチェックを入れたときだけ、PyPI に出す（PyPI の Trusted Publisher。トークンは置かない）。
+on:
+  push:
+    branches: [feat/pip-wheels]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: '組んだ wheel を PyPI に公開する'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64, aarch64]
+        manylinux: [auto, musllinux_1_2]
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build wheels
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --locked --out dist
+          manylinux: ${{ matrix.manylinux }}
+      - uses: actions/upload-artifact@v6
+        with:
+          name: wheels-linux-${{ matrix.target }}-${{ matrix.manylinux }}
+          path: dist
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build wheels
+        uses: PyO3/maturin-action@v1
+        with:
+          target: x64
+          args: --release --locked --out dist
+      - uses: actions/upload-artifact@v6
+        with:
+          name: wheels-windows-x64
+          path: dist
+
+  macos:
+    runs-on: ${{ matrix.platform.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - runner: macos-15-intel
+            target: x86_64
+          - runner: macos-latest
+            target: aarch64
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build wheels
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.platform.target }}
+          args: --release --locked --out dist
+      - uses: actions/upload-artifact@v6
+        with:
+          name: wheels-macos-${{ matrix.platform.target }}
+          path: dist
+
+  sdist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build sdist
+        uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+      - uses: actions/upload-artifact@v6
+        with:
+          name: wheels-sdist
+          path: dist
+
+  # 組んだ wheel を、その OS・CPU の機械に入れて動かす（一式はリリースから取る）
+  test:
+    needs: [linux, windows, macos]
+    runs-on: ${{ matrix.platform.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - runner: ubuntu-24.04
+            artifact: wheels-linux-x86_64-auto
+          - runner: ubuntu-24.04-arm
+            artifact: wheels-linux-aarch64-auto
+          - runner: macos-latest
+            artifact: wheels-macos-aarch64
+          - runner: macos-15-intel
+            artifact: wheels-macos-x86_64
+          - runner: windows-latest
+            artifact: wheels-windows-x64
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v7
+        with:
+          name: ${{ matrix.platform.artifact }}
+          path: dist
+      - name: Install the wheel
+        shell: bash
+        run: python -m pip install --no-index --find-links dist zeiban
+      - name: Download the v0.6.1 bundle
+        shell: bash
+        run: |
+          mkdir -p b
+          for f in zeiban.bin zeiban.json; do
+            curl -fsSL --retry 3 -o "b/$f" "https://github.com/ikenokazuki/zeiban/releases/download/v0.6.1/$f"
+          done
+          python - <<'PY'
+          import hashlib
+          want = {'zeiban.bin': '4998c1c7408b69c29f33c69f8d8eeb106fa2fc915703cb2064dd9e6778d51841', 'zeiban.json': '8e361728f175e67dd02367b9536fae454b224ea1f00366f51a595922c2f944df'}
+          for f, h in want.items():
+              assert hashlib.sha256(open('b/' + f, 'rb').read()).hexdigest() == h, f
+          PY
+      - name: Smoke test
+        shell: bash
+        run: python python/tests/smoke_test.py b
+
+  musl-test:
+    needs: [linux]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
+        with:
+          name: wheels-linux-x86_64-musllinux_1_2
+          path: dist
+      - name: Install and run on Alpine
+        run: |
+          mkdir -p b
+          for f in zeiban.bin zeiban.json; do
+            curl -fsSL --retry 3 -o "b/$f" "https://github.com/ikenokazuki/zeiban/releases/download/v0.6.1/$f"
+          done
+          docker run --rm -v "$PWD:/w" -w /w python:3.12-alpine sh -c "pip install -q --no-index --find-links dist zeiban && python python/tests/smoke_test.py b"
+
+  publish:
+    name: Publish to PyPI
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
+    needs: [test, musl-test, sdist]
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: wheels-*
+          merge-multiple: true
+          path: dist
+      - run: ls -l dist
+      - uses: pypa/gh-action-pypi-publish@release/v1

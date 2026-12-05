@@ -1,0 +1,34 @@
+# 入れた wheel の確かめ（wheels.yml から呼ぶ）: python python/tests/smoke_test.py <一式のフォルダ>
+# この台本は python/ の直下に置かない（Python は台本のあるフォルダを先に探すので、入れた wheel ではなく python/zeiban を読んでしまう）。
+import json
+import os
+import subprocess
+import sys
+
+import zeiban
+from zeiban import Zeiban, find_bin
+
+bundle = sys.argv[1]
+print('module', zeiban.__file__, '| binary', find_bin())
+assert os.path.dirname(os.path.dirname(os.path.abspath(zeiban.__file__))) != os.path.dirname(os.path.dirname(os.path.abspath(__file__))), '入れた wheel ではなく、リポジトリの python/zeiban を読んでいる'
+with Zeiban(bundle) as z:
+    r = z.classify({'name': 'Mens crew neck t-shirt', 'material': '100% cotton, knitted'})
+    assert r['sixDigit'] == '610910' and r['units'] == ['doz.', 'kg'] and len(r['codes']) == 5, r
+    for bad in ({'name': 'x', 'prefix': '12345'}, {}):
+        try:
+            z.classify(bad)
+            raise SystemExit('an invalid request did not raise')
+        except ValueError:
+            pass
+    r = z.classify({'name': 'メンズ 半袖 Tシャツ', 'material': '綿100%'})      # UTF-8 が、どの OS でもそのまま通るか
+    assert r['hsCode']['code'][:4] == '6109', r['hsCode']
+with Zeiban(bundle, k=2) as z:
+    assert len(z.classify({'name': 'Womens tote bag'})['codes']) == 2
+out = subprocess.run([sys.executable, '-m', 'zeiban', bundle], input=b'{"name": "Womens tote bag"}\n{bad\n', stdout=subprocess.PIPE, check=True).stdout.decode('utf-8').splitlines()
+assert len(out) == 2 and json.loads(out[0])['sixDigit'] == '420292' and 'error' in json.loads(out[1]), out
+try:
+    Zeiban('no-such-folder').classify({'name': 'x'})
+    raise SystemExit('a missing bundle did not raise')
+except RuntimeError:
+    pass
+print('smoke test ok')
