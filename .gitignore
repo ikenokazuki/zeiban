@@ -2,3 +2,5 @@ summary.md
 __pycache__/
 rs/target/
 bundle/
+js/zeiban.wasm
+js/*.tgz

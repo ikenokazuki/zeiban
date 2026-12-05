@@ -1,0 +1,38 @@
+{
+  "name": "zeiban",
+  "version": "0.6.1",
+  "description": "Small CPU-only model that predicts the 10-digit US HTS code from a product text (WebAssembly build)",
+  "type": "module",
+  "main": "zeiban.mjs",
+  "exports": {
+    ".": "./zeiban.mjs",
+    "./zeiban.wasm": "./zeiban.wasm"
+  },
+  "bin": {
+    "zeiban": "zeiban.mjs"
+  },
+  "files": [
+    "zeiban.mjs",
+    "zeiban.wasm",
+    "README.md"
+  ],
+  "keywords": [
+    "hts",
+    "hs-code",
+    "tariff",
+    "customs",
+    "classification",
+    "wasm"
+  ],
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ikenokazuki/zeiban.git",
+    "directory": "js"
+  },
+  "homepage": "https://github.com/ikenokazuki/zeiban#readme",
+  "bugs": "https://github.com/ikenokazuki/zeiban/issues",
+  "engines": {
+    "node": ">=18"
+  }
+}

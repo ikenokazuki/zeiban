@@ -1,8 +1,11 @@
+#!/usr/bin/env node
 // zeiban.wasm を読む小さな包み（Node 18 以上・Bun・Deno・ブラウザ。依存なし）。答えは Rust の実行ファイルと同じ。
 //   import { load } from './zeiban.mjs';
 //   const z = await load(wasm, manifest, bundle);   // 3 つとも Uint8Array（zeiban.wasm・zeiban.json・zeiban.bin の中身）
 //   const r = z.classify({ name: 'Mens crew neck t-shirt', material: '100% cotton' });   // 入力と応答は README の「使い方」と同じ
-// コマンドとして: node js/zeiban.mjs <zeiban.wasm> <一式のフォルダ> [k]   （標準入力に 1 行 1 件の JSON → 標準出力に 1 行 1 件の JSON）
+// npm で入れたとき（zeiban.wasm が隣に入っている）: import { open } from 'zeiban'; const z = await open('<一式のフォルダ>');
+// コマンドとして: node js/zeiban.mjs [zeiban.wasm] <一式のフォルダ> [k]   （標準入力に 1 行 1 件の JSON → 標準出力に 1 行 1 件の JSON）
+//   zeiban.wasm を省くと、この包みの隣の zeiban.wasm を使う（npm で入れたときは `npx zeiban <一式のフォルダ>`）
 export async function load(wasm, manifest, bundle) {
   const { instance } = await WebAssembly.instantiate(wasm, {});
   const ex = instance.exports;
@@ -32,10 +35,28 @@ export async function load(wasm, manifest, bundle) {
   };
 }
 
-if (typeof process !== 'undefined' && process.argv[1] && import.meta.url === (await import('node:url')).pathToFileURL(process.argv[1]).href) {
+/** Node・Bun・Deno 用: 一式のフォルダ（zeiban.json・zeiban.bin）を読んで load する。wasm を省くと、この包みの隣の zeiban.wasm を使う */
+export async function open(dir, wasm = new URL('./zeiban.wasm', import.meta.url)) {
+  const { readFile } = await import('node:fs/promises');
+  return load(await readFile(wasm), await readFile(`${dir}/zeiban.json`), await readFile(`${dir}/zeiban.bin`));
+}
+
+// コマンドとして呼ばれたとき（npm の bin はリンクなので、リンクの先の場所で比べる）
+const main = async () => {
+  if (typeof process === 'undefined' || !process.argv?.[1]) return false;
+  const { realpathSync } = await import('node:fs');
+  try {
+    return import.meta.url === (await import('node:url')).pathToFileURL(realpathSync(process.argv[1])).href;
+  } catch {
+    return false;
+  }
+};
+if (await main()) {
   const { readFileSync, writeFileSync } = await import('node:fs');
-  const [wasm, dir, k] = process.argv.slice(2);
-  if (!wasm || !dir) throw new Error('使い方: node js/zeiban.mjs <zeiban.wasm> <一式のフォルダ> [k]');
+  const args = process.argv.slice(2);
+  const wasm = args[0]?.endsWith('.wasm') ? args.shift() : new URL('./zeiban.wasm', import.meta.url);
+  const [dir, k] = args;
+  if (!dir) throw new Error('使い方: zeiban [zeiban.wasm] <一式のフォルダ> [k]');
   const z = await load(readFileSync(wasm), readFileSync(`${dir}/zeiban.json`), readFileSync(`${dir}/zeiban.bin`));
   // 不正な行で止まらない: その行の代わりに {"error": 理由} を返して、次の行へ
   const one = (line) => {
