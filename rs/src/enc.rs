@@ -30,10 +30,18 @@ pub(crate) fn avx_on() -> bool {
     })
 }
 
+// aarch64 では NEON の計算を使う（24 層の読み手 enc_g だけ。この 3 層の読み手は portable のまま）。環境変数 ZEIBAN_PORTABLE を置くと使わない
+pub(crate) fn neon_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| cfg!(target_arch = "aarch64") && std::env::var_os("ZEIBAN_PORTABLE").is_none())
+}
+
 // 使っている経路の名前
 pub fn path() -> &'static str {
     if avx_on() {
         "avx2"
+    } else if neon_on() {
+        "neon"
     } else {
         "portable"
     }
