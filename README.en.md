@@ -51,7 +51,7 @@ cd zeiban/rs
 cargo build --release
 ```
 
-This produces `rs/target/release/zeiban` (about `0.9 MB`, `979,912` bytes stripped). Checked on x86-64 Linux. CPUs with AVX2 use dedicated dynamic `int8` (`K=64`) kernels; others fall back to plain Rust automatically (`ZEIBAN_PORTABLE=1` forces plain Rust; `ZEIBAN_FP32=1` forces FP32). A prebuilt `zeiban-linux-x86_64` binary (`glibc`) is also attached to the release (sha256 `36733459b6df6e619dc42c6c60fa595c712a1f7e347daaedbf3d7467ac080378`).
+This produces `rs/target/release/zeiban` (about `0.9 MB`, `979,912` bytes stripped). Checked on x86-64 Linux. It also builds, passes its tests and runs on ARM64 Linux and macOS (checked on GitHub-hosted runners; slow there, because no dedicated kernels exist yet: see [Speed and size](#by-machine-and-runtime-same-inputs)). CPUs with AVX2 use dedicated dynamic `int8` (`K=64`) kernels; others fall back to plain Rust automatically (`ZEIBAN_PORTABLE=1` forces plain Rust; `ZEIBAN_FP32=1` forces FP32). A prebuilt `zeiban-linux-x86_64` binary (`glibc`) is also attached to the release (sha256 `36733459b6df6e619dc42c6c60fa595c712a1f7e347daaedbf3d7467ac080378`).
 
 ### 2. Get the bundle
 
@@ -227,6 +227,19 @@ echo "7a56eb55c10aaa96a7bef573d52f251cc1314c7d1d8bb4b1b3fc3fa07543f605  zeiban.w
 echo '{"name": "Womens tote bag"}' | node js/zeiban.mjs zeiban.wasm bundle
 ```
 
+It is also on npm as [`zeiban`](https://www.npmjs.com/package/zeiban) (`zeiban.wasm` and the wrapper; the bundle is not in the package, so download it as in step 2 above):
+
+```sh
+npm install zeiban
+echo '{"name": "Womens tote bag"}' | npx zeiban bundle
+```
+
+```js
+import { open } from 'zeiban';
+
+const z = await open('bundle');   // the folder with zeiban.json and zeiban.bin
+```
+
 ```js
 import { readFileSync } from 'node:fs';
 import { load } from './js/zeiban.mjs';
@@ -236,7 +249,7 @@ const r = z.classify({ name: 'Womens tote bag', material: 'cotton canvas' });
 console.log(r.hsCode.code, r.sixDigit, r.dutyRate.general);   // 4202921500 420292 6.3%
 ```
 
-- It uses WASM SIMD128. In Node V8, 5 items take `1,284.5 ms` (`256.9 ms/item` on average, `250.8 ms` to load). On a 10-item multi-turn check, the top answer and the questions matched the native binary and Python (scores can differ by up to about `0.2` at the rounding boundaries of the 24-layer dynamic `int8` path).
+- It uses WASM SIMD128. The median per item is `0.60 s` on x86-64 and `1.0–1.5 s` on ARM64 (Node 22; the native AVX2 binary takes `0.10 s` on the same inputs: [table by machine and runtime](#by-machine-and-runtime-same-inputs)). The response is identical on every machine. Against the native binary, on 64 public texts, the 6-digit answer matched on `63` and the top 10-digit answer on `62` (rounding boundaries of the 24-layer dynamic `int8` path).
 - WebAssembly runs single-threaded (the `80.2 MB` bundle lives inside wasm memory); use the native AVX2 binary for maximum throughput.
 - Build reproducibly with `rs/build-wasm.sh` (Rust `1.91.1`, `wasm32-unknown-unknown`, `wasm-ld` `21.1.7`, `+simd128` enabled by default). Six C-ABI exports: `zb_alloc`, `zb_free`, `zb_load`, `zb_classify`, `zb_out_ptr`, `zb_out_len`.
 
@@ -426,6 +439,23 @@ Measured with the current bundle and binary (2026-12-05) on an AMD EPYC VM (2 th
 
 (Another run measured `165.66 ms` median / `519.47 ms` p95 with AVX2.)
 
+### By machine and runtime (same inputs)
+
+Measured on GitHub-hosted runners with the same 64 public inputs for every runtime (2026-12-05, `v0.6.1`). The inputs are built from official HTS descriptions and are longer than those of the table above (median `78` tokens, p95 `240`). The scripts are in [`bench/`](bench/); [`.github/workflows/arm64.yml`](.github/workflows/arm64.yml) runs them.
+
+| Machine | Runtime | Load | Median per item | p95 | Peak resident memory |
+|---|---|---|---|---|---|
+| Linux x86-64 (4 CPUs) | Native binary (AVX2) | `9 ms` | **`100 ms`** | `363 ms` | `111 MB` |
+| | Native binary (plain Rust) | `9 ms` | `900 ms` | `2,848 ms` | `105 MB` |
+| | WebAssembly (Node 22) | `113 ms` | `603 ms` | `2,104 ms` | `228 MB` |
+| Linux ARM64 (4 CPUs) | Native binary (plain Rust) | `7 ms` | `929 ms` | `2,975 ms` | `108 MB` |
+| | WebAssembly (Node 22) | `85 ms` | `1,525 ms` | `4,962 ms` | `231 MB` |
+| macOS ARM64 (3 CPUs) | Native binary (plain Rust) | `50 ms` | `878 ms` | `2,476 ms` | `154 MB` |
+| | WebAssembly (Node 22) | `196 ms` | `1,006 ms` | `3,022 ms` | `259 MB` |
+
+- **ARM64 works but is slow.** There are no dedicated kernels for it yet, so the native binary runs the plain Rust path (about 9 times the AVX2 time on x86-64). macOS runners vary a lot between runs (another run measured a `497 ms` median).
+- **How the answers agree**: the WebAssembly response is identical on the three machines. Between native binaries (AVX2 on x86-64, ARM64 Linux, macOS), the 6-digit answer matched on `64/64` and the top 10-digit answer on `63–64/64` (rounding boundaries). Accuracy on the evaluation sets has not been measured on ARM64.
+
 | In `zeiban.bin` | MB |
 |---|---|
 | 24 layers of the reader (`L0,1,2,23` 4-bit + `L3..L22` 2-bit) | 39.12 |
@@ -493,7 +523,7 @@ The current bundle was built from `2026HTSRev22`; `2026HTSRev23` is a type A rev
 ## Strengths and limits
 
 - **Strengths**: CPU-only offline execution (`80.2 MB`, about `116 MB` RAM, `0.13 s` median per item with AVX2), deterministic outputs, calibrated 6d/10d confidences, bilingual clarifying questions (at most 5 options, `diffLabel`, duty rate per option), a WebAssembly build, an optional SQLite FTS5 reference companion (`22.01 MB`), an HTS updater that needs no retraining, and full reporting of negative results.
-- **Limits**: Top-1 10-digit is not filing-ready (`32.0%` on short e-commerce titles, `49.7%` on ruling-like text); `confidenceScore >= 0.9` at 10 digits is right `80.0%` of the time (`16/20`, short of `90%`); even at `sixDigitConfidence >= 0.9`, plastics/rubber, base metals and machinery/electrical goods are right only `0.41–0.78` of the time on post-training rulings (dev), and title-only ruling text reaches `81.4%`; US HTS only; the model does not read legal notes (use the `zeiban-ref.sqlite` companion to inspect them); basic duty columns only; about 1 s or more per item on CPUs without AVX2 and in single-threaded WebAssembly; the dynamic `int8` path can swap the top answer on about 1 item in 16 against FP32; ARM64 hardware not verified.
+- **Limits**: Top-1 10-digit is not filing-ready (`32.0%` on short e-commerce titles, `49.7%` on ruling-like text); `confidenceScore >= 0.9` at 10 digits is right `80.0%` of the time (`16/20`, short of `90%`); even at `sixDigitConfidence >= 0.9`, plastics/rubber, base metals and machinery/electrical goods are right only `0.41–0.78` of the time on post-training rulings (dev), and title-only ruling text reaches `81.4%`; US HTS only; the model does not read legal notes (use the `zeiban-ref.sqlite` companion to inspect them); basic duty columns only; about 1 s or more per item on CPUs without AVX2 and in single-threaded WebAssembly; the dynamic `int8` path can swap the top answer on about 1 item in 16 against FP32; ARM64 (Linux, macOS) works but is slow (about `0.9 s` median per item; no dedicated kernels yet), and accuracy on the evaluation sets has not been measured there.
 
 ## Version history and what did not help
 

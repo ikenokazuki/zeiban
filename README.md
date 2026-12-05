@@ -51,7 +51,7 @@ cd zeiban/rs
 cargo build --release
 ```
 
-できるのは `rs/target/release/zeiban`（約 `0.9 MB`、`strip` 後 `979,912` B）。x86-64 の Linux で確かめた。AVX2 のある CPU では専用の計算（動的 `int8`・`K=64`）を使い、無い CPU では素の Rust の計算に自動で切り替わる（`ZEIBAN_PORTABLE=1` で強制可、`ZEIBAN_FP32=1` で FP32 計算）。Linux x86-64（`glibc` 環境）向けのビルド済みバイナリ `zeiban-linux-x86_64` もリリースに添付している（sha256 `36733459b6df6e619dc42c6c60fa595c712a1f7e347daaedbf3d7467ac080378`）。
+できるのは `rs/target/release/zeiban`（約 `0.9 MB`、`strip` 後 `979,912` B）。x86-64 の Linux で確かめた。ARM64 の Linux と macOS でも、組み立てとテストが通り、動く（GitHub のランナーで確認。専用の計算がまだ無いので遅い。[速さと大きさ](#機械と実行系ごと同じ入力で比べる)）。AVX2 のある CPU では専用の計算（動的 `int8`・`K=64`）を使い、無い CPU では素の Rust の計算に自動で切り替わる（`ZEIBAN_PORTABLE=1` で強制可、`ZEIBAN_FP32=1` で FP32 計算）。Linux x86-64（`glibc` 環境）向けのビルド済みバイナリ `zeiban-linux-x86_64` もリリースに添付している（sha256 `36733459b6df6e619dc42c6c60fa595c712a1f7e347daaedbf3d7467ac080378`）。
 
 ### 2. 一式を取る
 
@@ -246,6 +246,19 @@ echo "7a56eb55c10aaa96a7bef573d52f251cc1314c7d1d8bb4b1b3fc3fa07543f605  zeiban.w
 echo '{"name": "Womens tote bag"}' | node js/zeiban.mjs zeiban.wasm bundle
 ```
 
+npm からも入れられる（パッケージ [`zeiban`](https://www.npmjs.com/package/zeiban)。`zeiban.wasm` と包みが入っている。一式は入っていないので、上の「2. 一式を取る」で取る）:
+
+```sh
+npm install zeiban
+echo '{"name": "Womens tote bag"}' | npx zeiban bundle
+```
+
+```js
+import { open } from 'zeiban';
+
+const z = await open('bundle');   // zeiban.json・zeiban.bin のあるフォルダ
+```
+
 JavaScript のコードから（`js/zeiban.mjs` は、依存の無い小さな包み）:
 
 ```js
@@ -257,7 +270,7 @@ const r = z.classify({ name: 'Womens tote bag', material: 'cotton canvas' });
 console.log(r.hsCode.code, r.sixDigit, r.dutyRate.general);   // 4202921500 420292 6.3%
 ```
 
-- 計算には WASM SIMD128 を使う。Node V8 で、5 件 `1,284.5 ms`（平均 `256.9 ms/件`・読み込み `250.8 ms`）。1 位と質問は、Rust の実行ファイル・Python と揃う（24 層の動的 `int8` の丸めの境目の差で、点は最大 `0.2` ほどずれることがある）。
+- 計算には WASM SIMD128 を使う。1 件の中央値は、x86-64 で `0.60 秒`、ARM64 で `1.0〜1.5 秒`（Node 22。同じ入力で、実行ファイルの AVX2 は `0.10 秒`。[機械と実行系ごとの表](#機械と実行系ごと同じ入力で比べる)）。応答は、どの機械でも 1 字も違わない。実行ファイルとは、公開の文 64 件で、6 桁が `63` 件・10 桁の 1 位が `62` 件で同じ（24 層の動的 `int8` の丸めの境目の差）。
 - WASM は 1 スレッドで動き（一式の `80.2 MB` は wasm メモリ内に展開される）、最大スループットが要る環境では Rust のネイティブ実行ファイルを使う。
 - 自分で作るときは `rs/build-wasm.sh`（Rust の `wasm32-unknown-unknown` と、LLVM の `wasm-ld` が要る）。台本がパスを決まった名前に置き換えるので、組み立てる場所が違っても、同じソースからは同じ中身のファイルができる（Rust 1.91.1・LLD 21.1.7・`+simd128` 既定）。
 - ほかの言語から直に呼ぶときの口は 6 つ（`zb_alloc`・`zb_free`・`zb_load`・`zb_classify`・`zb_out_ptr`・`zb_out_len`）。呼ぶ順は、`rs/src/main.rs` の `mod wasm` の前の注釈にある。
@@ -470,6 +483,23 @@ print(r['hsCode']['code'], r['sixDigit'], r['dutyRate']['general'])   # 42029215
 
 （別の回の計測では、AVX2 で中央値 `165.66 ms`・p95 `519.47 ms` だった。）
 
+### 機械と実行系ごと（同じ入力で比べる）
+
+GitHub のランナーで、同じ公開の入力 `64` 件を、実行系ごとに測った（2026-12-05・`v0.6.1`）。入力は HTS の公式の品名から作った文で、上の表の入力より長い（トークン数の中央値 `78`・p95 `240`）。台本は [`bench/`](bench/)、回すのは [`.github/workflows/arm64.yml`](.github/workflows/arm64.yml)。
+
+| 機械 | 実行系 | 読み込み | 1 件 中央値 | p95 | 常駐メモリの最大 |
+|---|---|---|---|---|---|
+| Linux x86-64（4 CPU） | 実行ファイル（AVX2） | `9 ms` | **`100 ms`** | `363 ms` | `111 MB` |
+| | 実行ファイル（素の Rust の計算） | `9 ms` | `900 ms` | `2,848 ms` | `105 MB` |
+| | WebAssembly（Node 22） | `113 ms` | `603 ms` | `2,104 ms` | `228 MB` |
+| Linux ARM64（4 CPU） | 実行ファイル（素の Rust の計算） | `7 ms` | `929 ms` | `2,975 ms` | `108 MB` |
+| | WebAssembly（Node 22） | `85 ms` | `1,525 ms` | `4,962 ms` | `231 MB` |
+| macOS ARM64（3 CPU） | 実行ファイル（素の Rust の計算） | `50 ms` | `878 ms` | `2,476 ms` | `154 MB` |
+| | WebAssembly（Node 22） | `196 ms` | `1,006 ms` | `3,022 ms` | `259 MB` |
+
+- **ARM64 は動くが遅い。** 専用の計算がまだ無く、実行ファイルは素の Rust の計算で動く（x86-64 の AVX2 の約 9 倍の時間）。macOS のランナーは回によるぶれが大きい（別の回では中央値 `497 ms`）。
+- **答えの揃い方**: WebAssembly の応答は、3 つの機械で 1 字も違わない。実行ファイルどうし（x86-64 の AVX2・ARM64 の Linux・macOS）は、6 桁が `64/64`、10 桁の 1 位が `63〜64/64` で同じ（丸めの境目の差）。評価用の品での精度は、ARM64 では測っていない。
+
 | 一式の中身（`zeiban.bin`） | MB |
 |---|---|
 | 読み手の 24 層（`L0,1,2,23` 4-bit ＋ `L3..L22` 2-bit） | 39.12 |
@@ -628,7 +658,7 @@ print(r['hsCode']['code'], r['sixDigit'], r['dutyRate']['general'])   # 42029215
 - 動的 `int8` 量子化（`K=64`）により、FP32（`ZEIBAN_FP32=1` / Python 参照実装）とは丸め境界で 16 件中 1 件程度 Top-1 が入れ替わる場合がある。
 - 関税率表の注（部の注・類の注）と、通則の当てはめは、モデルが文として読んでいるわけではない。注で決まる品（袋物・部分品・セットなど）は間違えやすい。
 - 税率は基本の欄だけ。
-- ARM64 の実機では確かめていない。
+- ARM64（Linux・macOS）では、動くが遅い（1 件 中央値 約 `0.9 秒`。専用の計算がまだ無い）。評価用の品での精度は、ARM64 では測っていない（公開の文 64 件の答えは、x86-64 と 6 桁が全部同じ）。
 
 ## 版の履歴と、試して入れなかったもの
 
@@ -639,7 +669,8 @@ print(r['hsCode']['code'], r['sixDigit'], r['dutyRate']['general'])   # 42029215
 | 場所 | 中身 |
 |---|---|
 | `rs/` | 実行ファイルのソース（Rust）。`main.rs`（読み込み・採点・応答・WebAssembly の口）・`enc_g.rs`（24 層混合 2/4-bit / 6 層 4-bit 読み手の CPU 推論）・`enc.rs`（前の版の一式用の 3 層エンコーダ）・`tok.rs`（語の区切り）・`build-wasm.sh`（WebAssembly の組み立て） |
-| `js/` | `zeiban.mjs`: `zeiban.wasm` を読む小さな包み（JavaScript。依存なし）と、そのコマンド |
+| `js/` | `zeiban.mjs`: `zeiban.wasm` を読む小さな包み（JavaScript。依存なし）と、そのコマンド。npm のパッケージ `zeiban` の中身（`package.json`・`README.md`） |
+| `bench/` | 実行系ごとの速さ・メモリ・答えを、同じ公開の入力で比べる台本（`run.py`）と入力（`inputs.jsonl`） |
 | `py/zeiban.py` | Python の実装（読み手は torch、残りは numpy） |
 | `CHANGELOG.md` | 版ごとの変更・前の版との比べ・試して入れなかったもの |
 | `py/zeiban_ref.py` | 任意の公式根拠参照クライアント/CLI（標準ライブラリのみ。`zeiban-ref.sqlite` を検索） |

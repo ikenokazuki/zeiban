@@ -36,6 +36,12 @@ Earlier bundles (`v0.1.0`–`v0.6.0`) remain in the releases. The `v0.6.1` binar
 - **A non-string `prefix` (a number, for example) is now an error.** The native binary and WebAssembly used to ignore it silently, so a caller who meant to narrow the answer did not. The Python implementation already rejected it.
 - A binary of an earlier version given the new bundle skips the new sections and answers as before (no `units`). The new binary given an earlier bundle omits `units`.
 
+### Added after the release (2026-12-05; the release files are unchanged)
+
+- **The npm package `zeiban` (`0.6.1`).** It holds the same `zeiban.wasm` as the release (sha256 `7a56eb55…`) and the wrapper `js/zeiban.mjs`. New in the wrapper: `open(dir)`, which reads a bundle folder, and `npx zeiban <bundle folder>` (without a `zeiban.wasm` argument it uses the one next to the wrapper). The earlier calls (`node js/zeiban.mjs zeiban.wasm bundle`, `load(wasm, manifest, bundle)`) work as before. The bundle (80 MB) is not in the package.
+- **Checked on ARM64.** On Linux ARM64 and macOS ARM64 (GitHub-hosted runners) the native binary builds, passes its tests and runs, and `zeiban.wasm` runs. It is slow there because no dedicated kernels exist yet (about `0.9 s` median per item for the native binary; AVX2 on x86-64 takes `0.10 s` on the same inputs). Numbers are in [README.en.md](README.en.md#by-machine-and-runtime-same-inputs); the scripts are `bench/` and `.github/workflows/arm64.yml`.
+- **Corrected how the README states WebAssembly speed.** The "5 items, `256.9 ms/item` on average" figure came from five short texts. Measured again on the same inputs as the native binary (64 items, median 78 tokens), the median is `0.60 s` per item on x86-64, about 6 times the AVX2 time.
+
 ### What did not help
 
 - **A linear term on the reader's query vectors in the first-response confidence** (an attempt to give more items a confidence high enough to accept as is): either the 256-dim vector of the same level or the five levels concatenated (1,280 dims), six settings in all (two forms × three ridge strengths), measured out-of-fold on development items. Accuracy among high-confidence items rises (`0.911 → 0.926` on post-training rulings), but the share of post-training rulings at `>= 0.9` does not (`0.218 → 0.214`), and every setting that does raise the share lowers the accuracy of some section by 0.05 or more. No setting met all the lines set before measuring, so it was not adopted.
