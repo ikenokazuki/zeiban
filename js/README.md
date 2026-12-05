@@ -2,7 +2,7 @@
 
 Predicts the 10-digit US HTS code for a product text. It runs on the CPU inside your own process: no GPU, no API calls, and the product text is not sent anywhere.
 
-This package is the WebAssembly build of [zeiban](https://github.com/ikenokazuki/zeiban): `zeiban.wasm` (0.6 MB) and a small wrapper with no dependencies. It runs in Node 18+, Bun, Deno and browsers.
+This package is the WebAssembly build of [zeiban](https://github.com/ikenokazuki/zeiban): `zeiban.wasm` (0.6 MB), the model data (`zeiban.bin`, 80 MB, and `zeiban.json`) and a small wrapper with no dependencies. It runs in Node 18+, Bun, Deno and browsers.
 
 ## Install
 
@@ -10,25 +10,19 @@ This package is the WebAssembly build of [zeiban](https://github.com/ikenokazuki
 npm install zeiban
 ```
 
-The model data (the "bundle", 80 MB) is not in the package. Download it once and check it:
-
-```sh
-mkdir bundle && cd bundle
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.6.1/zeiban.bin
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.6.1/zeiban.json
-echo "4998c1c7408b69c29f33c69f8d8eeb106fa2fc915703cb2064dd9e6778d51841  zeiban.bin" | sha256sum -c
-echo "8e361728f175e67dd02367b9536fae454b224ea1f00366f51a595922c2f944df  zeiban.json" | sha256sum -c
-```
+The download is about 62 MB, because the model data is included.
 
 ## Use
 
 ```js
 import { open } from 'zeiban';
 
-const z = await open('bundle');   // the folder with zeiban.bin and zeiban.json
+const z = await open();
 const r = z.classify({ name: 'Mens crew neck t-shirt', material: '100% cotton, knitted' });
 console.log(r.hsCode.code, r.sixDigitConfidence, r.units);   // 6109100012 ... [ 'doz.', 'kg' ]
 ```
+
+To use another bundle (for example one built for a newer HTS revision), pass its folder: `open('my-bundle')`.
 
 Where there is no file system (a browser, an edge runtime), pass the three files as `Uint8Array`s instead:
 
@@ -38,12 +32,12 @@ import { load } from 'zeiban';
 const z = await load(wasmBytes, manifestBytes, bundleBytes);   // zeiban.wasm, zeiban.json, zeiban.bin
 ```
 
-`zeiban.wasm` ships in the package (`zeiban/zeiban.wasm`).
+The three files ship in the package (`zeiban/zeiban.wasm`, `zeiban/zeiban.json`, `zeiban/zeiban.bin`).
 
 From the command line, one JSON object per line in, one per line out:
 
 ```sh
-echo '{"name": "Womens tote bag"}' | npx zeiban bundle
+echo '{"name": "Womens tote bag"}' | npx zeiban
 ```
 
 A line that cannot be answered (broken JSON, a wrong `prefix`) gets `{"error": "reason"}` and the next line is still answered.
