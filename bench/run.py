@@ -60,6 +60,7 @@ def main():
     for k in ('bin', 'bundle', 'wasm', 'mjs', 'wpy', 'out'):
         ap.add_argument(f'--{k}', type=Path, required=True)
     a = ap.parse_args()
+    a.out = a.out.resolve()                                    # wasmtime の置き場は、絶対パスでないと受け付けない
     a.out.mkdir(parents=True, exist_ok=True)
     rows = [native(a, 'native')]
     if rows[0]['path'] != 'portable':
