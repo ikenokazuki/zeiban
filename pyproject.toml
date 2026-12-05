@@ -10,6 +10,7 @@ name = "zeiban"
 description = "Small CPU-only model that predicts the 10-digit US HTS code from a product text"
 readme = "python/README.md"
 requires-python = ">=3.9"
+dependencies = ["zeiban-bundle>=0.6.1,<0.7"]
 license = { text = "Apache-2.0" }
 keywords = ["hts", "hs-code", "tariff", "customs", "classification"]
 classifiers = [

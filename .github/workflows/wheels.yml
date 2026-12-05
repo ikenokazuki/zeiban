@@ -1,6 +1,8 @@
 name: wheels
 
-# pip のパッケージ `zeiban` の wheel を、OS・CPU ごとに組んで確かめる（もとは `maturin generate-ci github` の形）。
+# pip のパッケージを組んで確かめる（もとは `maturin generate-ci github` の形）。
+#   zeiban:        実行ファイルを入れた wheel（OS・CPU ごと）と sdist
+#   zeiban-bundle: 一式（zeiban.bin・zeiban.json）だけを入れた wheel（1 つ）。リリースから取って、sha256 を確かめてから詰める
 # 手で回す。publish にチェックを入れたときだけ、PyPI に出す（PyPI の Trusted Publisher。トークンは置かない）。
 on:
   push:
@@ -86,9 +88,37 @@ jobs:
           name: wheels-sdist
           path: dist
 
-  # 組んだ wheel を、その OS・CPU の機械に入れて動かす（一式はリリースから取る）
+  bundle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Download the v0.6.1 bundle
+        run: |
+          cd python-bundle/zeiban_bundle
+          for f in zeiban.bin zeiban.json; do
+            curl -fsSL --retry 3 -o "$f" "https://github.com/ikenokazuki/zeiban/releases/download/v0.6.1/$f"
+          done
+          sha256sum -c <<'SUMS'
+          4998c1c7408b69c29f33c69f8d8eeb106fa2fc915703cb2064dd9e6778d51841  zeiban.bin
+          8e361728f175e67dd02367b9536fae454b224ea1f00366f51a595922c2f944df  zeiban.json
+          SUMS
+          cp ../../LICENSE ../../NOTICE .
+      - name: Build the data wheel
+        run: |
+          python -m pip install build
+          python -m build --wheel --outdir dist python-bundle
+          ls -l dist
+      - uses: actions/upload-artifact@v6
+        with:
+          name: bundle-wheel
+          path: dist
+
+  # 組んだ wheel を、その OS・CPU の機械に入れて動かす（一式は、一緒に入る zeiban-bundle のもの）
   test:
-    needs: [linux, windows, macos]
+    needs: [linux, windows, macos, bundle]
     runs-on: ${{ matrix.platform.runner }}
     strategy:
       fail-fast: false
@@ -113,28 +143,19 @@ jobs:
         with:
           name: ${{ matrix.platform.artifact }}
           path: dist
-      - name: Install the wheel
+      - uses: actions/download-artifact@v7
+        with:
+          name: bundle-wheel
+          path: dist
+      - name: Install the wheels
         shell: bash
         run: python -m pip install --no-index --find-links dist zeiban
-      - name: Download the v0.6.1 bundle
-        shell: bash
-        run: |
-          mkdir -p b
-          for f in zeiban.bin zeiban.json; do
-            curl -fsSL --retry 3 -o "b/$f" "https://github.com/ikenokazuki/zeiban/releases/download/v0.6.1/$f"
-          done
-          python - <<'PY'
-          import hashlib
-          want = {'zeiban.bin': '4998c1c7408b69c29f33c69f8d8eeb106fa2fc915703cb2064dd9e6778d51841', 'zeiban.json': '8e361728f175e67dd02367b9536fae454b224ea1f00366f51a595922c2f944df'}
-          for f, h in want.items():
-              assert hashlib.sha256(open('b/' + f, 'rb').read()).hexdigest() == h, f
-          PY
       - name: Smoke test
         shell: bash
-        run: python python/tests/smoke_test.py b
+        run: python python/tests/smoke_test.py
 
   musl-test:
-    needs: [linux]
+    needs: [linux, bundle]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
@@ -142,13 +163,12 @@ jobs:
         with:
           name: wheels-linux-x86_64-musllinux_1_2
           path: dist
+      - uses: actions/download-artifact@v7
+        with:
+          name: bundle-wheel
+          path: dist
       - name: Install and run on Alpine
-        run: |
-          mkdir -p b
-          for f in zeiban.bin zeiban.json; do
-            curl -fsSL --retry 3 -o "b/$f" "https://github.com/ikenokazuki/zeiban/releases/download/v0.6.1/$f"
-          done
-          docker run --rm -v "$PWD:/w" -w /w python:3.12-alpine sh -c "pip install -q --no-index --find-links dist zeiban && python python/tests/smoke_test.py b"
+        run: docker run --rm -v "$PWD:/w" -w /w python:3.12-alpine sh -c "pip install -q --no-index --find-links dist zeiban && python python/tests/smoke_test.py"
 
   publish:
     name: Publish to PyPI
@@ -164,5 +184,17 @@ jobs:
           pattern: wheels-*
           merge-multiple: true
           path: dist
-      - run: ls -l dist
-      - uses: pypa/gh-action-pypi-publish@release/v1
+      - uses: actions/download-artifact@v7
+        with:
+          name: bundle-wheel
+          path: dist-bundle
+      - run: ls -l dist dist-bundle
+      # 一式を先に出す（zeiban がこれに依存するので）
+      - name: Publish zeiban-bundle
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist-bundle
+      - name: Publish zeiban
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist

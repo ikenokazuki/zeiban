@@ -1,0 +1,27 @@
+# pip のパッケージ `zeiban-bundle`: zeiban の一式（zeiban.bin・zeiban.json）だけを入れた wheel。OS・CPU によらない。
+# `zeiban` がこれに依存するので、`pip install zeiban` で一緒に入る。2 つのファイルは git に入れず、組むときにリリースから取って置く（wheels.yml）。
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "zeiban-bundle"
+version = "0.6.1"
+description = "Model data (the bundle) for zeiban, a small CPU-only model that predicts the 10-digit US HTS code"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "Apache-2.0" }
+keywords = ["hts", "hs-code", "tariff", "customs", "classification"]
+classifiers = [
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Office/Business",
+]
+
+[project.urls]
+Homepage = "https://github.com/ikenokazuki/zeiban"
+Repository = "https://github.com/ikenokazuki/zeiban"
+
+[tool.hatch.build.targets.wheel]
+packages = ["zeiban_bundle"]
+artifacts = ["zeiban_bundle/zeiban.bin", "zeiban_bundle/zeiban.json", "zeiban_bundle/LICENSE", "zeiban_bundle/NOTICE"]
