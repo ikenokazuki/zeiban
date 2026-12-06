@@ -1,6 +1,8 @@
 // 読み手の 1 つの形: 6 層 / 24 層混合 2/4-bit（enc.kind = "g6" / "g24m"）を AVX2 int8 (vpmaddubsw, K=64) / portable int8 で推論する。
 // 行（トークン）を 2 つに分けて rayon::join で 2 スレッドに配る（注意は、鍵と値は全部の行、出力の行だけを分ける）。
 // ZEIBAN_FP32=1 で FP32 参照経路、ZEIBAN_PORTABLE=1 で portable int8 経路、既定で AVX2 int8 経路を実行する。
+#[cfg(target_arch = "aarch64")]
+use crate::enc::neon_on;
 use crate::enc::{avx_on, D};
 use crate::Bundle;
 use anyhow::{bail, Context, Result};
@@ -135,6 +137,11 @@ macro_rules! kernels {
             if avx_on() {
                 // SAFETY: avx_on は CPU に AVX2 と FMA があるときだけ真
                 return unsafe { avx::$f($($a),*) };
+            }
+            #[cfg(target_arch = "aarch64")]
+            if neon_on() {
+                // SAFETY: aarch64 では NEON はいつも在る
+                return unsafe { neon::$f($($a),*) };
             }
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
             // SAFETY: simd128 命令セット有効時のみコンパイルされる
@@ -925,6 +932,453 @@ mod wasm_simd {
                 s3 = f32x4_add(s3, f32x4_mul(v128_load(qj.add(12) as *const v128), v128_load(wp.add(12) as *const v128)));
             }
             *o = hsum_f32x4(f32x4_add(f32x4_add(s0, s1), f32x4_add(s2, s3)));
+        }
+    }
+}
+
+// aarch64 の NEON（128 ビット）。wasm_simd の写しで、形も足し算の順も同じ。命令だけを NEON に替えた。
+// 動的 int8 の内積は、重み（0〜15）と入力（-127〜127）の積を 16 ビットの枠に積み（vmlal_s8）、64 個の組ごとに 32 ビットへ広げる（vpaddlq_s16）。
+// 1 つの枠に積むのは組ごとに 4 個までで、15 × 127 × 4 = 7,620 なので 16 ビットに収まる。
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use super::{QuantX, EPS, HEADS, KGRP, P2, P2K, P4, P4K};
+    use core::arch::aarch64::*;
+
+    // 16 ビットの枠に積む数の上限（組の大きさを変えたら、ここで組み立てが止まる）
+    const _: () = assert!(15 * 127 * (KGRP / 16) <= i16::MAX as usize);
+
+    // (v0 + v2) + (v1 + v3)。wasm_simd と同じ順
+    #[inline]
+    unsafe fn hsum_f32x4(v: float32x4_t) -> f32 {
+        let s = vadd_f32(vget_low_f32(v), vget_high_f32(v));
+        vget_lane_f32::<0>(s) + vget_lane_f32::<1>(s)
+    }
+
+    // 4 本のそれぞれの合計を、1 本の 4 つの枠に並べる
+    #[inline]
+    unsafe fn hsum4_i32x4(a0: int32x4_t, a1: int32x4_t, a2: int32x4_t, a3: int32x4_t) -> int32x4_t {
+        vpaddq_s32(vpaddq_s32(a0, a1), vpaddq_s32(a2, a3))
+    }
+
+    #[inline]
+    unsafe fn dot_ptr(a: *const f32, b: *const f32, n: usize) -> f32 {
+        let (mut s0, mut s1) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
+        let mut j = 0usize;
+        while j + 8 <= n {
+            s0 = vaddq_f32(s0, vmulq_f32(vld1q_f32(a.add(j)), vld1q_f32(b.add(j))));
+            s1 = vaddq_f32(s1, vmulq_f32(vld1q_f32(a.add(j + 4)), vld1q_f32(b.add(j + 4))));
+            j += 8;
+        }
+        while j + 4 <= n {
+            s0 = vaddq_f32(s0, vmulq_f32(vld1q_f32(a.add(j)), vld1q_f32(b.add(j))));
+            j += 4;
+        }
+        let mut sum = hsum_f32x4(vaddq_f32(s0, s1));
+        while j < n {
+            sum += *a.add(j) * *b.add(j);
+            j += 1;
+        }
+        sum
+    }
+
+    // 4 つの値を、目盛りで割って丸め（偶数丸め）、-127〜127 に収めた整数にする
+    #[inline]
+    unsafe fn quant4(p: *const f32, vinv: float32x4_t) -> int32x4_t {
+        vcvtq_s32_f32(vminq_f32(vdupq_n_f32(127.0), vmaxq_f32(vdupq_n_f32(-127.0), vrndnq_f32(vmulq_f32(vld1q_f32(p), vinv)))))
+    }
+
+    pub unsafe fn quantize_x_k64(x: &[f32], n: usize, inp: usize) -> QuantX {
+        assert!(x.len() == n * inp && inp % KGRP == 0);
+        let groups = inp / KGRP;
+        let mut q = vec![0i8; n * inp];
+        let mut scale = vec![0f32; n * groups];
+        let mut sum = vec![0i32; n * groups];
+        let xp = x.as_ptr();
+        let qp = q.as_mut_ptr();
+        for r in 0..n {
+            for g in 0..groups {
+                let src = xp.add(r * inp + g * KGRP);
+                let dst = qp.add(r * inp + g * KGRP);
+                let mut mx0 = vdupq_n_f32(0.0);
+                let mut mx1 = vdupq_n_f32(0.0);
+                for j in (0..KGRP).step_by(8) {
+                    mx0 = vmaxq_f32(mx0, vabsq_f32(vld1q_f32(src.add(j))));
+                    mx1 = vmaxq_f32(mx1, vabsq_f32(vld1q_f32(src.add(j + 4))));
+                }
+                let amax = vmaxvq_f32(vmaxq_f32(mx0, mx1));
+                let sc = (amax / 127.0).max(1e-12);
+                let vinv = vdupq_n_f32(1.0 / sc);
+                let mut acc_i = vdupq_n_s32(0);
+                for c in (0..KGRP).step_by(16) {
+                    let (q0, q1, q2, q3) = (quant4(src.add(c), vinv), quant4(src.add(c + 4), vinv), quant4(src.add(c + 8), vinv), quant4(src.add(c + 12), vinv));
+                    acc_i = vaddq_s32(acc_i, vaddq_s32(vaddq_s32(q0, q1), vaddq_s32(q2, q3)));
+                    let p01 = vcombine_s16(vqmovn_s32(q0), vqmovn_s32(q1));
+                    let p23 = vcombine_s16(vqmovn_s32(q2), vqmovn_s32(q3));
+                    vst1q_s8(dst.add(c), vcombine_s8(vqmovn_s16(p01), vqmovn_s16(p23)));
+                }
+                scale[r * groups + g] = sc;
+                sum[r * groups + g] = vaddvq_s32(acc_i);
+            }
+        }
+        QuantX { n, inp, groups, q, scale, sum }
+    }
+
+    // 16 バイトぶんの「重み（0〜15）× 入力（int8）」を、16 ビットの枠 2 本（前半・後半）に積む
+    #[inline]
+    unsafe fn acc16(acc: &mut [int16x8_t; 2], u: int8x16_t, x: int8x16_t) {
+        acc[0] = vmlal_s8(acc[0], vget_low_s8(u), vget_low_s8(x));
+        acc[1] = vmlal_high_s8(acc[1], u, x);
+    }
+
+    // 16 ビットの枠 2 本を、32 ビットの 4 つの枠にまとめる
+    #[inline]
+    unsafe fn widen(acc: &[int16x8_t; 2]) -> int32x4_t {
+        vaddq_s32(vpaddlq_s16(acc[0]), vpaddlq_s16(acc[1]))
+    }
+
+    #[inline]
+    unsafe fn dot_u8_k64_c4<const MULT: i32, const OFF: i32>(
+        u_buf: *const u8,
+        x: &QuantX,
+        r0: usize,
+        r1: usize,
+        s4: *const f32,
+        yp: *mut f32,
+        rows: usize,
+        c: usize,
+    ) {
+        let (inp, groups) = (x.inp, x.groups);
+        let xp = x.q.as_ptr();
+        let scp = x.scale.as_ptr();
+        let smp = x.sum.as_ptr();
+        let sv = vld1q_f32(s4);
+
+        let mut r = r0;
+        while r + 2 <= r1 {
+            let mut f0 = vdupq_n_f32(0.0);
+            let mut f1 = vdupq_n_f32(0.0);
+            for g in 0..groups {
+                let x0p = xp.add(r * inp + g * KGRP);
+                let x1p = xp.add((r + 1) * inp + g * KGRP);
+                let mut d0 = [[vdupq_n_s16(0); 2]; 4];
+                let mut d1 = [[vdupq_n_s16(0); 2]; 4];
+                for s in (0..KGRP).step_by(16) {
+                    let x0v = vld1q_s8(x0p.add(s));
+                    let x1v = vld1q_s8(x1p.add(s));
+                    for k in 0..4 {
+                        // 重みは 0〜15 なので、符号つきの 8 ビットとして読んでも同じ値
+                        let uv = vreinterpretq_s8_u8(vld1q_u8(u_buf.add(k * inp + g * KGRP + s)));
+                        acc16(&mut d0[k], uv, x0v);
+                        acc16(&mut d1[k], uv, x1v);
+                    }
+                }
+                let dots0 = hsum4_i32x4(widen(&d0[0]), widen(&d0[1]), widen(&d0[2]), widen(&d0[3]));
+                let dots1 = hsum4_i32x4(widen(&d1[0]), widen(&d1[1]), widen(&d1[2]), widen(&d1[3]));
+                let (dots0_m, dots1_m) = if MULT == 2 { (vshlq_n_s32::<1>(dots0), vshlq_n_s32::<1>(dots1)) } else { (dots0, dots1) };
+                let gi0 = r * groups + g;
+                let gi1 = (r + 1) * groups + g;
+                let adj0 = vsubq_s32(dots0_m, vdupq_n_s32(OFF * *smp.add(gi0)));
+                let adj1 = vsubq_s32(dots1_m, vdupq_n_s32(OFF * *smp.add(gi1)));
+                f0 = vaddq_f32(f0, vmulq_f32(vcvtq_f32_s32(adj0), vdupq_n_f32(*scp.add(gi0))));
+                f1 = vaddq_f32(f1, vmulq_f32(vcvtq_f32_s32(adj1), vdupq_n_f32(*scp.add(gi1))));
+            }
+            let y0 = yp.add(r * rows + c);
+            let y1 = yp.add((r + 1) * rows + c);
+            vst1q_f32(y0, vaddq_f32(vld1q_f32(y0), vmulq_f32(f0, sv)));
+            vst1q_f32(y1, vaddq_f32(vld1q_f32(y1), vmulq_f32(f1, sv)));
+            r += 2;
+        }
+        while r < r1 {
+            let mut f0 = vdupq_n_f32(0.0);
+            for g in 0..groups {
+                let x0p = xp.add(r * inp + g * KGRP);
+                let mut d0 = [[vdupq_n_s16(0); 2]; 4];
+                for s in (0..KGRP).step_by(16) {
+                    let x0v = vld1q_s8(x0p.add(s));
+                    for k in 0..4 {
+                        acc16(&mut d0[k], vreinterpretq_s8_u8(vld1q_u8(u_buf.add(k * inp + g * KGRP + s))), x0v);
+                    }
+                }
+                let dots0 = hsum4_i32x4(widen(&d0[0]), widen(&d0[1]), widen(&d0[2]), widen(&d0[3]));
+                let dots0_m = if MULT == 2 { vshlq_n_s32::<1>(dots0) } else { dots0 };
+                let gi0 = r * groups + g;
+                let adj0 = vsubq_s32(dots0_m, vdupq_n_s32(OFF * *smp.add(gi0)));
+                f0 = vaddq_f32(f0, vmulq_f32(vcvtq_f32_s32(adj0), vdupq_n_f32(*scp.add(gi0))));
+            }
+            let y0 = yp.add(r * rows + c);
+            vst1q_f32(y0, vaddq_f32(vld1q_f32(y0), vmulq_f32(f0, sv)));
+            r += 1;
+        }
+    }
+
+    pub unsafe fn linear2_q8(p: &P2K, x: &QuantX, y: &mut [f32]) {
+        const TILE_M: usize = 48;
+        let (n, inp, out) = (x.n, p.inp, p.out);
+        assert!(inp == x.inp && y.len() == n * out && out % 4 == 0 && inp % 128 == 0);
+        let blocks128 = inp / 128;
+        let row_bytes = blocks128 * 32;
+        let mask3 = vdupq_n_u8(0x03);
+        let wp = p.p.as_ptr();
+        let yp = y.as_mut_ptr();
+        let mut u_buf = vec![0u8; 4 * inp];
+        let ubp = u_buf.as_mut_ptr();
+
+        let mut c = 0usize;
+        while c + 4 <= out {
+            for k in 0..4 {
+                let wr = wp.add((c + k) * row_bytes);
+                let dst_r = ubp.add(k * inp);
+                for b in 0..blocks128 {
+                    let rp = wr.add(b * 32);
+                    let r0 = vld1q_u8(rp);
+                    let r1 = vld1q_u8(rp.add(16));
+                    let db = dst_r.add(b * 128);
+                    vst1q_u8(db, vandq_u8(r0, mask3));
+                    vst1q_u8(db.add(16), vandq_u8(r1, mask3));
+                    vst1q_u8(db.add(32), vandq_u8(vshrq_n_u8::<2>(r0), mask3));
+                    vst1q_u8(db.add(48), vandq_u8(vshrq_n_u8::<2>(r1), mask3));
+                    vst1q_u8(db.add(64), vandq_u8(vshrq_n_u8::<4>(r0), mask3));
+                    vst1q_u8(db.add(80), vandq_u8(vshrq_n_u8::<4>(r1), mask3));
+                    vst1q_u8(db.add(96), vshrq_n_u8::<6>(r0));
+                    vst1q_u8(db.add(112), vshrq_n_u8::<6>(r1));
+                }
+            }
+            for r0 in (0..n).step_by(TILE_M) {
+                let r1 = (r0 + TILE_M).min(n);
+                dot_u8_k64_c4::<2, 3>(ubp, x, r0, r1, p.s.as_ptr().add(c), yp, out, c);
+            }
+            c += 4;
+        }
+    }
+
+    pub unsafe fn linear4_q8(p: &P4K, rows: usize, x: &QuantX, y: &mut [f32]) {
+        const TILE_M: usize = 48;
+        let (n, inp, groups) = (x.n, p.inp, x.groups);
+        assert!(inp == x.inp && rows <= p.out && y.len() == n * rows && rows % 4 == 0 && inp % 64 == 0);
+        let row_bytes = inp / 2;
+        let maskf = vdupq_n_u8(0x0f);
+        let wp = p.p.as_ptr();
+        let yp = y.as_mut_ptr();
+        let mut u_buf = vec![0u8; 4 * inp];
+        let ubp = u_buf.as_mut_ptr();
+
+        let mut c = 0usize;
+        while c + 4 <= rows {
+            for k in 0..4 {
+                let wr = wp.add((c + k) * row_bytes);
+                let dst_r = ubp.add(k * inp);
+                for g in 0..groups {
+                    let rp = wr.add(g * 32);
+                    let r0 = vld1q_u8(rp);
+                    let r1 = vld1q_u8(rp.add(16));
+                    let dg = dst_r.add(g * KGRP);
+                    vst1q_u8(dg, vandq_u8(r0, maskf));
+                    vst1q_u8(dg.add(16), vandq_u8(r1, maskf));
+                    vst1q_u8(dg.add(32), vshrq_n_u8::<4>(r0));
+                    vst1q_u8(dg.add(48), vshrq_n_u8::<4>(r1));
+                }
+            }
+            for r0 in (0..n).step_by(TILE_M) {
+                let r1 = (r0 + TILE_M).min(n);
+                dot_u8_k64_c4::<1, 8>(ubp, x, r0, r1, p.s.as_ptr().add(c), yp, rows, c);
+            }
+            c += 4;
+        }
+    }
+
+    #[inline]
+    unsafe fn kern2(wf: &[f32], x0: *const f32, x1: *const f32, inp: usize, s: *const f32, y0: *mut f32, y1: *mut f32) {
+        let z = vdupq_n_f32(0.0);
+        let (mut a0, mut a1) = ([z; 4], [z; 4]);
+        let wfp = wf.as_ptr();
+        for l in 0..inp {
+            let wp = wfp.add(l * 16);
+            let w = [vld1q_f32(wp), vld1q_f32(wp.add(4)), vld1q_f32(wp.add(8)), vld1q_f32(wp.add(12))];
+            let xv0 = vdupq_n_f32(*x0.add(l));
+            let xv1 = vdupq_n_f32(*x1.add(l));
+            for t in 0..4 {
+                a0[t] = vaddq_f32(a0[t], vmulq_f32(xv0, w[t]));
+                a1[t] = vaddq_f32(a1[t], vmulq_f32(xv1, w[t]));
+            }
+        }
+        for (yp, a) in [(y0, a0), (y1, a1)] {
+            for t in 0..4 {
+                vst1q_f32(yp.add(t * 4), vaddq_f32(vld1q_f32(yp.add(t * 4)), vmulq_f32(a[t], vld1q_f32(s.add(t * 4)))));
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn kern1(wf: &[f32], x: *const f32, inp: usize, s: *const f32, y: *mut f32) {
+        let mut a = [vdupq_n_f32(0.0); 4];
+        let wfp = wf.as_ptr();
+        for l in 0..inp {
+            let wp = wfp.add(l * 16);
+            let xv = vdupq_n_f32(*x.add(l));
+            for t in 0..4 {
+                a[t] = vaddq_f32(a[t], vmulq_f32(xv, vld1q_f32(wp.add(t * 4))));
+            }
+        }
+        for t in 0..4 {
+            vst1q_f32(y.add(t * 4), vaddq_f32(vld1q_f32(y.add(t * 4)), vmulq_f32(a[t], vld1q_f32(s.add(t * 4)))));
+        }
+    }
+
+    unsafe fn linear_blocked<const BPC: usize>(raw: &[u8], scales: &[f32], blocks: usize, inp: usize, x: &[f32], n: usize, y: &mut [f32], unpack: fn(&[u8]) -> [f32; 16]) {
+        const MC: usize = 48;
+        let out = blocks * 16;
+        assert!(x.len() == n * inp && y.len() == n * out);
+        let mut wf = vec![0f32; inp * 16];
+        let xp = x.as_ptr();
+        let yp = y.as_mut_ptr();
+        for r0 in (0..n).step_by(MC) {
+            let r1 = (r0 + MC).min(n);
+            for (b, w) in raw.chunks_exact(inp * BPC).enumerate() {
+                for (dst, wl) in wf.chunks_exact_mut(16).zip(w.chunks_exact(BPC)) {
+                    dst.copy_from_slice(&unpack(wl));
+                }
+                let s = scales.as_ptr().add(b * 16);
+                let mut r = r0;
+                while r + 2 <= r1 {
+                    kern2(&wf, xp.add(r * inp), xp.add((r + 1) * inp), inp, s, yp.add(r * out + b * 16), yp.add((r + 1) * out + b * 16));
+                    r += 2;
+                }
+                while r < r1 {
+                    kern1(&wf, xp.add(r * inp), inp, s, yp.add(r * out + b * 16));
+                    r += 1;
+                }
+            }
+        }
+    }
+
+    pub unsafe fn linear4(p: &P4, x: &[f32], n: usize, y: &mut [f32]) {
+        linear_blocked::<8>(p.p, p.s, p.blocks, p.inp, x, n, y, super::portable::w16);
+    }
+
+    pub unsafe fn linear2(p: &P2, x: &[f32], n: usize, y: &mut [f32]) {
+        linear_blocked::<4>(p.p, p.s, p.blocks, p.inp, x, n, y, super::portable::w16_p2);
+    }
+
+    pub unsafe fn linear2_k_fp32(p: &P2K, x: &[f32], n: usize, y: &mut [f32]) {
+        super::portable::linear2_k_fp32(p, x, n, y);
+    }
+
+    pub unsafe fn linear4_k_fp32(p: &P4K, rows: usize, x: &[f32], n: usize, y: &mut [f32]) {
+        super::portable::linear4_k_fp32(p, rows, x, n, y);
+    }
+
+    pub unsafe fn rms(x: &[f32], w: &[f32], dim: usize, out: &mut [f32]) {
+        assert!(x.len() == out.len() && x.len() % dim == 0 && (w.is_empty() || w.len() == dim));
+        for (r, y) in x.chunks_exact(dim).zip(out.chunks_exact_mut(dim)) {
+            let rp = r.as_ptr();
+            let yp = y.as_mut_ptr();
+            let sc = 1.0 / (dot_ptr(rp, rp, dim) / dim as f32 + EPS).sqrt();
+            let vsc = vdupq_n_f32(sc);
+            let mut j = 0usize;
+            if w.is_empty() {
+                while j + 4 <= dim {
+                    vst1q_f32(yp.add(j), vmulq_f32(vld1q_f32(rp.add(j)), vsc));
+                    j += 4;
+                }
+            } else {
+                let wp = w.as_ptr();
+                while j + 4 <= dim {
+                    vst1q_f32(yp.add(j), vmulq_f32(vmulq_f32(vld1q_f32(rp.add(j)), vsc), vld1q_f32(wp.add(j))));
+                    j += 4;
+                }
+            }
+            while j < dim {
+                *yp.add(j) = *rp.add(j) * sc * if w.is_empty() { 1.0 } else { w[j] };
+                j += 1;
+            }
+        }
+    }
+
+    // e^x（avx の exp256 と同じ式・同じ順。積和は 1 命令で行う）
+    #[inline]
+    unsafe fn exp4(x: float32x4_t) -> float32x4_t {
+        let x = vminq_f32(vmaxq_f32(x, vdupq_n_f32(-87.3)), vdupq_n_f32(88.3));
+        let fx = vrndnq_f32(vmulq_f32(x, vdupq_n_f32(1.442_695_f32)));
+        let r = vfmsq_f32(x, fx, vdupq_n_f32(0.693_359_4));
+        let r = vfmsq_f32(r, fx, vdupq_n_f32(-2.121_944_4e-4));
+        let z = vmulq_f32(r, r);
+        let mut y = vdupq_n_f32(1.987_569_1e-4);
+        for c in [1.398_199_9e-3f32, 8.333_452e-3, 4.166_579_6e-2, 1.666_666_5e-1, 5.000_000_1e-1] {
+            y = vfmaq_f32(vdupq_n_f32(c), y, r);
+        }
+        y = vaddq_f32(vfmaq_f32(r, y, z), vdupq_n_f32(1.0));
+        let e = vshlq_n_s32::<23>(vaddq_s32(vcvtq_s32_f32(fx), vdupq_n_s32(0x7f)));
+        vmulq_f32(y, vreinterpretq_f32_s32(e))
+    }
+
+    // GELU（tanh の近似）× b。avx の gelu_mul と同じ式: tanh(u) = 1 − 2 / (e^(2u) + 1)
+    pub unsafe fn gelu_mul(a: &[f32], b: &[f32], out: &mut [f32]) {
+        assert!(a.len() == b.len() && a.len() == out.len());
+        let n4 = a.len() / 4 * 4;
+        let (one, two) = (vdupq_n_f32(1.0), vdupq_n_f32(2.0));
+        for j in (0..n4).step_by(4) {
+            let x = vld1q_f32(a.as_ptr().add(j));
+            let u = vmulq_f32(vdupq_n_f32(0.797_884_6), vfmaq_f32(x, vmulq_f32(vdupq_n_f32(0.044_715), vmulq_f32(x, x)), x));
+            let t = vsubq_f32(one, vdivq_f32(two, vaddq_f32(exp4(vmulq_f32(two, u)), one)));
+            let g = vmulq_f32(vmulq_f32(vdupq_n_f32(0.5), x), vaddq_f32(one, t));
+            vst1q_f32(out.as_mut_ptr().add(j), vmulq_f32(g, vld1q_f32(b.as_ptr().add(j))));
+        }
+        for j in n4..a.len() {
+            out[j] = super::portable::gelu(a[j]) * b[j];
+        }
+    }
+
+    pub unsafe fn attend(q: &[f32], k: &[f32], v: &[f32], n: usize, hd: usize, kv: usize, from: usize, out: &mut [f32]) {
+        let mut buf = vec![0f32; n];
+        for (r, o) in out.chunks_exact_mut(HEADS * hd).enumerate() {
+            let i = from + r;
+            for h in 0..HEADS {
+                let g = h / (HEADS / kv);
+                let (kh, vh) = (k.as_ptr().add(g * n * hd), v.as_ptr().add(g * n * hd));
+                let qi = q.as_ptr().add((h * n + i) * hd);
+                let mut max = f32::NEG_INFINITY;
+                for j in 0..n {
+                    let s = dot_ptr(qi, kh.add(j * hd), hd);
+                    buf[j] = s;
+                    max = max.max(s);
+                }
+                let mut sum = 0f32;
+                for sj in buf.iter_mut() {
+                    *sj = (*sj - max).exp();
+                    sum += *sj;
+                }
+                let isum = 1.0 / sum;
+                let acc = o.as_mut_ptr().add(h * hd);
+                o[h * hd..][..hd].fill(0.0);
+                for j in 0..n {
+                    let p = buf[j] * isum;
+                    if p > 0.0 {
+                        let pv = vdupq_n_f32(p);
+                        let vrow = vh.add(j * hd);
+                        for c in (0..hd).step_by(4) {
+                            vst1q_f32(acc.add(c), vaddq_f32(vld1q_f32(acc.add(c)), vmulq_f32(pv, vld1q_f32(vrow.add(c)))));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub unsafe fn dots4(q: &[f32], node: &[u8], out: &mut [f32]) {
+        let d = q.len();
+        assert!(d % 16 == 0 && node.len() == out.len() * d / 2);
+        let qp = q.as_ptr();
+        for (r, o) in node.chunks_exact(d / 2).zip(out) {
+            let mut s = [vdupq_n_f32(0.0); 4];
+            for j in (0..d).step_by(16) {
+                let w = super::portable::w16(&r[j / 2..]);
+                let wp = w.as_ptr();
+                let qj = qp.add(j);
+                for t in 0..4 {
+                    s[t] = vaddq_f32(s[t], vmulq_f32(vld1q_f32(qj.add(t * 4)), vld1q_f32(wp.add(t * 4))));
+                }
+            }
+            *o = hsum_f32x4(vaddq_f32(vaddq_f32(s[0], s[1]), vaddq_f32(s[2], s[3])));
         }
     }
 }
@@ -1734,9 +2188,14 @@ impl Engine {
     }
 }
 
-#[cfg(all(test, target_arch = "x86_64"))]
+// 手で書いた命令の経路（x86-64 の avx・aarch64 の neon）を、portable と突き合わせる
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod tests {
     use super::*;
+    #[cfg(target_arch = "x86_64")]
+    use avx as simd;
+    #[cfg(target_arch = "aarch64")]
+    use neon as simd;
 
     #[test]
     fn test_quantize_and_q8_k64_exact() {
@@ -1748,7 +2207,7 @@ mod tests {
             *v = ((i % 97) as f32 - 48.0) * 0.03;
         }
         let qp = portable::quantize_x_k64(&x, n, inp);
-        let qa = unsafe { avx::quantize_x_k64(&x, n, inp) };
+        let qa = unsafe { simd::quantize_x_k64(&x, n, inp) };
         assert_eq!(qp.q, qa.q);
         assert_eq!(qp.sum, qa.sum);
         for (a, b) in qp.scale.iter().zip(&qa.scale) {
@@ -1760,7 +2219,7 @@ mod tests {
         let p2 = P2K { out, inp, p: Box::leak(w2.into_boxed_slice()), s: Box::leak(s.clone().into_boxed_slice()) };
         let (mut y2p, mut y2a) = (vec![0f32; n * out], vec![0f32; n * out]);
         portable::linear2_q8(&p2, &qp, &mut y2p);
-        unsafe { avx::linear2_q8(&p2, &qa, &mut y2a) };
+        unsafe { simd::linear2_q8(&p2, &qa, &mut y2a) };
         let d2 = y2p.iter().zip(&y2a).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
         assert!(d2 < 1e-4, "P2K max diff = {d2}");
 
@@ -1768,7 +2227,7 @@ mod tests {
         let p4 = P4K { out, inp, p: Box::leak(w4.into_boxed_slice()), s: Box::leak(s.into_boxed_slice()) };
         let (mut y4p, mut y4a) = (vec![0f32; n * out], vec![0f32; n * out]);
         portable::linear4_q8(&p4, out, &qp, &mut y4p);
-        unsafe { avx::linear4_q8(&p4, out, &qa, &mut y4a) };
+        unsafe { simd::linear4_q8(&p4, out, &qa, &mut y4a) };
         let d4 = y4p.iter().zip(&y4a).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
         assert!(d4 < 1e-4, "P4K max diff = {d4}");
 
@@ -1780,7 +2239,7 @@ mod tests {
             *v = if i % 13 == 0 { 12.7 } else if i % 13 == 1 { -12.7 } else { ((i % 255) as f32 - 127.0) * 0.08 };
         }
         let qbp = portable::quantize_x_k64(&xb, n2, inp2);
-        let qba = unsafe { avx::quantize_x_k64(&xb, n2, inp2) };
+        let qba = unsafe { simd::quantize_x_k64(&xb, n2, inp2) };
         assert_eq!(qbp.q, qba.q);
         assert_eq!(qbp.sum, qba.sum);
         let sb: Vec<f32> = (0..out2).map(|c| 0.02 + (c % 5) as f32 * 0.01).collect();
@@ -1788,7 +2247,7 @@ mod tests {
         let pb2 = P2K { out: out2, inp: inp2, p: Box::leak(wb2.into_boxed_slice()), s: Box::leak(sb.clone().into_boxed_slice()) };
         let (mut y2bp, mut y2ba) = (vec![0f32; n2 * out2], vec![0f32; n2 * out2]);
         portable::linear2_q8(&pb2, &qbp, &mut y2bp);
-        unsafe { avx::linear2_q8(&pb2, &qba, &mut y2ba) };
+        unsafe { simd::linear2_q8(&pb2, &qba, &mut y2ba) };
         let d2b = y2bp.iter().zip(&y2ba).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
         assert!(d2b < 1e-3, "P2K 2048 max diff = {d2b}");
 
@@ -1796,8 +2255,97 @@ mod tests {
         let pb4 = P4K { out: out2, inp: inp2, p: Box::leak(wb4.into_boxed_slice()), s: Box::leak(sb.into_boxed_slice()) };
         let (mut y4bp, mut y4ba) = (vec![0f32; n2 * out2], vec![0f32; n2 * out2]);
         portable::linear4_q8(&pb4, out2, &qbp, &mut y4bp);
-        unsafe { avx::linear4_q8(&pb4, out2, &qba, &mut y4ba) };
+        unsafe { simd::linear4_q8(&pb4, out2, &qba, &mut y4ba) };
         let d4b = y4bp.iter().zip(&y4ba).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
         assert!(d4b < 1e-3, "P4K 2048 max diff = {d4b}");
+    }
+
+    fn close(a: &[f32], b: &[f32], what: &str) {
+        let top = a.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let d = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        assert!(a.len() == b.len() && top > 0.0 && d <= 1e-4 * (1.0 + top), "{what}: max diff = {d}（値の大きさ {top}）");
+    }
+
+    // 線形（fp32 のまま掛ける 4-bit・2-bit）・正規化・注意・節との内積
+    #[test]
+    fn test_simd_matches_portable() {
+        let (n, inp, out) = (5usize, 512usize, 64usize);
+        let x: Vec<f32> = (0..n * inp).map(|i| ((i * 31 % 101) as f32 - 50.0) * 0.02).collect();
+        let s: &'static [f32] = Box::leak((0..out).map(|c| 0.01 + (c % 7) as f32 * 0.005).collect::<Vec<f32>>().into_boxed_slice());
+        let bytes = |len: usize, mul: usize| -> &'static [u8] { Box::leak((0..len).map(|i| ((i * mul + 11) & 0xff) as u8).collect::<Vec<u8>>().into_boxed_slice()) };
+
+        let p4 = P4 { inp, blocks: out / 16, p: bytes(out / 16 * inp * 8, 37), s };
+        let (mut ya, mut yb) = (vec![0f32; n * out], vec![0f32; n * out]);
+        portable::linear4(&p4, &x, n, &mut ya);
+        unsafe { simd::linear4(&p4, &x, n, &mut yb) };
+        close(&ya, &yb, "linear4");
+
+        let p2 = P2 { inp, blocks: out / 16, p: bytes(out / 16 * inp * 4, 73), s };
+        let (mut ya, mut yb) = (vec![0f32; n * out], vec![0f32; n * out]);
+        portable::linear2(&p2, &x, n, &mut ya);
+        unsafe { simd::linear2(&p2, &x, n, &mut yb) };
+        close(&ya, &yb, "linear2");
+
+        let w: Vec<f32> = (0..inp).map(|j| 0.5 + (j % 9) as f32 * 0.1).collect();
+        for wt in [&w[..], &[][..]] {
+            let (mut ya, mut yb) = (vec![0f32; n * inp], vec![0f32; n * inp]);
+            portable::rms(&x, wt, inp, &mut ya);
+            unsafe { simd::rms(&x, wt, inp, &mut yb) };
+            close(&ya, &yb, "rms");
+        }
+
+        // 注意: 問い [頭][行][hd]、鍵と値 [kv][行][hd]。出力の行は from から
+        let (rows, hd) = (7usize, 128usize);
+        for kv in [HEADS, 1] {
+            let q: Vec<f32> = (0..HEADS * rows * hd).map(|i| ((i * 17 % 61) as f32 - 30.0) * 0.01).collect();
+            let k: Vec<f32> = (0..kv * rows * hd).map(|i| ((i * 29 % 53) as f32 - 26.0) * 0.01).collect();
+            let v: Vec<f32> = (0..kv * rows * hd).map(|i| ((i * 13 % 47) as f32 - 23.0) * 0.02).collect();
+            for (from, take) in [(0usize, rows), (3, rows - 3)] {
+                let (mut oa, mut ob) = (vec![0f32; take * HEADS * hd], vec![0f32; take * HEADS * hd]);
+                portable::attend(&q, &k, &v, rows, hd, kv, from, &mut oa);
+                unsafe { simd::attend(&q, &k, &v, rows, hd, kv, from, &mut ob) };
+                close(&oa, &ob, "attend");
+            }
+        }
+
+        // GELU × b（長さは 4・8 の倍数でない。端の分も通す）
+        let ga: Vec<f32> = (0..1003).map(|i| (i as f32 - 500.0) * 0.02).collect();
+        let gb: Vec<f32> = (0..ga.len()).map(|i| 0.5 + (i % 7) as f32 * 0.25).collect();
+        let (mut oa, mut ob) = (vec![0f32; ga.len()], vec![0f32; ga.len()]);
+        portable::gelu_mul(&ga, &gb, &mut oa);
+        unsafe { simd::gelu_mul(&ga, &gb, &mut ob) };
+        close(&oa, &ob, "gelu_mul");
+
+        let d = 256usize;
+        let qv: Vec<f32> = (0..d).map(|i| ((i * 7 % 23) as f32 - 11.0) * 0.05).collect();
+        let node = bytes(9 * d / 2, 41);
+        let (mut oa, mut ob) = (vec![0f32; 9], vec![0f32; 9]);
+        portable::dots4(&qv, node, &mut oa);
+        unsafe { simd::dots4(&qv, node, &mut ob) };
+        close(&oa, &ob, "dots4");
+    }
+
+    // 動的 int8 の経路: 行の数が奇数（2 行ずつの残り）でも、量子化は portable と同じ値、線形は目盛りを掛ける順の差だけ
+    #[test]
+    fn test_q8_odd_rows() {
+        for n in [1usize, 2, 3, 49] {
+            let (inp, out) = (256usize, 16usize);
+            let x: Vec<f32> = (0..n * inp).map(|i| ((i * 19 % 211) as f32 - 105.0) * 0.011).collect();
+            let (qp, qs) = (portable::quantize_x_k64(&x, n, inp), unsafe { simd::quantize_x_k64(&x, n, inp) });
+            assert!(qp.q == qs.q && qp.sum == qs.sum, "quantize n = {n}");
+            let s: &'static [f32] = Box::leak((0..out).map(|c| 0.02 + (c % 5) as f32 * 0.01).collect::<Vec<f32>>().into_boxed_slice());
+            let w2: Vec<u8> = (0..out * (inp / 4)).map(|i| ((i * 97 + 31) & 0xff) as u8).collect();
+            let p2 = P2K { out, inp, p: Box::leak(w2.into_boxed_slice()), s };
+            let (mut ya, mut yb) = (vec![0f32; n * out], vec![0f32; n * out]);
+            portable::linear2_q8(&p2, &qp, &mut ya);
+            unsafe { simd::linear2_q8(&p2, &qs, &mut yb) };
+            close(&ya, &yb, "P2K");
+            let w4: Vec<u8> = (0..out * (inp / 2)).map(|i| ((i * 53 + 7) & 0xff) as u8).collect();
+            let p4 = P4K { out, inp, p: Box::leak(w4.into_boxed_slice()), s };
+            let (mut ya, mut yb) = (vec![0f32; n * out], vec![0f32; n * out]);
+            portable::linear4_q8(&p4, out, &qp, &mut ya);
+            unsafe { simd::linear4_q8(&p4, out, &qs, &mut yb) };
+            close(&ya, &yb, "P4K");
+        }
     }
 }
