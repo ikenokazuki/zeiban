@@ -937,11 +937,15 @@ mod wasm_simd {
 }
 
 // aarch64 の NEON（128 ビット）。wasm_simd の写しで、形も足し算の順も同じ。命令だけを NEON に替えた。
-// 動的 int8 の内積は、重み（0〜15）と入力（-127〜127）の積が 16 ビットに収まるので、8 ビットどうしを掛けて（vmull_s8）、隣どうしを足しながら 32 ビットに積む（vpadalq_s16）。
+// 動的 int8 の内積は、重み（0〜15）と入力（-127〜127）の積を 16 ビットの枠に積み（vmlal_s8）、64 個の組ごとに 32 ビットへ広げる（vpaddlq_s16）。
+// 1 つの枠に積むのは組ごとに 4 個までで、15 × 127 × 4 = 7,620 なので 16 ビットに収まる。
 #[cfg(target_arch = "aarch64")]
 mod neon {
     use super::{QuantX, EPS, HEADS, KGRP, P2, P2K, P4, P4K};
     use core::arch::aarch64::*;
+
+    // 16 ビットの枠に積む数の上限（組の大きさを変えたら、ここで組み立てが止まる）
+    const _: () = assert!(15 * 127 * (KGRP / 16) <= i16::MAX as usize);
 
     // (v0 + v2) + (v1 + v3)。wasm_simd と同じ順
     #[inline]
@@ -1019,10 +1023,17 @@ mod neon {
         QuantX { n, inp, groups, q, scale, sum }
     }
 
-    // 16 バイトぶんの「重み（0〜15）× 入力（int8）」を、32 ビットの 4 つの枠に積む
+    // 16 バイトぶんの「重み（0〜15）× 入力（int8）」を、16 ビットの枠 2 本（前半・後半）に積む
     #[inline]
-    unsafe fn acc16(acc: int32x4_t, u: int8x16_t, x: int8x16_t) -> int32x4_t {
-        vpadalq_s16(vpadalq_s16(acc, vmull_s8(vget_low_s8(u), vget_low_s8(x))), vmull_high_s8(u, x))
+    unsafe fn acc16(acc: &mut [int16x8_t; 2], u: int8x16_t, x: int8x16_t) {
+        acc[0] = vmlal_s8(acc[0], vget_low_s8(u), vget_low_s8(x));
+        acc[1] = vmlal_high_s8(acc[1], u, x);
+    }
+
+    // 16 ビットの枠 2 本を、32 ビットの 4 つの枠にまとめる
+    #[inline]
+    unsafe fn widen(acc: &[int16x8_t; 2]) -> int32x4_t {
+        vaddq_s32(vpaddlq_s16(acc[0]), vpaddlq_s16(acc[1]))
     }
 
     #[inline]
@@ -1049,20 +1060,20 @@ mod neon {
             for g in 0..groups {
                 let x0p = xp.add(r * inp + g * KGRP);
                 let x1p = xp.add((r + 1) * inp + g * KGRP);
-                let mut d0 = [vdupq_n_s32(0); 4];
-                let mut d1 = [vdupq_n_s32(0); 4];
+                let mut d0 = [[vdupq_n_s16(0); 2]; 4];
+                let mut d1 = [[vdupq_n_s16(0); 2]; 4];
                 for s in (0..KGRP).step_by(16) {
                     let x0v = vld1q_s8(x0p.add(s));
                     let x1v = vld1q_s8(x1p.add(s));
                     for k in 0..4 {
                         // 重みは 0〜15 なので、符号つきの 8 ビットとして読んでも同じ値
                         let uv = vreinterpretq_s8_u8(vld1q_u8(u_buf.add(k * inp + g * KGRP + s)));
-                        d0[k] = acc16(d0[k], uv, x0v);
-                        d1[k] = acc16(d1[k], uv, x1v);
+                        acc16(&mut d0[k], uv, x0v);
+                        acc16(&mut d1[k], uv, x1v);
                     }
                 }
-                let dots0 = hsum4_i32x4(d0[0], d0[1], d0[2], d0[3]);
-                let dots1 = hsum4_i32x4(d1[0], d1[1], d1[2], d1[3]);
+                let dots0 = hsum4_i32x4(widen(&d0[0]), widen(&d0[1]), widen(&d0[2]), widen(&d0[3]));
+                let dots1 = hsum4_i32x4(widen(&d1[0]), widen(&d1[1]), widen(&d1[2]), widen(&d1[3]));
                 let (dots0_m, dots1_m) = if MULT == 2 { (vshlq_n_s32::<1>(dots0), vshlq_n_s32::<1>(dots1)) } else { (dots0, dots1) };
                 let gi0 = r * groups + g;
                 let gi1 = (r + 1) * groups + g;
@@ -1081,14 +1092,14 @@ mod neon {
             let mut f0 = vdupq_n_f32(0.0);
             for g in 0..groups {
                 let x0p = xp.add(r * inp + g * KGRP);
-                let mut d0 = [vdupq_n_s32(0); 4];
+                let mut d0 = [[vdupq_n_s16(0); 2]; 4];
                 for s in (0..KGRP).step_by(16) {
                     let x0v = vld1q_s8(x0p.add(s));
                     for k in 0..4 {
-                        d0[k] = acc16(d0[k], vreinterpretq_s8_u8(vld1q_u8(u_buf.add(k * inp + g * KGRP + s))), x0v);
+                        acc16(&mut d0[k], vreinterpretq_s8_u8(vld1q_u8(u_buf.add(k * inp + g * KGRP + s))), x0v);
                     }
                 }
-                let dots0 = hsum4_i32x4(d0[0], d0[1], d0[2], d0[3]);
+                let dots0 = hsum4_i32x4(widen(&d0[0]), widen(&d0[1]), widen(&d0[2]), widen(&d0[3]));
                 let dots0_m = if MULT == 2 { vshlq_n_s32::<1>(dots0) } else { dots0 };
                 let gi0 = r * groups + g;
                 let adj0 = vsubq_s32(dots0_m, vdupq_n_s32(OFF * *smp.add(gi0)));
