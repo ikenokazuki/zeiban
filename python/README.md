@@ -35,7 +35,7 @@ The `zeiban` executable itself is installed too; it takes the bundle folder as i
 ## What to expect
 
 - **Input, response and questions**: see the [README](https://github.com/ikenokazuki/zeiban/blob/main/README.en.md), which also covers measured accuracy and the limits. The model proposes a code and, when it is unsure, a question with up to five options. The answers are a reference for classification: they are not legal advice and not a decision of a customs authority, and the duty rates are the basic columns of the tariff schedule (additional duties are not included).
-- **Speed**: on x86-64 with AVX2 the median was about 0.10 s per item (64 inputs with a median of 78 tokens, on a 4-CPU GitHub-hosted runner). On ARM64 (Linux, macOS) and on x86-64 without AVX2 it runs a plain Rust path at about 0.9 s per item.
+- **Speed**: on x86-64 with AVX2 the median was about 0.10 s per item (64 inputs with a median of 78 tokens, on a 4-CPU GitHub-hosted runner). On ARM64 (Linux, macOS) it uses NEON kernels at about 0.3 s per item. On x86-64 without AVX2 it runs a plain Rust path at about 0.9 s per item.
 - **Memory**: about 110 MB resident; the bundle is memory-mapped.
 
 ## License

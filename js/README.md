@@ -45,7 +45,7 @@ A line that cannot be answered (broken JSON, a wrong `prefix`) gets `{"error": "
 ## What to expect
 
 - **Input, response and questions**: the fields are the same as the native binary. See the [README](https://github.com/ikenokazuki/zeiban/blob/main/README.en.md), which also covers measured accuracy and the limits. The model proposes a code and, when it is unsure, a question with up to five options. The answers are a reference for classification: they are not legal advice and not a decision of a customs authority, and the duty rates are the basic columns of the tariff schedule (additional duties are not included).
-- **Speed**: WebAssembly runs on one thread. The median per item was about 0.6 s on x86-64 and 1.0–1.5 s on ARM64 (GitHub-hosted runners, Node 22, 64 inputs with a median of 78 tokens), against 0.10 s for the native binary on the same x86-64 machine and inputs. For throughput on x86-64 Linux, use the [native binary](https://github.com/ikenokazuki/zeiban/releases).
+- **Speed**: WebAssembly runs on one thread. The median per item was about 0.6 s on x86-64 and 1.0–1.5 s on ARM64 (GitHub-hosted runners, Node 22, 64 inputs with a median of 78 tokens), against 0.10 s (x86-64, AVX2) and about 0.3 s (ARM64, NEON) for the native binary on the same machines and inputs. For throughput, use the native binary: `pip install zeiban`, or the [releases](https://github.com/ikenokazuki/zeiban/releases).
 - **Memory**: the bundle is copied into WebAssembly memory. Peak resident memory in Node was about 230 MB.
 - **Same answers everywhere**: the module has no imports and gives the same response on every platform.
 

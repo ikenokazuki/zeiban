@@ -27,6 +27,19 @@ Earlier bundles (`v0.1.0`–`v0.6.0`) remain in the releases. The `v0.6.1` binar
 - The Python implementation (`py/zeiban.py`) also loads `v0.3.0` bundles (`8/8` agreement with the native binary) and `v0.2.x` bundles (`Zeiban('bundle', 'zeiban-encoder')`).
 - On Hugging Face, earlier versions are at revisions `v0.6.0`, `v0.5.1`, `v0.5.0`, `v0.4.0`, and `v0.2.1` (`v0.3.0` is on GitHub Releases only).
 
+## Unreleased
+
+What the next version will contain (the version number and the release files are decided at release time). **Answers and confidence on x86-64 are the same as v0.6.1.**
+
+- **The pip package `zeiban`.** Wheels with the native Rust binary (Linux x86-64 and ARM64 for glibc and musl, macOS Intel and Apple silicon, Windows x64) and a thin Python wrapper that keeps the binary running and sends it one request per call (`from zeiban import Zeiban`). Its only Python dependency is `zeiban-bundle`, which holds the bundle (no PyTorch, no NumPy). `Zeiban()` and `python -m zeiban` work without arguments.
+- **The bundle ships in the npm package.** `0.6.1` needed a separate download; now `npm install zeiban` is enough for `open()` and `npx zeiban` (about 62 MB to download). Passing a bundle folder still works.
+- **Dedicated ARM64 kernels (NEON).** On ARM64 the 24-layer reader (dynamic `int8` linear layers, fp32 linear layers, RMS norm, GELU, attention, node dot products) now uses NEON instructions. Against the plain Rust path, the median per item went from `894` to `283 ms` on Linux ARM64 and from `784` to `260 ms` on macOS ARM64 (the same 64 inputs, GitHub-hosted runners). Against AVX2 on x86-64, the top 10-digit answer and the 6-digit answer match on `63–64/64`. `ZEIBAN_PORTABLE=1` switches back to plain Rust. The kernel tests now run on ARM64 too and compare the fp32 linear layers, RMS norm, GELU, attention and node dot products with the plain Rust path.
+
+### What did not help
+
+- **A pip package that runs the WebAssembly build through wasmtime**: one wheel for every OS, but about 6 times the time of the native binary (AVX2) on the same inputs, and slower than the native binary on ARM64 as well (1.4–1.6 s against 0.9 s). The package ships the native binary instead.
+- **The ARM dot-product instruction (SDOT)**: its intrinsic is not available on stable Rust (1.91). The kernels use baseline NEON only, without inline assembly.
+
 ## v0.6.1
 
 2026-12-05. A usability update; answers and confidence unchanged.
