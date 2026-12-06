@@ -1294,8 +1294,38 @@ mod neon {
         }
     }
 
+    // e^x（avx の exp256 と同じ式・同じ順。積和は 1 命令で行う）
+    #[inline]
+    unsafe fn exp4(x: float32x4_t) -> float32x4_t {
+        let x = vminq_f32(vmaxq_f32(x, vdupq_n_f32(-87.3)), vdupq_n_f32(88.3));
+        let fx = vrndnq_f32(vmulq_f32(x, vdupq_n_f32(1.442_695_f32)));
+        let r = vfmsq_f32(x, fx, vdupq_n_f32(0.693_359_4));
+        let r = vfmsq_f32(r, fx, vdupq_n_f32(-2.121_944_4e-4));
+        let z = vmulq_f32(r, r);
+        let mut y = vdupq_n_f32(1.987_569_1e-4);
+        for c in [1.398_199_9e-3f32, 8.333_452e-3, 4.166_579_6e-2, 1.666_666_5e-1, 5.000_000_1e-1] {
+            y = vfmaq_f32(vdupq_n_f32(c), y, r);
+        }
+        y = vaddq_f32(vfmaq_f32(r, y, z), vdupq_n_f32(1.0));
+        let e = vshlq_n_s32::<23>(vaddq_s32(vcvtq_s32_f32(fx), vdupq_n_s32(0x7f)));
+        vmulq_f32(y, vreinterpretq_f32_s32(e))
+    }
+
+    // GELU（tanh の近似）× b。avx の gelu_mul と同じ式: tanh(u) = 1 − 2 / (e^(2u) + 1)
     pub unsafe fn gelu_mul(a: &[f32], b: &[f32], out: &mut [f32]) {
-        super::portable::gelu_mul(a, b, out);
+        assert!(a.len() == b.len() && a.len() == out.len());
+        let n4 = a.len() / 4 * 4;
+        let (one, two) = (vdupq_n_f32(1.0), vdupq_n_f32(2.0));
+        for j in (0..n4).step_by(4) {
+            let x = vld1q_f32(a.as_ptr().add(j));
+            let u = vmulq_f32(vdupq_n_f32(0.797_884_6), vfmaq_f32(x, vmulq_f32(vdupq_n_f32(0.044_715), vmulq_f32(x, x)), x));
+            let t = vsubq_f32(one, vdivq_f32(two, vaddq_f32(exp4(vmulq_f32(two, u)), one)));
+            let g = vmulq_f32(vmulq_f32(vdupq_n_f32(0.5), x), vaddq_f32(one, t));
+            vst1q_f32(out.as_mut_ptr().add(j), vmulq_f32(g, vld1q_f32(b.as_ptr().add(j))));
+        }
+        for j in n4..a.len() {
+            out[j] = super::portable::gelu(a[j]) * b[j];
+        }
     }
 
     pub unsafe fn attend(q: &[f32], k: &[f32], v: &[f32], n: usize, hd: usize, kv: usize, from: usize, out: &mut [f32]) {
@@ -2277,6 +2307,14 @@ mod tests {
                 close(&oa, &ob, "attend");
             }
         }
+
+        // GELU × b（長さは 4・8 の倍数でない。端の分も通す）
+        let ga: Vec<f32> = (0..1003).map(|i| (i as f32 - 500.0) * 0.02).collect();
+        let gb: Vec<f32> = (0..ga.len()).map(|i| 0.5 + (i % 7) as f32 * 0.25).collect();
+        let (mut oa, mut ob) = (vec![0f32; ga.len()], vec![0f32; ga.len()]);
+        portable::gelu_mul(&ga, &gb, &mut oa);
+        unsafe { simd::gelu_mul(&ga, &gb, &mut ob) };
+        close(&oa, &ob, "gelu_mul");
 
         let d = 256usize;
         let qv: Vec<f32> = (0..d).map(|i| ((i * 7 % 23) as f32 - 11.0) * 0.05).collect();
