@@ -502,5 +502,14 @@
   "source": "USITC reststop/exportList",
   "leaves": 19926,
   "kind": "A"
+ },
+ {
+  "name": "2026HTSRev24",
+  "date": "2026-12-07",
+  "file": "2026HTSRev24.json.gz",
+  "sha256": "999e113b3bc9b3dfc77818313f413b7801725fff3d05654bd3b36c3ddc4f7cf0",
+  "source": "USITC reststop/exportList",
+  "leaves": 19926,
+  "kind": "A"
  }
 ]
