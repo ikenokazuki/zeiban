@@ -3,7 +3,7 @@ name: wheels
 # pip のパッケージを組んで確かめる（もとは `maturin generate-ci github` の形）。
 #   zeiban:        実行ファイルを入れた wheel（OS・CPU ごと）と sdist
 #   zeiban-bundle: 一式（zeiban.bin・zeiban.json）だけを入れた wheel（1 つ）。リリースから取って、sha256 を確かめてから詰める
-# 手で回す。publish にチェックを入れたときだけ、PyPI に出す（PyPI の Trusted Publisher。トークンは置かない）。
+# 手で回す。publish にチェックを入れたときだけ、PyPI に出す（PyPI の Trusted Publisher。トークンは置かない。環境は zeiban が `pypi`、zeiban-bundle が `pypi-bundle`）。
 on:
   workflow_dispatch:
     inputs:
@@ -168,10 +168,30 @@ jobs:
       - name: Install and run on Alpine
         run: docker run --rm -v "$PWD:/w" -w /w python:3.12-alpine sh -c "pip install -q --no-index --find-links dist zeiban && python python/tests/smoke_test.py"
 
-  publish:
-    name: Publish to PyPI
+  # PyPI は、同じ設定（リポジトリ・ワークフロー・環境）の登録待ちの公開元を、別のプロジェクト名で 2 つ持てない。
+  # それで、一式（zeiban-bundle）と本体（zeiban）を、環境の名前が違う 2 つの段に分けて出す。一式が先（本体がこれに依存するので）。
+  publish-bundle:
+    name: Publish zeiban-bundle to PyPI
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
     needs: [test, musl-test, sdist]
+    runs-on: ubuntu-latest
+    environment: pypi-bundle
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: bundle-wheel
+          path: dist
+      - run: ls -l dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
+
+  publish:
+    name: Publish zeiban to PyPI
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
+    needs: [publish-bundle]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -182,17 +202,5 @@ jobs:
           pattern: wheels-*
           merge-multiple: true
           path: dist
-      - uses: actions/download-artifact@v7
-        with:
-          name: bundle-wheel
-          path: dist-bundle
-      - run: ls -l dist dist-bundle
-      # 一式を先に出す（zeiban がこれに依存するので）
-      - name: Publish zeiban-bundle
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          packages-dir: dist-bundle
-      - name: Publish zeiban
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          packages-dir: dist
+      - run: ls -l dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
