@@ -254,6 +254,15 @@ jobs:
           for k in base hts pypi npm; do
             echo "$k=$(python3 -c "import json; print(json.load(open('v.json'))['$k'])")" >> "$GITHUB_OUTPUT"
           done
+      # 改訂のリリースには実行ファイルが入っていないので、GitHub の「Latest」の印は、コードの版（`-hts-` でない最新のリリース）に残す。
+      # 下書きを画面で公開すると、既定で改訂のほうに印が付くので、ここで戻す。
+      - name: Keep the Latest mark on the code release
+        if: ${{ github.event_name == 'release' }}
+        run: |
+          CODE=$(gh release list --exclude-drafts --exclude-pre-releases --json tagName -q '[.[].tagName | select(contains("-hts-") | not)][0]')
+          test -n "$CODE"
+          gh release edit "$CODE" --latest
+          echo "Latest の印: $CODE"
       # npm の包み（zeiban.mjs・package.json・README）は、もとの版のコードのものを使う。wasm も、もとの版のリリースのもの
       - uses: actions/checkout@v6
         with:
