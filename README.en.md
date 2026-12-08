@@ -453,6 +453,27 @@ Top-1 accuracy per confidence band on the test items (item counts in parentheses
 - **The high-confidence band is uneven across kinds of goods.** On post-training rulings (development half, `1,447` items, counted out-of-fold), 6-digit accuracy at `>= 0.9` by true section is `0.41` for plastics/rubber (Ch. 39–40), `0.66` for base metals (Ch. 72–83), `0.78` for machinery/electrical (Ch. 84–85), and `0.93–1.00` elsewhere; by predicted section it is `0.58` for plastics/rubber, `0.81` for machinery/electrical, `0.87` for miscellaneous goods, furniture and toys (Ch. 94–97), and `0.92` or more elsewhere. Confusions between chapters defined by material and chapters defined by function happen at high confidence. Check goods of these kinds with the candidates and questions even when the confidence is high.
 - **Title-only ruling text** reaches only `81.4%` at `sixDigitConfidence >= 0.9` (`263` rows). No rows of this form were used to fit the confidence. Treat name-only input with care even at a high confidence.
 
+### Other libraries that run locally (same items)
+
+We searched npm and PyPI for packages that handle HS / HTS codes (2026-12-08; the npm registry search and the full list of PyPI project names). Most of what exists is either a front end to an external API or LLM, or a code lookup / validation / duty calculator; few turn a product text into a code on the local machine. The ones we could run were measured on the same items and the same text as zeiban.
+
+Items: `644` development items (`210` e-commerce titles, `134` ruling-like texts, `300` post-training rulings). No test items were used. Numbers are top-1 accuracy.
+
+| | How it works | 2d | 4d | 6d | 10d | Gold 6d in top 5 | Install size |
+|---|---|---|---|---|---|---|---|
+| **zeiban `v0.6.2`** | small model (up to 10 digits) | **0.865** | **0.744** | **0.635** | **0.475** | **0.795** | 80 MB |
+| Hugging Face `ENTUM-AI/hscode-classifier-en` | BERT (up to 6 digits) | 0.432 | 0.241 | 0.121 | — | 0.233 | 863 MB + PyTorch |
+| npm `tariff-engine` 0.3.1 | rule tree (up to 6 digits, no AI at run time) | 0.332 | 0.155 | 0.085 | — | 0.138 | 2.6 MB |
+| npm `hscode-search` 1.3.0 | fuzzy search over HS descriptions (up to 6 digits) | 0.123 | 0.037 | 0.014 | — | 0.040 | 3.1 MB |
+
+- The order is the same in each group (6 digits; e-commerce titles / ruling-like text / post-training rulings: zeiban `0.562` / `0.657` / `0.677`, `ENTUM-AI/hscode-classifier-en` `0.110` / `0.119` / `0.130`, `tariff-engine` `0.057` / `0.090` / `0.103`).
+- **This may favour zeiban.** These development items were used to fit zeiban's confidence and to choose its design (not to train the weights). The other tools' training data is unknown. Their self-reported numbers (`ENTUM-AI/hscode-classifier-en`: `90.1%` at 6 digits on its own validation set; `tariff-engine`: `76%` at 2 digits and `59%` at 4 digits on 144 cases) are on different items and are not lined up here.
+- **Some of this is outside the tools' intended use.** `ENTUM-AI/hscode-classifier-en` is right on the wording of the tariff schedule itself but often wrong on the wording of real products. `tariff-engine` currently has rules for 20 chapters. `hscode-search` is a keyword search, and passing a whole product text is not what it is built for (with only the first 6 words: `0.016` at 6 digits, no answer for `14.4%` of the items).
+- PyPI `hts-lookup` 0.2.1 was run on the same items but is not in the table. It is a tool for validating codes and looking up rates; its search returns only rows that contain every word, so it returned no candidate for any of the `644` product texts.
+- Method: each tool received the same text zeiban receives, as one string. Third-party code ran inside containers with the network cut off. `tariff-engine` 0.3.1 was loaded from `dist/src/index.js` with its package folder as the working directory.
+- Speed (same machine, same `60` items, median per item): zeiban `0.12 s` (about `118 MB` resident), `ENTUM-AI/hscode-classifier-en` `1.5 s` (about `1.3 GB` resident), `tariff-engine` `0.02 s`.
+- **What zeiban does not beat**: the public 6-digit model (`Kenpache`, 570M parameters) is higher at 6 digits on ruling-like text ([Test results](#test-results)). Systems that call an external API or LLM were not measured on the same items, because evaluation texts are not sent outside.
+
 ## Speed and size
 
 Measured with the current bundle and binary (2026-12-08) on an AMD EPYC VM (2 threads; the machine is shared, so runs vary by 20–30%). Input: 128 public texts (64 post-training rulings + 64 e-commerce texts; median `62.0` / p95 `199.6` tokens).
