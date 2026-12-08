@@ -1,6 +1,6 @@
 {
   "name": "zeiban",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "Small CPU-only model that predicts the 10-digit US HTS code from a product text (WebAssembly build, model included)",
   "type": "module",
   "main": "zeiban.mjs",

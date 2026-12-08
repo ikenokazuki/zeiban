@@ -5,8 +5,6 @@ name: wheels
 #   zeiban-bundle: 一式（zeiban.bin・zeiban.json）だけを入れた wheel（1 つ）。リリースから取って、sha256 を確かめてから詰める
 # 手で回す。publish にチェックを入れたときだけ、PyPI に出す（PyPI の Trusted Publisher。トークンは置かない）。
 on:
-  push:
-    branches: [feat/pip-wheels]
   workflow_dispatch:
     inputs:
       publish:
