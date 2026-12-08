@@ -10,7 +10,12 @@ import zeiban_bundle
 print(zeiban_bundle.path())   # the folder with zeiban.bin and zeiban.json
 ```
 
-The files are the same as the release assets of <https://github.com/ikenokazuki/zeiban> with the same version.
+The files are release assets of <https://github.com/ikenokazuki/zeiban>:
+
+- a version such as `0.6.1` holds the bundle of the release `v0.6.1`;
+- a version such as `0.6.2.post2026024` holds the bundle of `v0.6.2` rebuilt, without retraining, for a newer tariff schedule (here `2026HTSRev24`; the release `v0.6.2-hts-2026HTSRev24`). `pip install -U zeiban-bundle` moves to it.
+
+Every response of zeiban carries the tariff schedule it was built for (`htsRelease`).
 
 ## License
 

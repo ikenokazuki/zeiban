@@ -85,6 +85,7 @@ jobs:
           pip install torch==2.9.1 --index-url https://download.pytorch.org/whl/cpu
           python3 hts/rev_update.py demo
           python3 hts/rev_verify.py demo
+          python3 hts/rev_pkg.py demo
       - name: もとの一式（学習した最新のリリース）
         run: |
           [[ "$NEW" =~ ^[0-9]{4}HTS[A-Za-z0-9]{1,12}$ ]] || { echo "版の名前の形が違う: $NEW"; exit 1; }
@@ -107,6 +108,13 @@ jobs:
           (cd out && sha256sum zeiban.bin zeiban.json tokenizer.json bmx-tokenizer.json > SHA256SUMS.txt)
           if [ "$(gh release view "$TAG" --json isDraft -q .isDraft 2>/dev/null)" = "true" ]; then gh release delete "$TAG" --yes; fi   # 前に作った下書きは作り直す。公開済みなら、下の create が止まる
           { cat report.md; echo; echo "実行ファイル・WebAssembly・参照データベースは、もとのリリース ${BASE} のものをそのまま使う。"; } > notes.md
+          # パッケージの版（hts/rev_pkg.py）。公開すると wheels.yml が PyPI と npm に出すので、利用者向けの入れ方をリリースの文に、持ち主向けの手順を報告に足す
+          if python3 hts/rev_pkg.py versions "$TAG" > v.json; then
+            PYPI_V=$(python3 -c "import json; print(json.load(open('v.json'))['pypi'])")
+            NPM_V=$(python3 -c "import json; print(json.load(open('v.json'))['npm'])")
+            { echo; echo "この一式は、PyPI の \`zeiban-bundle\` ${PYPI_V}（\`pip install -U zeiban-bundle\`）と、npm の \`zeiban@${NPM_V}\`（\`npm install zeiban@latest\`）でも配る。"; } >> notes.md
+            { echo; echo "このリリースを公開すると、\`wheels.yml\` が PyPI に \`zeiban-bundle\` ${PYPI_V} を出し、npm に \`zeiban@${NPM_V}\` を承認待ちで置く（npmjs.com の Staged Packages で承認すると公開）。公開の前に包みを確かめるなら、\`wheels.yml\` を revision=${TAG}・dry_run で回す。"; } >> report.md
+          fi
           url=$(gh release create "$TAG" --draft --latest=false --title "zeiban ${BASE}（関税表 ${NEW}）" --notes-file notes.md out/zeiban.bin out/zeiban.json out/tokenizer.json out/bmx-tokenizer.json out/SHA256SUMS.txt)
           { echo; echo "下書きのリリース: ${url}"; } >> report.md
           if [ -n "$ISSUE" ]; then gh issue comment "$ISSUE" --body-file report.md; fi

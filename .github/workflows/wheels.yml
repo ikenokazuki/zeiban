@@ -4,11 +4,26 @@ name: wheels
 #   zeiban:        実行ファイルを入れた wheel（OS・CPU ごと）と sdist
 #   zeiban-bundle: 一式（zeiban.bin・zeiban.json）だけを入れた wheel（1 つ）。リリースから取って、sha256 を確かめてから詰める
 # 手で回す。publish にチェックを入れたときだけ、PyPI に出す（PyPI の Trusted Publisher。トークンは置かない。環境は zeiban が `pypi`、zeiban-bundle が `pypi-bundle`）。
+#
+# 改訂の一式（リリース `<もとの版>-hts-<関税表の版>`。watch.yml が下書きで作る）は、下のジョブ rev・rev-pypi・rev-npm が PyPI と npm に出す。
+#   引き金: 人が下書きのリリースを公開したとき（release: published）。または手で、revision にタグを入れて回す（dry_run なら、組んで確かめるだけ。下書きのままでも回せる）。
+#   PyPI: zeiban-bundle を `<もとの版>.post<n>` で出す（環境 `pypi-bundle`）。npm: zeiban を `<もとの版>-hts.<n>` で「承認待ち」に置く（環境 `npm`。npmjs.com で承認すると公開）。
+#   版の番号の決まりは hts/rev_pkg.py。このファイルの名前は変えない（PyPI・npm の公開元の登録が、ファイルの名前で結び付いている）。
 on:
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
       publish:
         description: '組んだ wheel を PyPI に公開する'
+        type: boolean
+        default: false
+      revision:
+        description: '改訂の一式のリリースのタグ（例 v0.6.2-hts-2026HTSRev24）。入れると、その一式を PyPI と npm に出す段だけを回す'
+        type: string
+        default: ''
+      dry_run:
+        description: '改訂の一式を、組んで確かめるだけにする（公開しない）'
         type: boolean
         default: false
 
@@ -17,6 +32,7 @@ permissions:
 
 jobs:
   linux:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.revision == '' }}
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
@@ -37,6 +53,7 @@ jobs:
           path: dist
 
   windows:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.revision == '' }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6
@@ -51,6 +68,7 @@ jobs:
           path: dist
 
   macos:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.revision == '' }}
     runs-on: ${{ matrix.platform.runner }}
     strategy:
       fail-fast: false
@@ -73,6 +91,7 @@ jobs:
           path: dist
 
   sdist:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.revision == '' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -87,6 +106,7 @@ jobs:
           path: dist
 
   bundle:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.revision == '' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -172,7 +192,7 @@ jobs:
   # それで、一式（zeiban-bundle）と本体（zeiban）を、環境の名前が違う 2 つの段に分けて出す。一式が先（本体がこれに依存するので）。
   publish-bundle:
     name: Publish zeiban-bundle to PyPI
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish && inputs.revision == '' }}
     needs: [test, musl-test, sdist]
     runs-on: ubuntu-latest
     environment: pypi-bundle
@@ -190,7 +210,7 @@ jobs:
 
   publish:
     name: Publish zeiban to PyPI
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish && inputs.revision == '' }}
     needs: [publish-bundle]
     runs-on: ubuntu-latest
     environment: pypi
@@ -204,3 +224,172 @@ jobs:
           path: dist
       - run: ls -l dist
       - uses: pypa/gh-action-pypi-publish@release/v1
+
+  # ---- 改訂の一式を PyPI と npm に出す ----
+  # 組んで確かめる: 版の番号を決め、リリースの一式を取って sha256 と関税表の版を確かめ、PyPI の wheel と npm の包みを組み、入れて動かす。
+  rev:
+    name: Revision bundle (build and check)
+    if: ${{ (github.event_name == 'release' && contains(github.event.release.tag_name, '-hts-')) || (github.event_name == 'workflow_dispatch' && inputs.revision != '') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write        # 下書きのリリースのファイルは、書き込みの権限が無いと取れない（公開の前に dry_run で確かめるため）。リポジトリには何も書かない
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REV_TAG: ${{ github.event.release.tag_name || inputs.revision }}
+    outputs:
+      base: ${{ steps.v.outputs.base }}
+      hts: ${{ steps.v.outputs.hts }}
+      pypi: ${{ steps.v.outputs.pypi }}
+      npm: ${{ steps.v.outputs.npm }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+      - name: Versions
+        id: v
+        run: |
+          python3 hts/rev_pkg.py demo
+          python3 hts/rev_pkg.py versions "$REV_TAG" | tee v.json
+          for k in base hts pypi npm; do
+            echo "$k=$(python3 -c "import json; print(json.load(open('v.json'))['$k'])")" >> "$GITHUB_OUTPUT"
+          done
+      # npm の包み（zeiban.mjs・package.json・README）は、もとの版のコードのものを使う。wasm も、もとの版のリリースのもの
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ steps.v.outputs.base }}
+          path: base
+      - name: Download and verify
+        env:
+          BASE: ${{ steps.v.outputs.base }}
+          HTS: ${{ steps.v.outputs.hts }}
+        run: |
+          gh release download "$REV_TAG" -D rev -p zeiban.bin -p zeiban.json -p SHA256SUMS.txt
+          (cd rev && grep -E '  (zeiban\.bin|zeiban\.json)$' SHA256SUMS.txt > sums.txt && test "$(wc -l < sums.txt)" = 2 && sha256sum -c sums.txt)
+          test "$(python3 -c "import json; print(json.load(open('rev/zeiban.json'))['htsRelease'])")" = "$HTS"
+          gh release download "$BASE" -D rt -p zeiban.wasm
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - name: Build the data wheel (zeiban-bundle)
+        env:
+          PYPI_V: ${{ steps.v.outputs.pypi }}
+          HTS: ${{ steps.v.outputs.hts }}
+        run: |
+          cp rev/zeiban.bin rev/zeiban.json LICENSE NOTICE python-bundle/zeiban_bundle/
+          sed -i -E "s/^version = \"[^\"]+\"/version = \"$PYPI_V\"/; s/^(description = \"[^\"]+)\"/\\1 (tariff schedule $HTS)\"/" python-bundle/pyproject.toml
+          grep -nE '^(version|description) = ' python-bundle/pyproject.toml
+          python -m pip install build
+          python -m build --wheel --outdir dist-pypi python-bundle
+          ls -l dist-pypi
+      - name: Check with the pip package
+        env:
+          BASE: ${{ steps.v.outputs.base }}
+          HTS: ${{ steps.v.outputs.hts }}
+        run: |
+          python -m pip install --no-deps "zeiban==${BASE#v}"
+          python -m pip install --no-index --find-links dist-pypi zeiban-bundle
+          python -m pip list | grep -i zeiban
+          cd "$RUNNER_TEMP" && python "$GITHUB_WORKSPACE/hts/rev_pkg.py" check "$HTS"
+      - name: Build the npm package (zeiban)
+        env:
+          NPM_V: ${{ steps.v.outputs.npm }}
+        run: |
+          mkdir pkg dist-npm
+          cp base/js/zeiban.mjs base/js/package.json base/js/README.md pkg/
+          cp rt/zeiban.wasm rev/zeiban.bin rev/zeiban.json pkg/
+          (cd pkg && npm pkg set version="$NPM_V" && npm pack --pack-destination ../dist-npm)
+          ls -l dist-npm
+      - name: Check the npm package
+        env:
+          HTS: ${{ steps.v.outputs.hts }}
+        run: |
+          mkdir "$RUNNER_TEMP/n" && cd "$RUNNER_TEMP/n" && npm init -y > /dev/null && npm install "$GITHUB_WORKSPACE"/dist-npm/zeiban-*.tgz
+          node --input-type=module -e "
+          import { open } from 'zeiban';
+          const z = await open();
+          const r = z.classify({ name: 'Mens crew neck t-shirt', material: '100% cotton, knitted' });
+          if (r.htsRelease !== process.env.HTS || r.codes.length !== 5 || !/^[0-9]{10}$/.test(r.hsCode.code)) throw new Error(JSON.stringify(r));
+          console.log('npm check ok', r.htsRelease, r.hsCode.code);"
+          echo '{"name": "Womens tote bag"}' | npx zeiban | head -c 60; echo
+      - name: Summary
+        env:
+          PYPI_V: ${{ steps.v.outputs.pypi }}
+          NPM_V: ${{ steps.v.outputs.npm }}
+          HTS: ${{ steps.v.outputs.hts }}
+          DRY: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: |
+          {
+            echo "### 改訂の一式 ${REV_TAG}（関税表 ${HTS}）"
+            echo
+            echo "| 出す先 | パッケージ | 版 |"
+            echo "|---|---|---|"
+            echo "| PyPI | zeiban-bundle | \`${PYPI_V}\` |"
+            echo "| npm | zeiban | \`${NPM_V}\`（承認待ちに置く。npmjs.com の Staged Packages で承認すると公開） |"
+            echo
+            if [ "$DRY" = "true" ]; then echo "dry_run: 組んで確かめただけで、公開していない。"; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: rev-pypi
+          path: dist-pypi
+      - uses: actions/upload-artifact@v6
+        with:
+          name: rev-npm
+          path: pkg
+
+  rev-pypi:
+    name: Publish the revision bundle to PyPI
+    needs: rev
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+    runs-on: ubuntu-latest
+    environment: pypi-bundle
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: rev-pypi
+          path: dist
+      - run: ls -l dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
+
+  # npm は、トークンなしで「承認待ち」に置く（npm の Trusted Publisher。zeiban の Settings に、このファイルと環境 `npm` を登録しておく）。
+  # 公開は、持ち主が npmjs.com の Staged Packages で承認したとき。改訂の版は `-hts.` の付く形なので、latest の札を明示して置く。
+  rev-npm:
+    name: Stage the revision bundle on npm
+    needs: rev
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: rev-npm
+          path: pkg
+      - name: npm (staged publishing needs 11.15 or later)
+        run: |
+          npm install -g npm@11
+          npm --version
+      - name: Stage
+        env:
+          NPM_V: ${{ needs.rev.outputs.npm }}
+        run: |
+          cd pkg
+          if npm view "zeiban@$NPM_V" version > /dev/null 2>&1; then echo "zeiban@$NPM_V は npm にもう在る。何もしない"; exit 0; fi
+          npm stage publish --tag latest --access public
+          echo "npm に zeiban@$NPM_V を承認待ちで置いた。npmjs.com の Staged Packages で承認すると公開される。" >> "$GITHUB_STEP_SUMMARY"
+
