@@ -1,0 +1,44 @@
+{
+ "vol": 60,
+ "no": 40,
+ "date": "2026-12-09",
+ "page": "/document/bulletins/customs-bulletin-weekly-vol-60-december-9-2026-no-40",
+ "pdf": "/sites/default/files/2026-12/vol_60_no_40_complete.pdf",
+ "pdf_sha256": "15f5d03d23b3783bd84ff5f64a511f9a8e5724114703a201790bd9d1d4700f2e",
+ "notices": [
+  {
+   "kind": "proposed",
+   "acts": [
+    "revocation"
+   ],
+   "expected": 3,
+   "title": "PROPOSED REVOCATION OF THREE RULING LETTERS AND PROPOSED REVOCATION OF TREATMENT RELATING TO THE TARIFF CLASSIFICATION OF ACOUSTIC WALL PANELS",
+   "classification": true,
+   "effective": "",
+   "comments_by": "",
+   "rulings": [
+    {
+     "n": "NY N330836",
+     "act": "revoked",
+     "date": ""
+    },
+    {
+     "n": "NY N333314",
+     "act": "revoked",
+     "date": ""
+    },
+    {
+     "n": "NY N337723",
+     "act": "revoked",
+     "date": ""
+    }
+   ],
+   "new_rulings": [
+    "HQ H332066"
+   ],
+   "holding_codes": [
+    "5603.94.90"
+   ]
+  }
+ ]
+}
