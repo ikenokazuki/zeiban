@@ -11,6 +11,15 @@ copied unchanged from Budget-Lab-Yale/tariff-rate-tracker
 which is distributed under the MIT License. Copyright (c) 2025-2026 The Budget
 Lab at Yale. The license text is in releases/LICENSE.Budget-Lab-Yale.
 
+The Japanese names of chapters, headings and subheadings (2, 4 and 6 digits;
+hts/ja/hs6_ja.json and the label_ja section of the bundle) are the text of the
+annex (tariff schedule) of the Customs Tariff Act of Japan (関税定率法, Act
+No. 54 of 1910), as in force from 2026-06-01, obtained from e-Gov Law Search
+(https://laws.e-gov.go.jp/). Laws are not subject to copyright in Japan
+(Copyright Act, Article 13). The text is used as published; the only additions
+are " > " between parent and child names and, for items named その他のもの,
+the names of their siblings in the form その他のもの（…以外）.
+
 The model bundle (zeiban.bin, with tokenizer.json and bmx-tokenizer.json) and,
 up to v0.2.1, the encoder files (zeiban-encoder), all distributed as release
 assets, contain the following third-party material.

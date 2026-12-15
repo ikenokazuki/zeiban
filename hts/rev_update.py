@@ -27,7 +27,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from hts import rev_diff as RD, tree as T  # noqa: E402
+from hts import ja_labels as JL, rev_diff as RD, tree as T  # noqa: E402
 
 LEVELS = (2, 4, 6, 8, 10)
 NONE = 0xFFFF
@@ -35,6 +35,7 @@ HEAD_0101 = 'Live horses, asses, mules and hinnies:'
 RX_OTHER = re.compile(r'^other\s*:?$', re.I)
 RX_OTHER_PATH = re.compile(r'(?s)(.*? > )?Other \(other than: .*\)(:?)')
 OTHER_MAX = 240
+JA_TABLE = ROOT / 'hts' / 'ja' / 'hs6_ja.json'   # 日本語の品名の表（関税定率法の別表から。hts/ja_labels.py が作る）
 
 # --- 7 属性（18bit/leaf）抽出ルール（v2: 章タイトル "; PARTS THEREOF" 汚染を除去） ---
 ATTRS = ('material', 'construction', 'role', 'gender_age', 'power_type', 'domain_use', 'threshold')
@@ -561,6 +562,7 @@ def update_bundle(
     strategy: str = 'blend',
     wipe_leaves: set[str] | None = None,
     overwrite: bool = True,
+    ja_table: Path = JA_TABLE,
 ) -> dict:
     bman = json.loads((src_dir / 'zeiban.json').read_text(encoding='utf-8'))
     raw_bin = (src_dir / bman['file']).read_bytes()
@@ -584,7 +586,7 @@ def update_bundle(
     replace_keys = {
         'node4', 'node4.n', 'leaf_path', 'leaves', 'label', 'duty', 'leaf_duty', 'units', 'leaf_units',
         'bmx.ptr', 'bmx.doc', 'bmx.tf', 'bmx.big', 'bmx.len', 'bmx.idf', 'bmx.ent', 'bmx.const',
-        'leaf_attr',
+        'leaf_attr', 'label_ja',
     }
     S = {}
     for k, arr in old_sec.items():
@@ -595,6 +597,12 @@ def update_bundle(
     S['leaf_path'] = new_lv['leaf_path']
     S['leaves'] = np.frombuffer(''.join(new_lv['leaves']).encode('ascii'), np.uint8).reshape(-1, 10)
     S['label'] = np.frombuffer(new_lv['label_bytes'], np.uint8)
+    # 日本語の品名（2・4・6 桁）。毎回、表から作り直す。表に無い番号は空の行（米国の版の組み立ては止めない）
+    jt = json.loads(ja_table.read_text(encoding='utf-8'))
+    n3 = sum(new_lv['n_nodes'][:3])
+    ja = JL.labels_ja(jt, new_lv['codes'][:3], new_lv['label_bytes'].decode('utf-8').split('\n')[:n3])
+    S['label_ja'] = np.frombuffer('\n'.join(ja).encode('utf-8'), np.uint8)
+    ja_missing6 = sorted(JL.missing6(jt, new_lv['codes'][2]))
     S['duty'] = np.frombuffer(new_lv['duty_bytes'], np.uint8)
     S['leaf_duty'] = new_lv['leaf_duty']
     S['units'] = np.frombuffer(new_lv['units_bytes'], np.uint8)
@@ -651,6 +659,7 @@ def update_bundle(
         **n4_stats,
         'n_nodes': new_lv['n_nodes'],
         'bytes': at,
+        'ja_missing6': ja_missing6,
     }
 
 
@@ -729,7 +738,38 @@ def demo() -> None:
         }
         (src / 'zeiban.json').write_text(json.dumps(bman), encoding='utf-8')
 
-        stats = update_bundle(src, td / 'old.json', td / 'new.json', out, strategy='parent')
+        # 日本語の品名（6 桁まで）: 小さな表を渡す。新しい木の 0102.10 は表に無い
+        jt = td / 'ja.json'
+        jt.write_text(json.dumps({'meta': {}, 'chapters': {'01': '動物'}, 'headings': {'0101': '馬', '0102': '牛'}, 'subheadings': {
+            '010121': {'text': '純粋種の繁殖用のもの', 'group': None}, '010129': {'text': 'その他のもの', 'group': None}}}, ensure_ascii=False), encoding='utf-8')
+
+        def ja_of(d):
+            man = json.loads((d / 'zeiban.json').read_text(encoding='utf-8'))
+            b = (d / 'zeiban.bin').read_bytes()
+            s = man['sections']['label_ja']
+            lines = b[s['offset']:s['offset'] + s['size']].decode('utf-8').split('\n')
+            assert len(lines) == sum(man['n_nodes'][:3]), (len(lines), man['n_nodes'])
+            s = man['sections']['leaves']
+            lv = b[s['offset']:s['offset'] + s['size']].decode('ascii')
+            lv = [lv[i:i + 10] for i in range(0, len(lv), 10)]
+            return dict(zip([c for n in (2, 4, 6) for c in sorted({x[:n] for x in lv})], lines))
+
+        same = update_bundle(src, td / 'old.json', td / 'old.json', td / 'same', strategy='parent', ja_table=jt)
+        before = ja_of(td / 'same')
+        assert before == {'01': '動物', '0101': '馬', '010121': '純粋種の繁殖用のもの', '010129': 'その他のもの（純粋種の繁殖用のもの以外）'}, before
+        assert same['ja_missing6'] == []
+
+        stats = update_bundle(src, td / 'old.json', td / 'new.json', out, strategy='parent', ja_table=jt)
+        after = ja_of(out)
+        assert {k: after[k] for k in before} == before and after['0102'] == '牛' and after['010210'] == '', after   # 表に無い 6 桁は空、ほかは前と同じ
+        assert stats['ja_missing6'] == ['010210'] == sorted(stats['ja_missing6'])
+        # 前に並ぶ節が増え、ある節が消えても、行は番号で付く（label_ja のある一式から作り直す。行の数は同じ）
+        moved = [R('0101', 'Live horses', 0), R('0101.10.00', 'Ponies', 1, 'Free'), R('0101.29.00', 'Other horses', 1, '4%'),
+                 R('0101.29.00.15', 'Cotton harness', 2, '4%'), R('0101.29.00.90', 'Other', 2, '4%')]
+        (td / 'moved.json').write_text(json.dumps({'release': 'SYN3', 'records': moved}), encoding='utf-8')
+        update_bundle(td / 'same', td / 'old.json', td / 'moved.json', td / 'moved', strategy='parent', ja_table=jt)
+        got = ja_of(td / 'moved')
+        assert got == {'01': '動物', '0101': '馬', '010110': '', '010129': before['010129']}, got
         assert stats['new_release'] == 'SYN2' and stats['zeroshot_nodes'] == 4 and stats['n_nodes'][4] == 4, stats
         nman = json.loads((out / 'zeiban.json').read_text(encoding='utf-8'))
         nbin = (out / 'zeiban.bin').read_bytes()

@@ -1,0 +1,71 @@
+name: ja-labels
+
+# 日本の関税率表（関税定率法の別表）の 2・4・6 桁の品名を、e-Gov 法令 API から毎週取り直す。
+# 関門（類・項・号の数、目録の欄、米国の最新の版の 6 桁で日本語のあるものが減らない）を通って中身が変わったときだけ、
+# hts/ja/hs6_ja.json を bot が main にコミットする（bulletins/ と同じ扱い）。次に組み立てる一式から日本語が新しくなる。
+# 関門を通らないか取得に失敗したら issue を立てる（同じ題の開いた issue があれば、コメントを足すだけ）。
+on:
+  schedule:
+    - cron: '41 4 * * 2'   # 毎週火曜 04:41 UTC（日本時間 13:41）
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: watch             # main に push するので、版の見張りと同じ組にする
+  cancel-in-progress: false
+
+jobs:
+  refetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      TITLE: 日本の関税率表の取り直しが通らなかった
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main              # 手で別の枝から回しても、取り直した表は main に積む（枝の中身を main に載せない）
+      - name: 読み取りの試験
+        run: python3 hts/ja_labels.py demo
+      - name: e-Gov から取る
+        id: fetch
+        run: curl -fsS --retry 3 -A 'zeiban/0.7' -o law.json 'https://laws.e-gov.go.jp/api/2/law_data/143AC0000000054?law_full_text_format=json'
+      - name: 取り直し
+        id: up
+        run: |
+          set +e
+          python3 hts/ja_labels.py update --input law.json --table hts/ja/hs6_ja.json --releases releases > msg.txt
+          code=$?
+          set -e
+          cat msg.txt
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          case "$code" in
+            0) echo "表は変わらない" ;;
+            10)
+              git config user.name 'github-actions[bot]'
+              git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+              git add hts/ja/hs6_ja.json
+              git commit -q -m "data: refresh the Japanese tariff names (enforced $(python3 -c "import json; print(json.load(open('hts/ja/hs6_ja.json'))['meta']['enforced'])"), fetched $(date -u +%F))" -m "$(cat msg.txt)"
+              git pull --rebase -q origin main
+              git push origin HEAD:main ;;
+            *) exit 1 ;;
+          esac
+      - name: 失敗の知らせ
+        if: failure()
+        run: |
+          {
+            echo "日本の関税率表（e-Gov の関税定率法）の取り直しが通らなかった。hts/ja/hs6_ja.json は前のまま（米国の版の一式の組み立ては止めない）。"
+            echo
+            if [ -s msg.txt ]; then echo '```'; cat msg.txt; echo '```'; else echo "e-Gov から取れなかったか、読み取りの試験が通らなかった。"; fi
+            echo
+            echo "${RUN_URL}"
+          } > body.md
+          n=$(gh issue list --state open --limit 500 --json number,title -q "[.[] | select(.title == env.TITLE)][0].number")   # 検索の語の区切りに頼らず、題の一致で探す
+          if [ -n "$n" ]; then gh issue comment "$n" --body-file body.md; else gh issue create --title "$TITLE" --body-file body.md; fi

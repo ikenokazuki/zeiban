@@ -7,7 +7,7 @@
 いまの版は `v0.6.2`。この文書には、いまの版のことだけを書く。版ごとの変更・前の版との比べ・試して入れなかったものは [CHANGELOG.md](CHANGELOG.md) にまとめてある。
 
 - **小さい**: 配る一式は `80.2 MB`（`zeiban.bin` `80,247,212` バイト）、常駐メモリは最大 約 `118 MB`、1 件 中央値 `0.11 秒`（AVX2・p95 `0.40 秒`。[速さと大きさ](#速さと大きさ)）。
-- **答えの形**: 10 桁のコード・校正済み確度・代わりの候補・基本の税率に、**確認の質問**を付けて返す。質問は、属性 → 6 桁（最大 5 択）→ 10 桁（最大 5 択）の最大 3 段階で、英語と日本語の文が付く。6 桁の選択肢がどれも合わないときは、「どれでもない」で次の候補に進める（[質問と呼び直し](#質問と呼び直し)）。
+- **答えの形**: 10 桁のコード・校正済み確度・代わりの候補・基本の税率に、**確認の質問**を付けて返す。質問は、属性 → 6 桁（最大 5 択）→ 10 桁（最大 5 択）の最大 3 段階。質問の文と、6 桁までの品名・選択肢には日本語が付く（日本の関税率表の文。8・10 桁は英語だけ。[日本語の品名](#日本語の品名)）。6 桁の選択肢がどれも合わないときは、「どれでもない」で次の候補に進める（[質問と呼び直し](#質問と呼び直し)）。
 - **改訂に付いていく仕組み**: 関税率表の版を毎日見張り、版ごとの写しと差分を残している。モデルの中の表（木・行の文・税率・属性）は重みではなくデータとして持ち、`hts/rev_update.py` で再学習なしに版を更新できる（[改訂への追従](#改訂への追従)）。
 - **英語と日本語**の商品文を受け付ける。多言語の読み手 1 つで読む（[日本語での評価](#日本語での評価)）。
 - **動かし方は 3 つ**: Rust の実行ファイル（速い・小さい）、WebAssembly、Python の実装。さらに **任意の参照コンパニオン（`zeiban-ref.sqlite` `22.2 MB` + 標準ライブラリのみ `py/zeiban_ref.py`）** で USITC 法定注記（117 件）と公開 CBP 裁定例（38,825 件）をオフライン検索できる。
@@ -140,7 +140,8 @@ echo '{"name": "メンズ 半袖 Tシャツ", "material": "綿100% ニット"}' 
 {
   "hsCode": {
     "code": "4202924500",
-    "description": "ARTICLES OF LEATHER; … > Trunks, suitcases, … > Other: > With outer surface of sheeting of plastics or of textile materials: > Travel, sports and similar bags: > Other (other than: With outer surface of textile materials)"
+    "description": "ARTICLES OF LEATHER; … > Trunks, suitcases, … > Other: > With outer surface of sheeting of plastics or of textile materials: > Travel, sports and similar bags: > Other (other than: With outer surface of textile materials)",
+    "descriptionJa": "革製品及び動物用装着具並びに旅行用具、… > 旅行用バッグ、… > その他のもの（トランク、…以外） > 外面がプラスチックシート製又は紡織用繊維製のもの"
   },
   "sixDigit": "420292",
   "confidenceScore": 0.45,
@@ -152,7 +153,7 @@ echo '{"name": "メンズ 半袖 Tシャツ", "material": "綿100% ニット"}' 
   },
   "units": ["No.", "kg"],
   "alternates": [
-    {"code": "4202923131", "description": "… > With outer surface of textile materials: > Of man-made fibers > Other (670)", "probabilityMass": 0.33, "dutyRate": {"general": "17.6%", "special": "…", "other": "65%"}, "units": ["No.", "kg"]}
+    {"code": "4202923131", "description": "… > With outer surface of textile materials: > Of man-made fibers > Other (670)", "descriptionJa": "… > 外面がプラスチックシート製又は紡織用繊維製のもの", "probabilityMass": 0.33, "dutyRate": {"general": "17.6%", "special": "…", "other": "65%"}, "units": ["No.", "kg"]}
   ],
   "questions": [
     {
@@ -163,8 +164,8 @@ echo '{"name": "メンズ 半袖 Tシャツ", "material": "綿100% ニット"}' 
       "ask": true,
       "confidence": 0.87,
       "options": [
-        {"prefix": "420292", "label": "Other: > With outer surface of sheeting of plastics or of textile materials:", "diffLabel": "Other: > With outer surface of sheeting of plastics or of textile materials:", "code": "4202924500", "probabilityMass": 0.99, "dutyRate": {"general": "20%", "special": "…", "other": "45%"}},
-        {"prefix": "420291", "label": "Other: > With outer surface of leather or of composition leather:", "diffLabel": "Other: > With outer surface of leather or of composition leather:", "code": "4202919030", "probabilityMass": 0.007, "dutyRate": {"general": "4.5%", "special": "…", "other": "35%"}}
+        {"prefix": "420292", "label": "Other: > With outer surface of sheeting of plastics or of textile materials:", "diffLabel": "Other: > With outer surface of sheeting of plastics or of textile materials:", "labelJa": "その他のもの（トランク、…以外） > 外面がプラスチックシート製又は紡織用繊維製のもの", "diffLabelJa": "その他のもの（トランク、…以外） > 外面がプラスチックシート製又は紡織用繊維製のもの", "code": "4202924500", "probabilityMass": 0.99, "dutyRate": {"general": "20%", "special": "…", "other": "45%"}},
+        {"prefix": "420291", "label": "Other: > With outer surface of leather or of composition leather:", "diffLabel": "Other: > With outer surface of leather or of composition leather:", "labelJa": "その他のもの（トランク、…以外） > 外面が革製又はコンポジションレザー製のもの", "diffLabelJa": "その他のもの（トランク、…以外） > 外面が革製又はコンポジションレザー製のもの", "code": "4202919030", "probabilityMass": 0.007, "dutyRate": {"general": "4.5%", "special": "…", "other": "35%"}}
       ],
       "noneOfThese": {"label": "None of these", "labelJa": "どれでもない", "skip": ["420292", "420291", "420222", "420221", "420229"]}
     }
@@ -177,13 +178,13 @@ echo '{"name": "メンズ 半袖 Tシャツ", "material": "綿100% ニット"}' 
 
 | 欄 | 中身 |
 |---|---|
-| `hsCode` | 1 位の 10 桁と、関税率表の道筋の文 |
+| `hsCode` | 1 位の 10 桁と、関税率表の道筋の文（`description`）。6 桁までの日本語の品名 `descriptionJa` が付く（下の「日本語の品名」） |
 | `sixDigit` | 1 位の頭 6 桁（HS の国際共通の部分） |
 | `confidenceScore` | 1 位の 10 桁が正しい確率の見積もり（0〜1） |
 | `sixDigitConfidence` | 1 位の 6 桁までが正しい確率の見積もり |
 | `dutyRate` | 関税率表の税率の欄。`general`（一般）・`special`（特恵）・`other`（第 2 欄）。公式の文字のまま |
 | `units` | 数量の単位（関税率表の「Unit of Quantity」の欄。公式の文字のまま。例 `["doz.", "kg"]`。単位の無い行は空の並び） |
-| `alternates` | 代わりの候補（4 件まで）。`probabilityMass` は、上位 5 件の中での割合。候補ごとに `dutyRate`・`units` が付く |
+| `alternates` | 代わりの候補（4 件まで）。`probabilityMass` は、上位 5 件の中での割合。候補ごとに `dutyRate`・`units`・`descriptionJa` が付く |
 | `questions` | 候補が分かれる所の質問（0 か 1 個。下の「質問と呼び直し」） |
 | `htsRelease` | この一式が使っている関税率表の版 |
 | `codes`・`scores` | 上位 5 件の 10 桁と点（照合用） |
@@ -192,10 +193,10 @@ echo '{"name": "メンズ 半袖 Tシャツ", "material": "綿100% ニット"}' 
 
 ### 質問と呼び直し
 
-品名だけでは決まらないとき、モデルは「どこで迷っているか」を質問として返す。質問は最大 3 段階で、どれも最大 5 択。英語（`prompt`・`label`）と日本語（`promptJa`・`labelJa`）の文が付く。
+品名だけでは決まらないとき、モデルは「どこで迷っているか」を質問として返す。質問は最大 3 段階で、どれも最大 5 択。質問の文には英語（`prompt`）と日本語（`promptJa`）が付く。選択肢の名前は、属性と 6 桁の質問では英語（`label`）と日本語（`labelJa`）、10 桁の質問では英語だけ（米国独自の区分で、公式の日本語が無い）。
 
 1. **属性の質問（`kind: "attribute"`。最初の 1 回だけ）**: 葉ごとに持っている 7 つの属性（`material`・`construction`・`role`・`gender_age`・`power_type`・`domain_use`・`threshold`）のうち、上位の候補をいちばんよく分ける属性を聞く（6 個目からの値は `isOther: true` の「その他」にまとめる）。答えを `attrs` に入れて呼び直すと、合わない葉が減点される。
-2. **6 桁の質問（`kind: "heading6"`）**: 上位の候補を 6 桁ごとにまとめて、最大 5 択で返す。選択肢には、ほかの選択肢と違う所だけを抜いた文 `diffLabel` と、税率 `dutyRate` が付く。選ばれた選択肢の `prefix` を付けて呼び直す。出した選択肢のほかにも候補が残っているときは、質問に `noneOfThese`（「どれでもない」）が付く。どの選択肢も合わないときは、その `skip` を入力の `skip` に付けて呼び直すと、出した 6 桁を外した次の最大 5 択が返る（属性の質問は挟まない。続けて選べば、外す 6 桁が足されていく）。
+2. **6 桁の質問（`kind: "heading6"`）**: 上位の候補を 6 桁ごとにまとめて、最大 5 択で返す。選択肢には、ほかの選択肢と違う所だけを抜いた文 `diffLabel`（日本語は `diffLabelJa`）と、税率 `dutyRate` が付く。選ばれた選択肢の `prefix` を付けて呼び直す。出した選択肢のほかにも候補が残っているときは、質問に `noneOfThese`（「どれでもない」）が付く。どの選択肢も合わないときは、その `skip` を入力の `skip` に付けて呼び直すと、出した 6 桁を外した次の最大 5 択が返る（属性の質問は挟まない。続けて選べば、外す 6 桁が足されていく）。
 3. **10 桁の質問（`kind: "leaf10"`）**: 残った候補から、最大 5 択の 10 桁を `diffLabel`・`dutyRate` つきで返す。
 
 ```sh
@@ -211,6 +212,18 @@ echo '{"name": "Womens tote bag", "skip": ["420292", "420291", "420222", "420221
 `"questionMode": "prefix"` を渡すと、木の分かれ目をそのまま聞く形になる（属性表の無い、前の版の一式でもこの形になる）: 頭の桁から順に見て、確度が `0.7` より低い最初の段を、最大 30 択で聞く。`"confirm": true` を足すと、確度の高い段も飛ばさずに頭から聞く。
 
 1 回の呼び出しで必ず答えが返り、実行ファイルは状態を持たない。質問は追加の欄なので、無視して 1 位だけを使ってもよい。
+
+### 日本語の品名
+
+6 桁までは HS の国際共通の区分なので、日本の関税率表（関税定率法の別表）にも同じ番号の行がある。応答には、その文をそのまま付ける。
+
+- `hsCode.descriptionJa`・`alternates[].descriptionJa`: 類・項・号の日本語の品名を ` > ` でつないだもの（6 桁まで）。英語の `description` は 10 桁までの道筋なので、長さは揃わない。
+- 6 桁の質問の選択肢の `labelJa`（号の文。6 桁に分かれていない項では項の文）と `diffLabelJa`、`"questionMode": "prefix"` の質問の 2・4・6 桁の選択肢の `labelJa`。
+- 8・10 桁（米国独自の区分）と 10 桁の質問の選択肢には、日本語の欄を付けない。欄を付けないときは、空の文字列も出さない。
+- 日本の表に項・号の行の無い番号（27.16。電気エネルギー）では、`descriptionJa` は類の題名だけになり（「鉱物性燃料及び鉱物油…」）、6 桁の選択肢に `labelJa` は付かない。
+- 文は表のまま（訳さない・書き換えない・古い仮名づかいも直さない）。足すのは、親子をつなぐ ` > ` と、品名が「その他のもの」の号の後ろに兄弟の品名を並べる「（…以外）」（英語の `Other (other than: …)` と同じ。240 字で切って「…」を付ける）だけ。
+- 表は e-Gov 法令検索から毎週取り直す（[改訂への追従](#改訂への追従)）。いまの表は 2026-06-01 施行の版。
+- 日本語の区画の無い一式（`v0.6.2` まで）では、日本語の欄は出ない（ほかの欄は同じ）。
 
 ### 確度と税率の読み方
 
@@ -636,6 +649,7 @@ GitHub のランナーで、同じ公開の入力 `64` 件を、実行系ごと�
 | 通販の商品名と正解 | Hugging Face の `ATH-MaaS/HSCodeComp` | Apache-2.0 | 評価だけ | 632 |
 | 日本の税関の事前教示回答（品目分類） | 税関ホームページの検索結果の一覧（品名・概要・税番） | 税関ホームページの利用規約（出典を書けば利用できる） | 学習（70%）と、日本語の評価（テスト用 20%・開発用 10%） | 9,039 行（学習 6,393・テスト用 1,788・開発用 858）。学習の側の 5% は、取り分けて残りを使う |
 | 英国の関税分類の裁定 | 英国歳入関税庁（HMRC）の「Search for Advance Tariff Rulings」の検索結果の一覧（品の説明・商品コード） | Open Government Licence v3.0 | 学習（6 桁までの正解） | 6,172 件（学習 5,874） |
+| 日本の関税率表の品名 | 関税定率法（明治四十三年法律第五十四号）の別表。e-Gov 法令検索の法令 API（v2）から取得。2026-06-01 施行の版 | 法令は著作権の目的にならない（著作権法第 13 条） | 応答の日本語の品名（6 桁まで）。学習には使っていない | 類 96・項 1,227・号 5,611 |
 
 ### 加工
 
@@ -657,6 +671,7 @@ GitHub のランナーで、同じ公開の入力 `64` 件を、実行系ごと�
    - 第 98・99 類のコードの行と、いまの木で 6 桁も解けない行（18,177 行）。
 9. **英国の裁定。** 一覧から、品の説明と商品コードを取る。正解は、コードの頭 6 桁（6 桁までは国際共通）。説明の最初の文を品名の代わりにして、「品名だけ」と「品名＋説明」の 2 通りの文にする。5% は学習に入れずに取り分けた。LLM は使っていない。
 10. **一式にまとめる。** 重みを混合 2/4-bit（一部 8-bit）にし、4-bit 節のベクトル・索引・木・行の文・税率と一緒に 1 つのファイルにする。
+11. **日本の関税率表の品名。** e-Gov の JSON の表から、番号（漢数字）ごとに類・項・号の文と、号の上の番号の無い行（HS の 1 段目のまとめ）を取り、`hts/ja/hs6_ja.json` にする（`hts/ja_labels.py`）。日本独自の細分の行は使わず、ふりがなは外す。一式を組み立てるたびに、この表から区画 `label_ja` を作り直す。日本の表に無い番号の行は空にして、組み立ては止めない（米国の版を先にする）。
 
 ### 配っていないもの
 
@@ -677,6 +692,8 @@ GitHub のランナーで、同じ公開の入力 `64` 件を、実行系ごと�
 - **再学習なしのバンドル自動更新**（`hts/rev_update.py`）: 学習済みの読み手・既存節ベクトルはそのまま使い回し、USITC JSON から 5 段木・公式文・税率・数量の単位・BMX・`leaf_attr` を再構築する。新設された葉のベクトルは **`blend`（親ベクトル＋読み手テキストの平均）** でゼロショット初期化する。疑似新設葉 80 葉を白紙から再構成する実験で **`blend` は Top-5 `92.7%` / Top-1 `69.8%` / 6 桁 `81.5%`**（残存葉回帰 `0`、`parent` 単独は `30.5%`）を回復し、実改訂 `Rev22 → Rev23`（型 A）では `16.4 秒` でスコア差 `0.00e+00`、過去の構造変化 `Rev22 → Rev10`（型 C・新設 86 葉）でも `62.7 秒`・Native+WASM 15/15 整合で更新できることを確認した。
 - **改訂の一式をパッケージにも出す**（`.github/workflows/wheels.yml` のジョブ `rev`・`rev-pypi`・`rev-npm`）: 人が下書きのリリース（`<もとの版>-hts-<関税表の版>`）を公開すると、その一式を PyPI の `zeiban-bundle` に出し（版は `<もとの版>.post<n>`。例 `0.6.2.post2026024`）、npm の `zeiban` を承認待ちに置く（版は `<もとの版>-hts.<n>`。持ち主が npm の画面で承認すると公開）。出す前に、一式の sha256 と関税表の版を確かめ、pip と npm のそれぞれに入れて動かす。`pip install -U zeiban` は、そのまま新しい一式を入れる。npm は `npm install zeiban@latest` で入る（`package.json` に `^0.6.2` のように範囲を書いていると、npm の決まりで、`-hts.` の付く版には自動では上がらない）。
 - **判例の取り消しの見張り**（`.github/workflows/bulletin.yml`、毎週）: 税関の週刊の公報から、判例の取り消し・変更の告示（判例番号・日付・代わりの判例・結論のコード）を抜き出す。判例の本文は残さない。確定した分類の告示の判例が参照データベース `zeiban-ref.sqlite` にあれば、その行を消した版を下書きのリリース（`<もとの版>-ref-<公報の号>`）に作り（`hts/ref_revoke.py`）、人が公開すると、README の取得の行（URL・sha256・件数・サイズ）をその版に合わせて main に push し、告示の issue を閉じる。配布物に影響のない告示の issue は、その場で閉じる。モデル本体と学習の行は、次の学習し直しのときに外す。
+
+- **日本の関税率表の取り直し**（`.github/workflows/ja-labels.yml`、毎週）: e-Gov から関税定率法を取り、関門（類・項・号の数、目録の欄、米国の最新の版の 6 桁で日本語のあるものが減らない）を通って中身が変わったときだけ、`hts/ja/hs6_ja.json` を main にコミットする。次に組み立てる一式から、新しい品名になる。通らなければ issue を立て、表は前のまま。
 
 ### モデルの側の備え
 
@@ -731,8 +748,8 @@ GitHub のランナーで、同じ公開の入力 `64` 件を、実行系ごと�
 | `releases/` | 関税率表の版ごとの JSON（gzip）と、索引 `index.json`（版の名前・日付・sha256・葉の数・型） |
 | `diffs/` | となり合う版の差分（増えた葉・消えた葉・文が変わった葉・消えた葉の行き先・型） |
 | `bulletins/` | 税関の公報から抜き出した、判例の取り消し・変更の告示 |
-| `hts/` | `tree.py`（JSON から木を作る）・`rev_diff.py`（差分）・`rev_remap.py`（正解の付け替え）・`rev_update.py`（再学習なし版更新）・`rev_verify.py`（組み立て直した一式の確かめ）・`watch.py`（版の見張り）・`bulletin.py`（公報の見張り） |
-| `.github/workflows/` | 見張りの定期実行（版は毎日、公報は毎週） |
+| `hts/` | `tree.py`（JSON から木を作る）・`rev_diff.py`（差分）・`rev_remap.py`（正解の付け替え）・`rev_update.py`（再学習なし版更新）・`rev_verify.py`（組み立て直した一式の確かめ）・`watch.py`（版の見張り）・`bulletin.py`（公報の見張り）・`ja_labels.py`（日本の関税率表の品名。表は `ja/hs6_ja.json`）・`ja_verify.py`（日本語の欄の確かめ） |
+| `.github/workflows/` | 見張りの定期実行（版は毎日、公報と日本の関税率表は毎週） |
 
 道具の自己確認:
 
@@ -742,6 +759,8 @@ python3 hts/rev_remap.py demo
 python3 hts/rev_update.py demo
 python3 hts/rev_verify.py demo
 python3 hts/bulletin.py demo
+python3 hts/ja_labels.py demo
+python3 hts/ja_verify.py demo
 python3 hts/rev_remap.py check 2026HTSRev10 2026HTSRev11
 python3 py/zeiban.py demo
 python3 py/zeiban_ref.py demo
@@ -758,6 +777,7 @@ python3 py/zeiban_ref.py demo
 - コードと、一式のファイル（重みを含む）は Apache License 2.0（`LICENSE`・`NOTICE`）。
 - 任意の参照コンパニオン `zeiban-ref.sqlite`（`NOTICE.ref-pack.txt`）は、USITC `2026HTSRev22` 法定注記（米国政府の著作物・パブリックドメイン）と `fklc/cbp-rulings-past-2012` の学習側裁定例（`< 2025-10-01`・MIT License、Copyright (c) 2026 Fatih Kilic）で構成されている。
 - 関税率表と税関の公報・判例は、米国政府の著作物。
+- 日本語の品名は、関税定率法（明治四十三年法律第五十四号）の別表の文（e-Gov 法令検索から取得）。法令は著作権の目的にならない（著作権法第 13 条）。
 - 読み手の土台のモデル: [`google/embeddinggemma-2`](https://huggingface.co/google/embeddinggemma-2)（Apache-2.0）。文の層の全 24 層（混合 2/4 ビット: `L0,1,2,23` 4 ビット＋ほか 20 層 2 ビット）を使い、語彙を 49,106 語に絞って学習し直した（`v0.3.0` の一式は、先頭の 6 層を 4 ビットで使う）。配布元のモデルカードには「Deployments must adhere to the [Gemma Prohibited Use Policy](https://ai.google.dev/gemma/prohibited_use_policy)」とある。
 - 語の一致の索引の語彙・語の区切り・節のベクトルの始めの値（と、`v0.2.x` までの一式の読み手の土台）: [`cl-nagoya/ruri-v3-30m`](https://huggingface.co/cl-nagoya/ruri-v3-30m)（Apache-2.0）。その土台は [`sbintuitions/modernbert-ja-30m`](https://huggingface.co/sbintuitions/modernbert-ja-30m)（MIT）。
 - 学習と索引に使ったデータ: “CROSS Rulings HTS Dataset for Tariff Classification by Flexify.AI Inc. (https://www.flexify.ai)”（Apache-2.0。問いの決まり文句を外し、コードを現行の版に付け替えて使った）、Amazon の Shopping Queries Dataset（ESCI、Apache-2.0）、Shopify の product-catalogue（Apache-2.0）、[`fklc/cbp-rulings-past-2012`](https://huggingface.co/datasets/fklc/cbp-rulings-past-2012)（MIT）。

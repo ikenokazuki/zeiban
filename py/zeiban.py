@@ -175,6 +175,26 @@ def diff_labels(seqs):
     return [' > '.join(s[lcp:]) if lcp < len(s) else (s[-1] if s else '') for s in seqs]
 
 
+def join_nonempty(parts):
+    """空でない文を ' > ' でつなぐ。全部空なら None（Rust の join_nonempty と同じ）。"""
+    return ' > '.join(x for x in parts if x) or None
+
+
+def ja_option_label(l2, l1):
+    """6 桁の選択肢の日本語の名前: 号の文。空なら（6 桁に分かれていない項）項の文。どちらも空なら None。"""
+    return l2 or l1 or None
+
+
+def read_labels_ja(man, sec, n_nodes):
+    """2・4・6 桁の節ごとの日本語の文（区画 label_ja。関税定率法の別表の文）。区画の無い一式では空の並び。"""
+    if 'label_ja' not in man['sections']:
+        return []
+    lines = bytes(sec('label_ja')).decode('utf-8').split('\n')
+    if len(lines) != sum(n_nodes[:3]):
+        raise ValueError('日本語の文の数が 2・4・6 桁の節の数と合わない')
+    return lines
+
+
 def apply_leaf_attr_filters(score, leaf_attr, schema, temp, filters, attr_mode='wsoft'):
     """全葉の対数スコア配列へ wsoft/soft/hard 属性フィルタを適用する。"""
     if not filters or leaf_attr is None or len(leaf_attr) != len(score):
@@ -316,6 +336,7 @@ class Zeiban:
         self.leaf_path = sec('leaf_path').astype(np.int64)
         self.codes = np.array([bytes(r).decode('ascii') for r in sec('leaves')])
         self.labels = bytes(sec('label')).decode('utf-8').split('\n')
+        self.labels_ja = read_labels_ja(man, sec, self.n_nodes)
         self.duty = [dict(zip(('general', 'special', 'other'), (line.split('\t') + ['', '', ''])[:3])) for line in bytes(sec('duty')).decode('utf-8').split('\n')]
         self.leaf_duty = sec('leaf_duty')
         # 数量の単位（関税表の「Unit of Quantity」の欄。公式の文字のまま）。単位の区画の無い一式では None
@@ -394,6 +415,9 @@ class Zeiban:
         man, lp = self.man, self.leaf_path
         label = lambda leaf, t: self.labels[self.offs[t] + lp[leaf, t]]
         desc = lambda leaf: ' > '.join(x for x in (label(leaf, t) for t in range(LEVELS)) if x)
+        label_ja = lambda leaf, t: self.labels_ja[self.offs[t] + lp[leaf, t]] if self.labels_ja and t < 3 else ''     # 8・10 桁の段には日本語が無い
+        desc_ja = lambda leaf: join_nonempty([label_ja(leaf, t) for t in range(3)])
+        with_ja = lambda d, **kv: {**d, **{k: v for k, v in kv.items() if v}}         # 日本語の欄は、文があるときだけ足す
         duty = lambda leaf: self.duty[self.leaf_duty[leaf]]
         units = lambda leaf: {} if self.units is None else {'units': list(self.units[self.leaf_units[leaf]])}
         code = lambda leaf: str(self.codes[leaf])
@@ -419,12 +443,12 @@ class Zeiban:
                 x = 1 / (1 + math.exp(-z))
                 conf[t] = x if t == LEVELS - 1 else max(x, conf[t + 1])               # 上の桁の確度は、下の桁より低くしない
             conf[:fixed] = [1.0] * fixed
-        out.update({'hsCode': {'code': code(first), 'description': desc(first)}, 'sixDigit': code(first)[:6], 'confidenceScore': conf[4] if conf else float(p[0])})
+        out.update({'hsCode': with_ja({'code': code(first), 'description': desc(first)}, descriptionJa=desc_ja(first)), 'sixDigit': code(first)[:6], 'confidenceScore': conf[4] if conf else float(p[0])})
         if conf:
             out['sixDigitConfidence'] = conf[2]
         out['dutyRate'] = duty(first)
         out.update(units(first))
-        out['alternates'] = [{'code': code(i), 'description': desc(i), 'probabilityMass': float(q), 'dutyRate': duty(i), **units(i)} for i, q in zip(top[1:], p[1:])]
+        out['alternates'] = [with_ja({'code': code(i), 'description': desc(i), 'probabilityMass': float(q), 'dutyRate': duty(i), **units(i)}, descriptionJa=desc_ja(i)) for i, q in zip(top[1:], p[1:])]
         out['questions'] = []
         if guided is None:
             guided = self.attr_schema is not None
@@ -482,6 +506,8 @@ class Zeiban:
                 if len(reps) > 1:
                     seqs = [[x for x in (label(lf, t) for t in range(3)) if x] for _, lf, _ in reps]
                     diffs = diff_labels(seqs)
+                    seqs_ja = [[x for x in (label_ja(lf, t) for t in range(3)) if x] for _, lf, _ in reps]
+                    diffs_ja = diff_labels(seqs_ja)
                     c = conf[2] if conf else reps[0][2]
                     ask = (conf[2] < man['tau'] or conf[4] < man['tau']) if conf else (reps[0][2] < man['tau'])
                     out['questions'].append({
@@ -491,8 +517,9 @@ class Zeiban:
                         'promptJa': '最も近い製品区分（6桁）はどれですか？',
                         'ask': ask,
                         'confidence': c,
-                        'options': [{'prefix': c6, 'label': label(lf, 2), 'diffLabel': diff, 'code': code(lf), 'probabilityMass': q, 'dutyRate': duty(lf)}
-                                    for (c6, lf, q), diff in zip(reps, diffs)],
+                        'options': [with_ja({'prefix': c6, 'label': label(lf, 2), 'diffLabel': diff, 'code': code(lf), 'probabilityMass': q, 'dutyRate': duty(lf)},
+                                            labelJa=ja_option_label(label_ja(lf, 2), label_ja(lf, 1)), diffLabelJa=dja if sja else None)
+                                    for (c6, lf, q), diff, sja, dja in zip(reps, diffs, seqs_ja, diffs_ja)],
                     })
                     if more:                                                          # 5 択のどれでもないとき用: この skip を付けて呼び直すと、次の候補が出る
                         out['questions'][-1]['noneOfThese'] = {'label': 'None of these', 'labelJa': 'どれでもない', 'skip': list(skip) + [r[0] for r in reps]}
@@ -547,7 +574,8 @@ class Zeiban:
                 o[1] += float(q)
             c = conf[t] if conf else next(iter(opts.values()))[1]
             out['questions'].append({'digits': 2 * t + 2, 'ask': c < man['tau'], 'confidence': c, 'options': [
-                {'prefix': code(i)[:2 * t + 2], 'label': label(i, t), 'code': code(i), 'probabilityMass': q, 'dutyRate': duty(i)} for i, q in opts.values()]})
+                with_ja({'prefix': code(i)[:2 * t + 2], 'label': label(i, t), 'code': code(i), 'probabilityMass': q, 'dutyRate': duty(i)},
+                        labelJa=ja_option_label(label_ja(i, t), label_ja(i, 1) if t == 2 else '')) for i, q in opts.values()]})
         if reader is self.ja:
             out['reader'] = 'ja'                                                      # 2 つ目の層（日本語）で読んだ印。もとの層で読んだ応答には付けない
         return out
@@ -649,6 +677,17 @@ def demo():
     assert diff_labels([['Ch1', 'Sub', 'Cotton'], ['Ch1', 'Sub', 'Polyester']]) == ['Cotton', 'Polyester']
     assert diff_labels([['Ch1', 'Sub'], ['Ch1', 'Sub']]) == ['Sub', 'Sub']
     assert abs(entropy([0.5, 0.5]) - math.log(2.0)) < 1e-12
+    # 日本語の品名（6 桁まで）: Rust と同じ決まり
+    assert join_nonempty(['類', '', '号']) == '類 > 号' and join_nonempty(['', '', '']) is None
+    assert ja_option_label('絵画', '印刷物') == '絵画' and ja_option_label('', '人髪') == '人髪' and ja_option_label('', '') is None
+    assert read_labels_ja({'sections': {}}, None, [1, 1, 1, 2, 3]) == []                        # 区画の無い一式では空
+    ja_sec = lambda k: np.frombuffer('類\n項\n'.encode('utf-8'), np.uint8)
+    assert read_labels_ja({'sections': {'label_ja': {}}}, ja_sec, [1, 1, 1, 2, 3]) == ['類', '項', '']
+    try:
+        read_labels_ja({'sections': {'label_ja': {}}}, ja_sec, [1, 2, 1, 2, 3])
+        raise SystemExit('日本語の文の数の違いを見逃した')
+    except ValueError:
+        pass
     demo_schema = {
         'alpha': 0.35, 'igMin': 0.10, 'maxOptions': 6, 'shortlist': 5, 'poolSize': 50,
         'attrs': [

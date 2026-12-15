@@ -212,6 +212,17 @@ fn entropy(probs: &[f64]) -> f64 {
     -probs.iter().filter(|&&p| p > 1e-12).map(|&p| p * p.ln()).sum::<f64>()
 }
 
+// 空でない文を ' > ' でつなぐ。全部空なら None
+fn join_nonempty(parts: &[&str]) -> Option<String> {
+    let v: Vec<&str> = parts.iter().copied().filter(|x| !x.is_empty()).collect();
+    (!v.is_empty()).then(|| v.join(" > "))
+}
+
+// 6 桁の選択肢の日本語の名前: 号の文。空なら（6 桁に分かれていない項）項の文。どちらも空なら None
+fn ja_option_label<'a>(l2: &'a str, l1: &'a str) -> Option<&'a str> {
+    [l2, l1].into_iter().find(|x| !x.is_empty())
+}
+
 fn diff_labels(seqs: &[Vec<&str>]) -> Vec<String> {
     if seqs.is_empty() {
         return Vec::new();
@@ -357,6 +368,7 @@ struct Model {
     k: usize,
     release: String,
     labels: Vec<&'static str>, // 節ごと（段の順）の公式の文（親から先の分）。古い一式には無い（空）
+    labels_ja: Vec<&'static str>, // 2・4・6 桁の節ごとの日本語の文（関税定率法の別表の文。親から先の分）。古い一式には無い（空）
     temp: f64,
     tau: f64,
     duty: Vec<&'static str>,      // 税率の 3 欄の組（一般・特恵・第 2 欄をタブで区切った行）。古い一式には無い（空）
@@ -466,6 +478,7 @@ impl Model {
             k: num("k")?,
             release: b.man["htsRelease"].as_str().unwrap_or("").to_string(),
             labels: if b.man["sections"]["label"].is_object() { std::str::from_utf8(b.get::<u8>("label")).context("label 区画が UTF-8 でない")?.split('\n').collect() } else { Vec::new() },
+            labels_ja: if b.man["sections"]["label_ja"].is_object() { std::str::from_utf8(b.get::<u8>("label_ja")).context("label_ja 区画が UTF-8 でない")?.split('\n').collect() } else { Vec::new() },
             temp: b.man["temp"].as_f64().unwrap_or(2.0),
             tau: b.man["tau"].as_f64().unwrap_or(0.7),
             duty: if b.man["sections"]["duty"].is_object() { std::str::from_utf8(b.get::<u8>("duty")).context("duty 区画が UTF-8 でない")?.split('\n').collect() } else { Vec::new() },
@@ -541,6 +554,9 @@ impl Model {
         }
         if !m.labels.is_empty() && m.labels.len() != total {
             bail!("公式の文の数が節の数と合わない");
+        }
+        if !m.labels_ja.is_empty() && m.labels_ja.len() != m.n_nodes[..3].iter().sum::<usize>() {
+            bail!("日本語の文の数が 2・4・6 桁の節の数と合わない");
         }
         if !m.duty.is_empty() && (m.leaf_duty.len() != m.n_nodes[4] || m.leaf_duty.iter().any(|&i| i as usize >= m.duty.len())) {
             bail!("税率の区画が葉の数と合わない");
@@ -674,6 +690,20 @@ impl Model {
         (0..5).map(|t| self.label(leaf, t)).filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" > ")
     }
 
+    // 段 t の節の日本語の文（親から先の分）。8・10 桁の段と、日本語の区画の無い一式では空
+    fn label_ja(&self, leaf: usize, t: usize) -> &str {
+        if t >= 3 {
+            return "";
+        }
+        let at: usize = self.n_nodes[..t].iter().sum();
+        self.labels_ja.get(at + self.leaf_path[leaf * 5 + t] as usize).copied().unwrap_or("")
+    }
+
+    // 葉の 6 桁までの日本語の文（類・項・号の文のうち空でないものをつないだもの）。日本語が無ければ None
+    fn description_ja(&self, leaf: usize) -> Option<String> {
+        join_nonempty(&[self.label_ja(leaf, 0), self.label_ja(leaf, 1), self.label_ja(leaf, 2)])
+    }
+
     // 葉の税率の欄（関税表の基本の税率。第 99 類の追加の関税・脚注は入らない）。古い一式では null
     fn duty_rate(&self, leaf: usize) -> Value {
         let Some(line) = self.leaf_duty.get(leaf).and_then(|&i| self.duty.get(i as usize)) else { return Value::Null };
@@ -714,6 +744,9 @@ impl Model {
             }
         });
         o["hsCode"] = json!({ "code": self.code(first), "description": self.description(first) });
+        if let Some(d) = self.description_ja(first) {
+            o["hsCode"]["descriptionJa"] = json!(d);
+        }
         o["sixDigit"] = json!(&self.code(first)[..6]);
         o["confidenceScore"] = json!(conf.map_or(p[0], |v| v[4]));
         if let Some(v) = conf {
@@ -731,6 +764,9 @@ impl Model {
             .skip(1)
             .map(|(x, q)| {
                 let mut a = json!({ "code": self.code(x.1), "description": self.description(x.1), "probabilityMass": q, "dutyRate": self.duty_rate(x.1) });
+                if let Some(d) = self.description_ja(x.1) {
+                    a["descriptionJa"] = json!(d);
+                }
                 if let Some(u) = self.units(x.1) {
                     a["units"] = u;
                 }
@@ -796,10 +832,22 @@ impl Model {
                     if reps.len() > 1 {
                         let seqs: Vec<Vec<&str>> = reps.iter().map(|&(_, lf, _)| (0..=2).map(|t| self.label(lf, t)).filter(|s| !s.is_empty()).collect()).collect();
                         let diffs = diff_labels(&seqs);
+                        let seqs_ja: Vec<Vec<&str>> = reps.iter().map(|&(_, lf, _)| (0..=2).map(|t| self.label_ja(lf, t)).filter(|s| !s.is_empty()).collect()).collect();
+                        let diffs_ja = diff_labels(&seqs_ja);
                         let options: Vec<Value> = reps
                             .iter()
                             .zip(&diffs)
-                            .map(|(&(c6, lf, q), diff)| json!({ "prefix": c6, "label": self.label(lf, 2), "diffLabel": diff, "code": self.code(lf), "probabilityMass": q, "dutyRate": self.duty_rate(lf) }))
+                            .zip(seqs_ja.iter().zip(&diffs_ja))
+                            .map(|((&(c6, lf, q), diff), (sja, dja))| {
+                                let mut v = json!({ "prefix": c6, "label": self.label(lf, 2), "diffLabel": diff, "code": self.code(lf), "probabilityMass": q, "dutyRate": self.duty_rate(lf) });
+                                if let Some(l) = ja_option_label(self.label_ja(lf, 2), self.label_ja(lf, 1)) {
+                                    v["labelJa"] = json!(l);
+                                }
+                                if !sja.is_empty() && !dja.is_empty() {
+                                    v["diffLabelJa"] = json!(dja);
+                                }
+                                v
+                            })
                             .collect();
                         let c = conf.map_or(reps[0].2, |v| v[2]);
                         let ask = conf.map_or(reps[0].2 < self.tau, |v| v[2] < self.tau || v[4] < self.tau);
@@ -870,7 +918,17 @@ impl Model {
                     None => opts.push((x.1, *q)),
                 }
             }
-            let options: Vec<Value> = opts.iter().map(|&(leaf, q)| json!({ "prefix": &self.code(leaf)[..d], "label": self.label(leaf, t), "code": self.code(leaf), "probabilityMass": q, "dutyRate": self.duty_rate(leaf) })).collect();
+            let options: Vec<Value> = opts
+                .iter()
+                .map(|&(leaf, q)| {
+                    let mut v = json!({ "prefix": &self.code(leaf)[..d], "label": self.label(leaf, t), "code": self.code(leaf), "probabilityMass": q, "dutyRate": self.duty_rate(leaf) });
+                    // 日本語は 2・4・6 桁の段だけ（6 桁の段で空なら、項の文）
+                    if let Some(l) = ja_option_label(self.label_ja(leaf, t), if t == 2 { self.label_ja(leaf, 1) } else { "" }) {
+                        v["labelJa"] = json!(l);
+                    }
+                    v
+                })
+                .collect();
             // 聞く目安: 1 位の選択肢が正しい確率（確度。合わせ込みが無い一式では、確率の合計）が tau より低い
             let c = conf.map_or(opts[0].1, |v| v[t]);
             qs.push(json!({ "digits": d, "ask": c < self.tau, "confidence": c, "options": options }));
@@ -1172,6 +1230,19 @@ mod tests {
         assert!(near(level_conf(&c, &[0.5; 5], Some(&[0.9; 5]), 0.0, 0), [0.9; 5]));
         let c0 = [[0.3, 0.7, 0.2, 0.1, 0.0]; 5];
         assert!(near(level_conf(&c0, &m, Some(&[0.9; 5]), -1.5, 0), level_conf(&c0, &m, None, -1.5, 0)));
+    }
+
+    #[test]
+    fn test_join_nonempty() {
+        assert_eq!(join_nonempty(&["類", "", "号"]), Some("類 > 号".to_string()));
+        assert_eq!(join_nonempty(&["", "", ""]), None);
+    }
+
+    #[test]
+    fn test_ja_option_label() {
+        assert_eq!(ja_option_label("絵画", "印刷物"), Some("絵画"));
+        assert_eq!(ja_option_label("", "人髪"), Some("人髪"));
+        assert_eq!(ja_option_label("", ""), None);
     }
 
     #[test]
