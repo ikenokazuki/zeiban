@@ -5,7 +5,10 @@
 
   python3 hts/ja_labels.py demo                      自己確かめ（通信しない）
   python3 hts/ja_labels.py build <e-Gov の JSON> <出力の表>
+  python3 hts/ja_labels.py update --input <e-Gov の JSON> --table hts/ja/hs6_ja.json --releases releases
+      取り直し（毎週の workflow）。終わりの番号: 0 変わらない・10 変わって書いた・2 関門を通らない（表は書かない）
 """
+import gzip
 import json
 import re
 import sys
@@ -90,10 +93,56 @@ def parse_law(law: dict) -> dict:
     return table
 
 
+def _dumps(table: dict) -> str:
+    return json.dumps(table, ensure_ascii=False, indent=1, sort_keys=True) + '\n'
+
+
 def save(table: dict, path: Path) -> None:
     """表を書く。取得日は入れない（中身が同じなら同じバイトになるように）。"""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(table, ensure_ascii=False, indent=1, sort_keys=True) + '\n', encoding='utf-8')
+    path.write_text(_dumps(table), encoding='utf-8')
+
+
+MINS = (96, 1200, 5500)                         # 関門: 類・項・号の数の下限（2026-06-01 施行の表は 96・1,227・5,611）
+META_KEYS = ('lawId', 'lawNum', 'enforced', 'revisionId')
+
+
+def us6(releases: Path) -> set[str]:
+    """最新の米国の版（releases/index.json で日付の一番新しいもの）の 6 桁の番号。"""
+    idx = json.loads((releases / 'index.json').read_text(encoding='utf-8'))
+    latest = max(enumerate(idx), key=lambda e: (e[1]['date'], e[0]))[1]
+    j = json.loads(gzip.open(releases / latest['file'], 'rt', encoding='utf-8').read())
+    recs = j['records'] if isinstance(j, dict) else j
+    return {d[:6] for r in recs if len(d := re.sub(r'\D', '', r.get('htsno') or '')) >= 6}
+
+
+def update_from(law: dict, table_path: Path, releases: Path, mins: tuple = MINS) -> tuple[int, str]:
+    """e-Gov の JSON → 表の取り直し。(0 変わらない | 10 変わって書いた | 2 関門を通らない, 知らせの文)。
+    関門を通らなければ表は書かない（形の変わった JSON から、黙って少ない表を作らない）。"""
+    try:
+        new = parse_law(law)
+    except Exception as e:                      # 目録の欄が無いなど、JSON の形が変わった
+        return 2, f'関門: e-Gov の JSON を読めない（{type(e).__name__}: {e}）'
+    old = json.loads(table_path.read_text(encoding='utf-8')) if table_path.exists() else None
+    bad = []
+    n = (len(new['chapters']), len(new['headings']), len(new['subheadings']))
+    if any(x < m for x, m in zip(n, mins)):
+        bad.append(f'類・項・号の数が少ない（{n[0]}・{n[1]}・{n[2]}。下限 {mins[0]}・{mins[1]}・{mins[2]}）')
+    if not all(new['meta'].get(k) for k in META_KEYS):
+        bad.append('目録の欄（法令 ID・法令番号・施行日・改正の ID）が欠けた')
+    if old is not None:
+        codes6 = us6(releases)
+        has = lambda t: {c for c in codes6 if (t['subheadings'].get(c) or {}).get('text')}
+        if len(has(new)) < len(has(old)):
+            lost = sorted(has(old) - has(new))
+            bad.append(f"米国の最新の版の 6 桁で日本語のあるものが減った（{len(has(old))} → {len(has(new))}。消えた番号 {'、'.join(lost[:20])}{' ほか' if len(lost) > 20 else ''}）")
+    if bad:
+        return 2, '関門を通らない: ' + ' / '.join(bad)
+    if old is not None and _dumps(old) == _dumps(new):
+        return 0, f"変わらない（施行日 {new['meta']['enforced']}）"
+    moved = 0 if old is None else sum(old[k].get(c) != new[k].get(c) for k in ('chapters', 'headings', 'subheadings') for c in set(old[k]) | set(new[k]))
+    save(new, table_path)
+    return 10, f"書いた: 施行日 {new['meta']['enforced']}・類 {n[0]}・項 {n[1]}・号 {n[2]}・変わった番号 {moved}"
 
 
 OTHER = 'その他のもの'
@@ -249,6 +298,36 @@ def demo():
         '999910': {'text': 'あ' * 300, 'group': None}, '999990': {'text': 'その他のもの', 'group': None}}}
     cut = labels_ja(long, [['99'], ['9999'], ['999910', '999990']], ['x', 'h', 'a', 'b'])[3]
     assert cut == 'その他のもの（' + 'あ' * OTHER_MAX + '…以外）', cut                    # 兄弟の文が長すぎたら切る
+
+    # 取り直し（update_from）: 関門を通らなければ書かない・同じなら書かない・変われば書く
+    import tempfile
+    mins = (5, 7, 10)                                                              # フィクスチャの類・項・号の数
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        rel = td / 'releases'
+        rel.mkdir()
+        recs = [{'htsno': h, 'indent': '0'} for h in ('4911.91.20.40', '0501.00.00.00', '2716.00.00.00')]
+        with gzip.open(rel / 'SYN2.json.gz', 'wt', encoding='utf-8') as f:
+            json.dump({'release': 'SYN2', 'records': recs}, f)
+        (rel / 'index.json').write_text(json.dumps([{'name': 'SYN1', 'date': '2026-01-01', 'file': 'missing.json.gz'},
+                                                    {'name': 'SYN2', 'date': '2026-02-01', 'file': 'SYN2.json.gz'}]), encoding='utf-8')
+        table_path = td / 'hs6_ja.json'
+        assert update_from(_fixture(FIXTURE_ROWS), table_path, rel, mins)[0] == 10        # 表が無ければ書く
+        before = table_path.read_bytes()
+        assert update_from(_fixture(FIXTURE_ROWS), table_path, rel, mins)[0] == 0         # 同じ中身なら書かない
+        broken = _fixture([{**r, 'children': r['children'] + [r['children'][-1]]} for r in FIXTURE_ROWS])   # 表の列が 1 つ増えた
+        code, msg = update_from(broken, table_path, rel, mins)
+        assert code == 2 and '関門' in msg and table_path.read_bytes() == before, msg
+        lost = _fixture([r for r in FIXTURE_ROWS if '四九一一・九一' not in json.dumps(r, ensure_ascii=False)] + [_row('九九・九九', '新しい項', ''), _row('九九九九・九九', '新しい号', '')])
+        code, msg = update_from(lost, table_path, rel, mins)                              # 数は足りるが、米国の 6 桁で日本語のあるものが減った
+        assert code == 2 and '491191' in msg and table_path.read_bytes() == before, msg
+        meta_gone = _fixture(FIXTURE_ROWS)
+        meta_gone['revision_info']['amendment_enforcement_date'] = ''
+        assert update_from(meta_gone, table_path, rel, mins)[0] == 2                     # 目録の欄が欠けた
+        changed = _fixture([_row('四九一一・九一', '絵画、デザイン及び写真（改）', '無税') if '四九一一・九一' in json.dumps(r, ensure_ascii=False) else r for r in FIXTURE_ROWS])
+        code, msg = update_from(changed, table_path, rel, mins)
+        assert code == 10 and json.loads(table_path.read_text(encoding='utf-8'))['subheadings']['491191']['text'] == '絵画、デザイン及び写真（改）', msg
+        assert '2026-06-01' in msg                                                       # 施行日を知らせる
     print('ok')
 
 
@@ -256,6 +335,15 @@ def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else ''
     if cmd == 'demo':
         return demo()
+    if cmd == 'update':
+        import argparse
+        ap = argparse.ArgumentParser(prog='ja_labels.py update')
+        for k in ('--input', '--table', '--releases'):
+            ap.add_argument(k, type=Path, required=True)
+        a = ap.parse_args(sys.argv[2:])
+        code, msg = update_from(json.loads(a.input.read_text(encoding='utf-8')), a.table, a.releases)
+        print(msg)
+        sys.exit(code)
     if cmd == 'build' and len(sys.argv) == 4:
         table = parse_law(json.loads(Path(sys.argv[2]).read_text(encoding='utf-8')))
         save(table, Path(sys.argv[3]))
