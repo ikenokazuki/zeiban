@@ -96,6 +96,60 @@ def save(table: dict, path: Path) -> None:
     path.write_text(json.dumps(table, ensure_ascii=False, indent=1, sort_keys=True) + '\n', encoding='utf-8')
 
 
+OTHER = 'その他のもの'
+OTHER_MAX = 240                                 # rev_update.py と同じ。兄弟の品名をつないだ部分の上限
+
+
+def _other(name: str, siblings: list[str]) -> str:
+    """品名がちょうど「その他のもの」なら、兄弟の品名を並べて「その他のもの（…以外）」にする。"""
+    names = [s for s in siblings if s and s != OTHER]
+    if name != OTHER or not names:
+        return name
+    joined = '、'.join(names)
+    if len(joined) > OTHER_MAX:
+        joined = joined[:OTHER_MAX] + '…'
+    return f'{OTHER}（{joined}以外）'
+
+
+def labels_ja(table: dict, codes: list[list[str]], en_labels: list[str]) -> list[str]:
+    """2・4・6 桁の節ごとの日本語の行（英語の label と同じ順・同じ長さ）。
+    段 0 は類の題名、段 1 は項の文（空なら <項>00 の号の文）、段 2 は「[まとめ > ]号の文」。
+    英語の段 2 の行が空なら日本語も空。表に無い番号は空。"""
+    subs = table['subheadings']
+    peers = {}
+    for c in sorted(subs):
+        peers.setdefault(c[:4], []).append(c)
+
+    def key(c):                                 # 項の中の 1 段目: まとめ（頭の 5 桁と文）か、まとめに入らない号
+        return (c[:5], subs[c]['group']) if subs[c]['group'] else c
+
+    def level2(c):
+        s = subs.get(c)
+        if not s or not s['text']:
+            return ''
+        k, items = key(c), {}
+        for d in peers[c[:4]]:
+            items.setdefault(key(d), subs[d]['group'] or subs[d]['text'])
+        level1_others = [n for kk, n in items.items() if kk != k]
+        if not s['group']:
+            return _other(s['text'], level1_others)
+        members = [subs[d]['text'] for d in peers[c[:4]] if d != c and key(d) == k]
+        return _other(s['group'], level1_others) + ' > ' + _other(s['text'], members)
+
+    lines = [table['chapters'].get(c, '') for c in codes[0]]
+    lines += [table['headings'].get(c) or (subs.get(c + '00') or {}).get('text', '') for c in codes[1]]
+    off = len(lines)
+    lines += [level2(c) if en_labels[off + i] else '' for i, c in enumerate(codes[2])]
+    if len(lines) != len(en_labels):
+        raise ValueError(f'節の数 {len(lines)} と英語の行の数 {len(en_labels)} が合わない')
+    return lines
+
+
+def missing6(table: dict, codes6: list[str]) -> list[str]:
+    """日本語の表に文が無い 6 桁の番号（分かれていない項の <項>00 も、表に無ければ入る）。"""
+    return [c for c in codes6 if not (table['subheadings'].get(c) or {}).get('text')]
+
+
 def _row(*cols):
     """e-Gov の形を真似た表の行（確かめ用）。列ごとに Sentence の文を並べる。"""
     return {'tag': 'TableRow', 'attr': {}, 'children': [
@@ -167,6 +221,34 @@ def demo():
     assert t['subheadings']['291631']['group'] == '芳香族モノカルボン酸並びにその酸無水物'
     assert t['meta'] == {'lawId': '143AC0000000054', 'lawNum': '明治四十三年法律第五十四号', 'enforced': '2026-06-01',
                          'revisionId': '143AC0000000054_20260601_508AC0000000005'}
+
+    # 節ごとの日本語の行（英語の label と同じ「親から先の分」）
+    codes = [['02', '05', '49'], ['0207', '0501', '4911'], ['020751', '050100', '491110', '491191', '491199']]
+    en = ['MEAT…', 'ANIMAL…', 'PRINTED…', 'Meat…', 'Human hair…', 'Other printed matter…',
+          'Of geese: > Not cut in pieces, fresh or chilled', '', 'Trade advertising material…', 'Other: > Pictures…', 'Other: > Other…']
+    lines = labels_ja(t, codes, en)
+    assert len(lines) == len(en)
+    assert lines[2] == t['chapters']['49'] and lines[5] == 'その他の印刷物（印刷した絵画及び写真を含む。）'
+    assert lines[4].startswith('人髪') and lines[7] == ''                # 6 桁に分かれていない項: 文は 4 桁の段、6 桁の段は空
+    assert lines[6] == 'がちようのもの > 分割してないもの（生鮮のもの及び冷蔵したものに限る。）'
+    assert lines[8] == '広告、商業用カタログその他これらに類する物品'
+    assert lines[9] == 'その他のもの（広告、商業用カタログその他これらに類する物品以外） > 絵画、デザイン及び写真', lines[9]
+    assert lines[10] == 'その他のもの（広告、商業用カタログその他これらに類する物品以外） > その他のもの（絵画、デザイン及び写真以外）', lines[10]
+    assert labels_ja(t, [['27'], ['2716'], ['271600']], ['MINERAL…', 'Electrical energy', 'x'])[1:] == ['', '']   # 表に無い番号は空
+    assert missing6(t, ['271600', '491191', '050100']) == ['271600']   # 分かれていない項（英語の 6 桁の行は空）でも、表に無ければ報告する
+    # 組み立てた文は、表の文と決まったつなぎ（' > '・'（'・'以外）'・'、'・'…'）だけでできている
+    pieces = set(t['chapters'].values()) | set(t['headings'].values()) | {x['text'] for x in t['subheadings'].values()} | {x['group'] for x in t['subheadings'].values() if x['group']}
+    for line in lines:
+        rest = line
+        for piece in sorted((x for x in pieces if x), key=len, reverse=True):
+            rest = rest.replace(piece, '')
+        for joint in (' > ', '以外）', '（', '、', '…'):
+            rest = rest.replace(joint, '')
+        assert rest == '', (line, rest)
+    long = {'meta': {}, 'chapters': {'99': 'x'}, 'headings': {'9999': 'h'}, 'subheadings': {
+        '999910': {'text': 'あ' * 300, 'group': None}, '999990': {'text': 'その他のもの', 'group': None}}}
+    cut = labels_ja(long, [['99'], ['9999'], ['999910', '999990']], ['x', 'h', 'a', 'b'])[3]
+    assert cut == 'その他のもの（' + 'あ' * OTHER_MAX + '…以外）', cut                    # 兄弟の文が長すぎたら切る
     print('ok')
 
 
