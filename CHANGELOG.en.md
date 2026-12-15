@@ -10,6 +10,7 @@ This file is a shorter English version of the Japanese [CHANGELOG.md](CHANGELOG.
 
 | Version | Date | Main change | Bundle (`zeiban.bin`) |
 |---|---|---|---|
+| [v0.7.0](#v070) | 2026-12-15 | Japanese names up to 6 digits (as in Japan's Customs Tariff Act) in the response; weekly refetch of Japan's table. Answers and confidence unchanged | `81.2 MB` (section `label_ja` added; `2026HTSRev24`) |
 | [v0.6.2](#v062) | 2026-12-08 | The pip package, the npm package with the bundle inside, dedicated ARM64 kernels (NEON, about 3 times as fast). Answers and confidence unchanged | `80.2 MB` (same file as v0.6.1) |
 | [v0.6.1](#v061) | 2026-12-05 | An invalid line no longer stops the process; units of quantity (`units`) in the response; answers and confidence unchanged | `80.2 MB` (two sections added) |
 | [v0.6.0](#v060) | 2026-12-04 | "None of these" (the next five options) on the 6-digit question; bundle and answers without questions unchanged | `80.2 MB` (same file as v0.5.1) |
@@ -22,18 +23,23 @@ This file is a shorter English version of the Japanese [CHANGELOG.md](CHANGELOG.
 
 ## Using earlier bundles
 
-Earlier bundles (`v0.1.0`–`v0.6.0`) remain in the releases. The `v0.6.1` binary also reads `v0.6.0` and `v0.5.1` (these two share the same bundle files, without the units sections, so `units` is not returned), `v0.5.0` (`80.2 MB`; same `zeiban.bin` as `v0.5.1`, manifest without `calib2`), `v0.4.0` (`80.1 MB`, sha256 `0f9f87623057465ff58b2eea96b1e84efbdbd8b87b2c397eaaa6e8ab12b55fc4`), `v0.3.0` (`55.1 MB`, sha256 `5413a838519cb1cf2d27ea4c9043e37d84aef5dcb85735da28628db9dbd919f1`), and `v0.2.1` (`61.0 MB`, `6–36 ms`, sha256 `ba2f7883e9d37315c2c64137bd3fbe8d420eb0d552aa9e808b6e43b78a9653e0`) bundles (automatically falling back to legacy `"prefix"` questions when `leaf_attr` is absent). To use one, replace `v0.6.1` in the download URLs of the README with that version. A `v0.5.0` binary given a bundle from `v0.5.1` on ignores `calib2` and answers exactly as `v0.5.0` did. Binaries up to `v0.5.1` ignore the input `skip`. Binaries up to `v0.6.0` exit on an invalid line.
+Earlier bundles (`v0.1.0`–`v0.6.2`) remain in the releases. The `v0.7.0` binary also reads `v0.6.2` and `v0.6.1` (these two share the same bundle files, `80.2 MB`, sha256 `4998c1c7408b69c29f33c69f8d8eeb106fa2fc915703cb2064dd9e6778d51841`, without the Japanese section, so no Japanese fields are returned), `v0.6.0` and `v0.5.1` (these two share the same bundle files, without the units sections, so `units` is not returned), `v0.5.0` (`80.2 MB`; same `zeiban.bin` as `v0.5.1`, manifest without `calib2`), `v0.4.0` (`80.1 MB`, sha256 `0f9f87623057465ff58b2eea96b1e84efbdbd8b87b2c397eaaa6e8ab12b55fc4`), `v0.3.0` (`55.1 MB`, sha256 `5413a838519cb1cf2d27ea4c9043e37d84aef5dcb85735da28628db9dbd919f1`), and `v0.2.1` (`61.0 MB`, `6–36 ms`, sha256 `ba2f7883e9d37315c2c64137bd3fbe8d420eb0d552aa9e808b6e43b78a9653e0`) bundles (automatically falling back to legacy `"prefix"` questions when `leaf_attr` is absent). To use one, replace `v0.7.0` in the download URLs of the README with that version. A `v0.5.0` binary given a bundle from `v0.5.1` on ignores `calib2` and answers exactly as `v0.5.0` did. Binaries up to `v0.5.1` ignore the input `skip`. Binaries up to `v0.6.0` exit on an invalid line.
 
 - The response field `reader` is present (`"ja"`) only when a `v0.2.x` bundle answers with its Japanese second reader. Bundles from `v0.3.0` on never emit it.
 - The Python implementation (`py/zeiban.py`) also loads `v0.3.0` bundles (`8/8` agreement with the native binary) and `v0.2.x` bundles (`Zeiban('bundle', 'zeiban-encoder')`).
-- On Hugging Face, earlier versions are at revisions `v0.6.0`, `v0.5.1`, `v0.5.0`, `v0.4.0`, and `v0.2.1` (`v0.3.0` is on GitHub Releases only).
+- On Hugging Face, earlier versions are at revisions `v0.6.2`, `v0.6.1`, `v0.6.0`, `v0.5.1`, `v0.5.0`, `v0.4.0`, and `v0.2.1` (`v0.3.0` is on GitHub Releases only).
 
-## Unreleased
+## v0.7.0
+
+2026-12-15. Japanese names (up to 6 digits) in the response. **Answers, confidence and English wording are the same as `v0.6.2`.** The bundle is built from the current `2026HTSRev24` and gains the section `label_ja` (`81.2 MB`).
 
 - **Japanese names up to 6 digits.** Responses now carry `descriptionJa` on `hsCode` and `alternates` (the Japanese names of the chapter, heading and subheading joined with ` > `), `labelJa` and `diffLabelJa` on the options of the 6-digit question, and `labelJa` on the 2-, 4- and 6-digit options of `"questionMode": "prefix"` questions. The wording is that of the annex of Japan's Customs Tariff Act (e-Gov Law Search; version in force from 2026-06-01), as published. 8 and 10 digits (US-specific lines) and the options of the 10-digit question stay English only. For a number with no heading or subheading line in Japan's schedule (27.16), `descriptionJa` is the chapter title only.
 - **New bundle section `label_ja`** (one Japanese line per 2-, 4- and 6-digit node; about 0.9 MB). It is recreated from `hts/ja/hs6_ja.json` on every bundle build. The `v0.6.2` binary ignores it (same responses); the new binary gives no Japanese fields on earlier bundles (other fields unchanged).
 - **Answers, confidence and English wording are unchanged** (same weights). On the `2026HTSRev24` bundle, the responses to 68 inputs minus the Japanese fields are identical, character for character, to those of the `v0.6.2` binary and WebAssembly (`hts/ja_verify.py`).
 - **Weekly refetch of Japan's tariff schedule** (`.github/workflows/ja-labels.yml`). The table is committed to main only when it changed and passes its checks; otherwise an issue is opened. A missing Japanese line never stops the build of a US revision bundle.
+- **Speed and memory** (the same 128 public texts and machine as in the README): peak resident memory `117.85 → 118.81 MB` (the mapped Japanese section), median per item `114.03 → 114.74 ms`, p95 `404.31 → 424.98 ms` (within run-to-run variation).
+- **The pip package `zeiban` `0.7.0` uses `zeiban-bundle` `0.7.0`** (the bundle with the Japanese section); the npm package `zeiban` `0.7.0` ships the same bundle.
+- The release binary is built without the build machine's folder paths (`--remap-path-prefix`).
 - The README no longer says that every question comes in English and Japanese (the options of the 10-digit question have always been English only).
 
 ## v0.6.2

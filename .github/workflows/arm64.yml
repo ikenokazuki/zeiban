@@ -30,16 +30,16 @@ jobs:
           uname -a
           (lscpu 2>/dev/null || sysctl -n machdep.cpu.brand_string) | head -20
           rustc --version && cargo --version && node --version && python --version
-      - name: Download the v0.6.1 bundle and zeiban.wasm
+      - name: Download the v0.7.0 bundle and zeiban.wasm
         run: |
           mkdir -p b
           for f in zeiban.bin zeiban.json zeiban.wasm; do
-            curl -fsSL --retry 3 -o "b/$f" "https://github.com/ikenokazuki/zeiban/releases/download/v0.6.1/$f"
+            curl -fsSL --retry 3 -o "b/$f" "https://github.com/ikenokazuki/zeiban/releases/download/v0.7.0/$f"
           done
           cd b && shasum -a 256 -c <<'SUMS'
-          4998c1c7408b69c29f33c69f8d8eeb106fa2fc915703cb2064dd9e6778d51841  zeiban.bin
-          8e361728f175e67dd02367b9536fae454b224ea1f00366f51a595922c2f944df  zeiban.json
-          7a56eb55c10aaa96a7bef573d52f251cc1314c7d1d8bb4b1b3fc3fa07543f605  zeiban.wasm
+          d117e9fdf841a69a3303675e3afcf10a898bd80bf135e5a9e162f062501ee6bb  zeiban.bin
+          518f80e7338b9dc0e18abcadd26f5445ddeba534f84100551629776bdb3ed42d  zeiban.json
+          26d2ac14d095c6fbd89b91ae6dabf10049b9b53afee24a8053fb48196d0b904c  zeiban.wasm
           SUMS
       - name: Build the native binary
         run: cargo build --release --locked --manifest-path rs/Cargo.toml

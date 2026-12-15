@@ -113,15 +113,15 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - name: Download the v0.6.1 bundle
+      - name: Download the v0.7.0 bundle
         run: |
           cd python-bundle/zeiban_bundle
           for f in zeiban.bin zeiban.json; do
-            curl -fsSL --retry 3 -o "$f" "https://github.com/ikenokazuki/zeiban/releases/download/v0.6.1/$f"
+            curl -fsSL --retry 3 -o "$f" "https://github.com/ikenokazuki/zeiban/releases/download/v0.7.0/$f"
           done
           sha256sum -c <<'SUMS'
-          4998c1c7408b69c29f33c69f8d8eeb106fa2fc915703cb2064dd9e6778d51841  zeiban.bin
-          8e361728f175e67dd02367b9536fae454b224ea1f00366f51a595922c2f944df  zeiban.json
+          d117e9fdf841a69a3303675e3afcf10a898bd80bf135e5a9e162f062501ee6bb  zeiban.bin
+          518f80e7338b9dc0e18abcadd26f5445ddeba534f84100551629776bdb3ed42d  zeiban.json
           SUMS
           cp ../../LICENSE ../../NOTICE .
       - name: Build the data wheel
