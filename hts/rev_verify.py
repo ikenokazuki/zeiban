@@ -116,6 +116,15 @@ def compare(base, new, same_tree):
     return keep, diff, bad
 
 
+def ja_line(stats):
+    """報告の、日本語の品名の 1 行（stats に無ければ書かない）。"""
+    if 'ja_missing6' not in stats:
+        return []
+    m = stats['ja_missing6']
+    head = '、'.join(m[:20]) + (f' ほか {len(m) - 20} 件' if len(m) > 20 else '')
+    return [f'- 日本語の品名（6 桁まで）: 日本語の無い 6 桁 {len(m)} 件' + (f'（{head}）' if m else '')]
+
+
 def check(a):
     man0, leaves0 = bundle_leaves(a.base)
     man, leaves = bundle_leaves(a.new)
@@ -152,6 +161,7 @@ def check(a):
           f"**確かめ: {'通らなかった' if bad else '通った'}**", '',
           f"- 葉の数: {len(leaves0)} → {len(leaves)}（増えた {stats.get('born_leaves', '—')}・消えた {stats.get('gone_leaves', '—')}。公式の文から作ったベクトルの節 {stats.get('zeroshot_nodes', '—')}・そのまま写した節 {stats.get('copied_nodes', '—')}）",
           f"- 合成の品 {len(FIXTURES)} 件: 実行ファイルと WASM の 1 位の一致 {fmt(agree, '.0%')}・もとの一式から 1 位が保たれた割合 {fmt(keep, '.0%')}・番号の並びが同じ品での点の差の最大 {fmt(diff, '.2e')}",
+          *ja_line(stats),
           f"- `zeiban.bin` {man['bytes']} B・sha256 `{man['sha256']}`", f"- `zeiban.json` sha256 `{sha(a.new / 'zeiban.json')}`"]
     md += ['', '## 通らなかった理由', ''] + [f'- {x}' for x in bad] if bad else []
     md += ['', '学習はし直していない。増えた葉のベクトルは、親のベクトルと公式の文から作ったもの（`hts/rev_update.py` の `blend`）。公開の前に、README の版・sha256 の記述を直すこと。']
@@ -184,6 +194,9 @@ def demo():
     assert compare(outs, outs, True) == (1.0, 0.0, []) and compare(outs, moved, True)[2] and compare(outs, moved, False)[2] == []
     retold = [dict(o, hsCode={'description': 'x'}) for o in outs]
     assert compare(outs, retold, True)[2] and compare(outs, retold, False)[2] == []        # 葉が同じなら、説明の文も同じはず
+    assert ja_line({}) == [] and ja_line({'ja_missing6': []}) == ['- 日本語の品名（6 桁まで）: 日本語の無い 6 桁 0 件']
+    assert ja_line({'ja_missing6': ['271600']}) == ['- 日本語の品名（6 桁まで）: 日本語の無い 6 桁 1 件（271600）']
+    assert ja_line({'ja_missing6': [str(i) for i in range(25)]})[0].endswith('19 ほか 5 件）')    # 多いときは頭の 20 件だけ並べる
     other = [dict(o, codes=['b'] * 5) for o in outs]
     assert compare(outs, other, False)[0] == 0.0 and compare(outs, other, False)[2]
     print('demo ok')
