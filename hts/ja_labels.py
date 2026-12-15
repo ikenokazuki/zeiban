@@ -23,6 +23,8 @@ def _texts(node):
         return node
     if isinstance(node, list):
         return ''.join(_texts(x) for x in node)
+    if node.get('tag') == 'Rt':                 # ふりがな（「家禽」の「きん」）は品名に入れない
+        return ''
     return _texts(node.get('children', []))
 
 
@@ -121,7 +123,7 @@ FIXTURE_ROWS = [
     _row('〇一・〇五', ['家きん（鶏、あひる、がちよう、七面鳥及びほろほろ鳥で、生きているものに限る。）', '一羽の重量が一八五グラム以下のもの'], SP),   # 項の行の 2 つ目の文が、1 段目のまとめ
     _row('〇一〇五・一一', '鶏（ガルルス・ドメスティクス）', '無税'),
     _row(['第二類' + SP + '肉及び食用のくず肉', '注', '１' + SP + 'この類には、次の物品を含まない。']),
-    _row('〇二・〇七', '家禽きん（第〇一・〇五項の家禽きんに限る。）の肉及び食用のくず肉', SP),
+    _row('〇二・〇七', [['家', {'tag': 'Ruby', 'attr': {}, 'children': ['禽', {'tag': 'Rt', 'attr': {}, 'children': ['きん']}]}, '（第〇一・〇五項の家禽に限る。）の肉及び食用のくず肉']], SP),   # ふりがな（Rt）は品名に入れない
     _row(SP, 'がちようのもの', SP),
     _row('〇二〇七・五一', '分割してないもの（生鮮のもの及び冷蔵したものに限る。）', '一一・九％'),
     _row('〇二・一〇', '肉及び食用のくず肉（塩蔵し、塩水漬けし、乾燥し又はくん製したものに限る。）', SP),
@@ -154,6 +156,7 @@ def demo():
     assert t['subheadings']['491199'] == {'text': 'その他のもの', 'group': 'その他のもの'}
     assert t['headings']['0501'] == '' and t['subheadings']['050100']['text'].startswith('人髪')
     assert t['subheadings']['020751']['group'] == 'がちようのもの'          # 古い仮名づかいのまま
+    assert t['headings']['0207'] == '家禽（第〇一・〇五項の家禽に限る。）の肉及び食用のくず肉', t['headings']['0207']
     assert t['subheadings']['021099'] == {'text': 'その他のもの', 'group': None}
     assert not any('豚のもの' in (s['group'] or '') for s in t['subheadings'].values())   # 日本独自の細分（「一　豚のもの」）は入れない
     assert t['chapters']['01'] == '動物（生きているものに限る。）'                       # 部の題名のあとの類の題名
