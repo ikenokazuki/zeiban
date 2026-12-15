@@ -1,7 +1,8 @@
 name: ref-published
 
 # 参照データベースの下書きのリリース（<もとの版>-ref-<公報の号>。bulletin.yml が作る）を、人が画面で公開したとき:
-# 「Latest」の印をコードの版に戻し、外した判例の告示の issue を閉じる。
+# 「Latest」の印をコードの版に戻し、README の取得の行をこの版に合わせて main に push し、外した判例の告示の issue を閉じる。
+# 公開のクリックが README の更新の承認を兼ねる（bulletins/ を bot が main にコミットしているのと同じ扱い）。
 on:
   release:
     types: [published]
@@ -11,7 +12,7 @@ permissions:
   issues: write
 
 concurrency:
-  group: watch
+  group: watch             # main に push するので、見張りと同じ組にする
   cancel-in-progress: false
 
 jobs:
@@ -19,11 +20,17 @@ jobs:
     if: contains(github.event.release.tag_name, '-ref-')
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
     env:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ github.event.release.tag_name }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main              # 引き金のタグでなく main に README を書く
       # 参照データベースのリリースには一式も実行ファイルも入っていないので、「Latest」の印はコードの版に残す（wheels.yml の改訂の公開と同じ）
       - name: Keep the Latest mark on the code release
         run: |
@@ -31,9 +38,26 @@ jobs:
           test -n "$CODE"
           gh release edit "$CODE" --latest
           echo "Latest の印: $CODE"
-      - name: issue を閉じる
+      - name: 公開した版ともとの版の参照データベース
         run: |
           BASE="${TAG%-ref-*}"
           gh release download "$BASE" -D base -p zeiban-ref.sqlite
-          gh release download "$TAG" -D pub -p zeiban-ref.sqlite      # 公開した版が実際に外した判例（表 revoked）で閉じる
-          python3 hts/ref_revoke.py issues bulletins base/zeiban-ref.sqlite --published "$TAG" --published-db pub/zeiban-ref.sqlite
+          gh release download "$TAG" -D pub -p zeiban-ref.sqlite -p NOTICE.ref-pack.txt
+          (cd pub && gh release download "$TAG" -p SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+      - name: README の取得の行
+        run: |
+          python3 hts/ref_revoke.py readme --tag "$TAG" --db pub/zeiban-ref.sqlite --notice pub/NOTICE.ref-pack.txt --base-db base/zeiban-ref.sqlite README.md README.en.md
+          if git diff --quiet; then echo "README は変わらない"; exit 0; fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -am "docs: point to the reference database ${TAG}"
+          git pull --rebase -q origin main
+          git push origin HEAD:main
+      - name: issue を閉じる
+        # 公開した版が実際に外した判例（表 revoked）で閉じる
+        run: python3 hts/ref_revoke.py issues bulletins base/zeiban-ref.sqlite --published "$TAG" --published-db pub/zeiban-ref.sqlite
+      - name: 失敗の知らせ
+        if: failure()
+        run: |
+          gh issue create --title "参照データベース ${TAG}: 公開のあとの自動の処理が通らなかった" \
+            --body "README の取得の行の書き換えか issue の整理が通らなかった。README の書き方が変わって、書き換える場所の数が合わなくなった場合は、人が README を直す: ${RUN_URL}"

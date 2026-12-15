@@ -4,6 +4,7 @@
 #         python3 hts/ref_revoke.py plan bulletins zeiban-ref.sqlite      （号ごと・告示ごとの型を JSON で出す）
 #         python3 hts/ref_revoke.py apply zeiban-ref.sqlite bulletins out.sqlite   （B の判例の行を消したデータベースを作って確かめる。直すものが無ければ作らない）
 #         python3 hts/ref_revoke.py build-check bulletins zeiban-ref.sqlite [--new 'v60n41 v60n42'] [--force] [--published-db 公開済みの sqlite]   （下書きを作るか）
+#         python3 hts/ref_revoke.py readme --tag TAG --db 公開した sqlite --notice NOTICE --base-db もとの sqlite README.md README.en.md   （取得の行を合わせる）
 #         python3 hts/ref_revoke.py issues bulletins zeiban-ref.sqlite [--published TAG --published-db 公開済みの sqlite] [--draft-url URL] [--dry-run]   （開いている issue を gh で整理する）
 import argparse, hashlib, json, re, shutil, sqlite3, subprocess, sys, tempfile
 from pathlib import Path
@@ -147,7 +148,7 @@ def todo(act, body, comments, draft_url, has_b):
     if not (draft_url and has_b) or mark in comments:
         return []
     return [('comment', HEAD + f'参照データベースから外した版を、下書きのリリースに置いた: {draft_url}\n\n'
-             '公開すると、この issue は自動で閉じる。公開のあと、README の参照データベースの取得の行（URL・sha256）を直す。\n\n' + mark + '\n')]
+             '公開すると、この issue は自動で閉じ、README の参照データベースの取得の行も自動で直る。\n\n' + mark + '\n')]
 
 
 def _gh(*args, stdin=None):
@@ -367,6 +368,48 @@ def demo():
         assert list(c2.iterdump()) == list(c3.iterdump())
         c2.close(), c3.close()
         assert apply(db, [b for b in bl if b['id'] != 'v60n28'], out_none) is None and not out_none.exists()
+
+        # README の取得の行（out は N319574 の 2 行を消した版。もとは 5 件・残り 3 件）
+        notice = Path(td) / 'NOTICE.ref-pack.txt'
+        notice.write_text('notice\n', encoding='utf-8')
+        jp, en = Path(td) / 'README.md', Path(td) / 'README.en.md'
+        a, b = 'a' * 64, 'b' * 64
+        url = 'https://github.com/o/r/releases/download/v0.6.2'
+        jp_text = (f"さらに **任意の参照コンパニオン（`zeiban-ref.sqlite` `22.0 MB` + 標準ライブラリのみ）** で公開 CBP 裁定例（38,828 件）を検索できる。\n"
+                   f"curl -LO {url}/zeiban-ref.sqlite\ncurl -LO {url}/NOTICE.ref-pack.txt\n"
+                   f'echo "{a}  zeiban-ref.sqlite" | sha256sum -c\necho "{b}  NOTICE.ref-pack.txt" | sha256sum -c\n'
+                   "読み取り専用データベース `zeiban-ref.sqlite`（`22.01 MB`・匿名メモリ増分 `RssAnon +0 KB`）\n"
+                   "- **中身**: 非評価用学習側（`2025-10-01` 未満の `38,828` 件、MIT License・評価データ隔離済み）。\n"
+                   "（このほか、任意の参照コンパニオン `zeiban-ref.sqlite` が `22.01 MB` で別配布されている。）\n一式は `80.2 MB`。\n")
+        en_text = (f"(**`zeiban-ref.sqlite`**, `22.0 MB`) for offline search of public CBP rulings (`38,828`).\n"
+                   f"curl -LO {url}/zeiban-ref.sqlite\ncurl -LO {url}/NOTICE.ref-pack.txt\n"
+                   f'echo "{a}  zeiban-ref.sqlite" | sha256sum -c\necho "{b}  NOTICE.ref-pack.txt" | sha256sum -c\n'
+                   "queries the optional pack `zeiban-ref.sqlite` (`22.01 MB`, `RssAnon +0 KB`).\n"
+                   "- **Contents**: + `38,828` non-reserved training rulings (`< 2025-10-01`) from `fklc/x`.\n"
+                   "(Optional reference companion `zeiban-ref.sqlite`: `22.01 MB`.)\nThe bundle is `80.2 MB`.\n")
+        jp.write_text(jp_text, encoding='utf-8'), en.write_text(en_text, encoding='utf-8')
+        tag = 'v9.9.9-ref-v60n28'
+        assert readme([jp, en], tag, out, notice, db) == ['README.md', 'README.en.md']
+        j, e = jp.read_text(encoding='utf-8'), en.read_text(encoding='utf-8')
+        mb = out.stat().st_size / 1e6
+        for t in (j, e):
+            assert t.count(f'/releases/download/{tag}/') == 2 and '/v0.6.2/' not in t
+            assert hashlib.sha256(out.read_bytes()).hexdigest() + '  zeiban-ref.sqlite' in t
+            assert hashlib.sha256(notice.read_bytes()).hexdigest() + '  NOTICE.ref-pack.txt' in t
+            assert f'`{mb:.1f} MB`' in t and t.count(f'`{mb:.2f} MB`') == 2 and '`80.2 MB`' in t
+        assert '公開 CBP 裁定例（3 件）' in j and '（`2025-10-01` 未満の `5` 件から、公報で取り消し・変更された判例 1 件（行 2 件）を除いた `3` 件。MIT License' in j
+        assert 'public CBP rulings (`3`)' in e and '+ `3` non-reserved training rulings (`< 2025-10-01`; the `5` training rows minus 2 rows of 1 ruling revoked or modified in the Customs Bulletin)' in e
+        assert readme([jp, en], tag, out, notice, db) == []                                 # 何度回しても同じ
+        assert readme([jp, en], 'v0.6.2', db, notice, db) == ['README.md', 'README.en.md']  # 消した行が無い版なら、もとの文に戻る
+        assert '（`2025-10-01` 未満の `5` 件、MIT License' in jp.read_text(encoding='utf-8') and '(`< 2025-10-01`) from' in en.read_text(encoding='utf-8')
+        en.write_text(en_text.replace(f'echo "{a}  zeiban-ref.sqlite" | sha256sum -c\n', ''), encoding='utf-8')   # 書き方が変わった README
+        before = jp.read_text(encoding='utf-8')
+        try:
+            readme([jp, en], tag, out, notice, db)
+            raise RuntimeError('止まらなかった')
+        except AssertionError:
+            pass
+        assert jp.read_text(encoding='utf-8') == before                                     # どのファイルも書かない
     with tempfile.TemporaryDirectory() as td:
         db, bd = _fixture(td, resolved=True)
         con = sqlite3.connect(db)
@@ -379,6 +422,57 @@ def demo():
     print('demo ok')
 
 
+def _meta(db):
+    con = sqlite3.connect(f'file:{db}?mode=ro', uri=True)
+    try:
+        m = dict(con.execute('SELECT key, value FROM meta'))
+        has = con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'revoked'").fetchone()
+        m['_rulings_hit'] = con.execute('SELECT count(DISTINCT ruling_number) FROM revoked WHERE rows_removed > 0').fetchone()[0] if has else 0
+        return m
+    finally:
+        con.close()
+
+
+def readme(paths, tag, db, notice, base_db):
+    """README（日英）の参照データベースの取得の行（URL・sha256）・サイズ・件数を、公開した版（tag・db・notice）に合わせる。
+    書き換える場所ごとに見つかる数を決めてあり、1 つでも合わなければ AssertionError で、どのファイルも書かない。→ 書き換えたファイルの名前。"""
+    m, base = _meta(db), int(_meta(base_db)['ruling_count'])
+    cnt, rows, hit = int(m['ruling_count']), int(m.get('revoked_count', 0)), m['_rulings_hit']
+    sha = lambda p: hashlib.sha256(Path(p).read_bytes()).hexdigest()
+    mb = Path(db).stat().st_size / 1e6
+    if rows:
+        jp_cnt = f'（`2025-10-01` 未満の `{base:,}` 件から、公報で取り消し・変更された判例 {hit} 件（行 {rows} 件）を除いた `{cnt:,}` 件。MIT License'
+        en_cnt = (f"+ `{cnt:,}` non-reserved training rulings (`< 2025-10-01`; the `{base:,}` training rows minus {rows} row{'s' * (rows != 1)} "
+                  f"of {hit} ruling{'s' * (hit != 1)} revoked or modified in the Customs Bulletin)")
+    else:
+        jp_cnt, en_cnt = f'（`2025-10-01` 未満の `{base:,}` 件、MIT License', f'+ `{cnt:,}` non-reserved training rulings (`< 2025-10-01`)'
+    common = [(r'(releases/download/)[^/\s]+(/(?:zeiban-ref\.sqlite|NOTICE\.ref-pack\.txt))', lambda x: x[1] + tag + x[2], 2),
+              (r'"[0-9a-f]{64}  zeiban-ref\.sqlite"', lambda x: f'"{sha(db)}  zeiban-ref.sqlite"', 1),
+              (r'"[0-9a-f]{64}  NOTICE\.ref-pack\.txt"', lambda x: f'"{sha(notice)}  NOTICE.ref-pack.txt"', 1)]
+    lang = {'jp': [(r'公開 CBP 裁定例（[\d,]+ 件）', lambda x: f'公開 CBP 裁定例（{cnt:,} 件）', 1),
+                   (r'（`2025-10-01` 未満の `[\d,]+` 件.*?MIT License', lambda x: jp_cnt, 1)],
+            'en': [(r'public CBP rulings \(`[\d,]+`\)', lambda x: f'public CBP rulings (`{cnt:,}`)', 1),
+                   (r'\+ `[\d,]+` non-reserved training rulings \(`< 2025-10-01`[^)]*\)', lambda x: en_cnt, 1)]}
+    size = lambda x: f'`{mb:.{len(x[1])}f} MB`'
+    out = {}
+    for p in map(Path, paths):
+        text = p.read_text(encoding='utf-8')
+        for pat, rep, want in common + lang['en' if p.name.endswith('.en.md') else 'jp']:
+            text, n = re.subn(pat, rep, text)
+            assert n == want, f'{p.name}: {pat} が {n} か所（{want} か所のはず）'
+        lines, n = text.split('\n'), 0
+        for i, line in enumerate(lines):
+            if 'zeiban-ref.sqlite' in line and not line.startswith(('curl ', 'echo ')):
+                lines[i], k = re.subn(r'`\d+\.(\d+) MB`', size, line)
+                n += k
+        assert n == 3, f'{p.name}: zeiban-ref.sqlite の行のサイズが {n} か所（3 か所のはず）'
+        out[p] = '\n'.join(lines)
+    changed = [p for p, t in out.items() if t != p.read_text(encoding='utf-8')]
+    for p in changed:
+        p.write_text(out[p], encoding='utf-8')
+    return [p.name for p in changed]
+
+
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else ''
     if cmd == 'demo':
@@ -389,6 +483,12 @@ def main():
     elif cmd == 'apply' and len(sys.argv) == 5:
         r = apply(Path(sys.argv[2]), load_bulletins(Path(sys.argv[3])), Path(sys.argv[4]))
         print(r if r is not None else '直すものは無い（確定の分類の告示で、参照データベースに当たる判例が無い）')
+    elif cmd == 'readme':
+        ap = argparse.ArgumentParser(prog='ref_revoke.py readme')
+        ap.add_argument('paths', nargs='+'), ap.add_argument('--tag', required=True), ap.add_argument('--db', required=True)
+        ap.add_argument('--notice', required=True), ap.add_argument('--base-db', required=True)
+        a = ap.parse_args(sys.argv[2:])
+        print('書き換えた: ' + (' '.join(readme(a.paths, a.tag, a.db, a.notice, a.base_db)) or 'なし'))
     elif cmd in ('issues', 'build-check'):
         ap = argparse.ArgumentParser(prog=f'ref_revoke.py {cmd}')
         ap.add_argument('bulletins'), ap.add_argument('db')
