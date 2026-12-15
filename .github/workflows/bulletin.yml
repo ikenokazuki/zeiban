@@ -4,6 +4,15 @@ on:
   schedule:
     - cron: '17 4 * * 4'   # 毎週木曜 04:17 UTC（日本時間 13:17）。公報は水曜付けで出る
   workflow_dispatch:
+    inputs:
+      rebuild_ref:
+        description: 'これまでの確定の告示で、参照データベースの下書きのリリースを作り直す'
+        type: boolean
+        default: false
+      dry_run:
+        description: '公報を取らず、下書きも issue も変えずに、するはずのことを出す'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -17,6 +26,9 @@ jobs:
   bulletin:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      new: ${{ steps.w.outputs.new }}
+      issue: ${{ steps.n.outputs.issue }}
     steps:
       - uses: actions/checkout@v4
       - name: pdftotext
@@ -25,9 +37,10 @@ jobs:
         run: python3 hts/bulletin.py demo
       - name: 見張り
         id: w
+        if: ${{ !inputs.dry_run }}
         run: python3 hts/bulletin.py
       - name: 保存
-        if: steps.w.outputs.new != ''
+        if: ${{ !inputs.dry_run && steps.w.outputs.new != '' }}
         env:
           NEW: ${{ steps.w.outputs.new }}
         run: |
@@ -37,9 +50,92 @@ jobs:
           git commit -m "bulletin: ${NEW}"
           git push
       - name: 知らせ
-        if: steps.w.outputs.notices != '' && steps.w.outputs.notices != '0'
+        id: n
+        if: ${{ !inputs.dry_run && steps.w.outputs.notices != '' && steps.w.outputs.notices != '0' }}
         env:
           GH_TOKEN: ${{ github.token }}
           NEW: ${{ steps.w.outputs.new }}
         run: |
-          gh issue create --title "公報 ${NEW}: 判例の取り消し・変更の告示" --body-file summary.md
+          url=$(gh issue create --title "公報 ${NEW}: 判例の取り消し・変更の告示" --body-file summary.md)
+          echo "issue=${url}" >> "$GITHUB_OUTPUT"
+
+  # 告示を型で仕分ける（hts/ref_revoke.py）。確定の分類の告示で参照データベースに当たる判例があれば（B）、その行を消したデータベースを
+  # 「下書き」のリリースに置く。公開は人が画面で押す（公開すると ref-published.yml が issue を閉じる）。片付いた issue はここで閉じる。
+  triage:
+    needs: bulletin
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash          # 明示すると pipefail が付く（付けないと「apply | tee」の失敗が tee の成功で隠れる）
+    env:
+      GH_TOKEN: ${{ github.token }}
+      NEW: ${{ needs.bulletin.outputs.new }}
+      ISSUE: ${{ needs.bulletin.outputs.issue }}
+      DRY: ${{ inputs.dry_run && '1' || '' }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}   # 上のジョブが push した保存の分まで含める
+      - name: 仕分けの試験
+        run: python3 hts/ref_revoke.py demo
+      - name: もとの参照データベース（コードの最新のリリース）
+        run: |
+          BASE=$(gh release list --exclude-drafts --exclude-pre-releases --json tagName -q '[.[].tagName | select((contains("-hts-") or contains("-ref-")) | not)][0]')
+          test -n "$BASE"
+          gh release download "$BASE" -D base -p zeiban-ref.sqlite -p NOTICE.ref-pack.txt
+          PUBLISHED=$(gh release list --exclude-drafts --json tagName -q "[.[].tagName | select(startswith(\"$BASE-ref-\"))][0]")
+          { echo "BASE=$BASE"; echo "PUBLISHED=$PUBLISHED"; } >> "$GITHUB_ENV"
+      - name: 仕分け
+        id: p
+        env:
+          REBUILD: ${{ inputs.rebuild_ref && '1' || '' }}
+        run: |
+          python3 hts/ref_revoke.py plan bulletins base/zeiban-ref.sqlite > plan.json
+          python3 - <<'EOF' >> "$GITHUB_OUTPUT"
+          import json, os
+          p = json.load(open('plan.json'))
+          new_b = any(x['type'] == 'B' for b in os.environ['NEW'].split() for x in p['bulletins'].get(b, []))
+          print(f"build={'1' if (new_b or os.environ['REBUILD']) and p['b_latest'] else ''}")
+          print(f"latest={p['b_latest'] or ''}")
+          EOF
+      - name: 作り直しと確かめ
+        if: steps.p.outputs.build == '1'
+        run: |
+          mkdir -p out
+          python3 hts/ref_revoke.py apply base/zeiban-ref.sqlite bulletins out/zeiban-ref.sqlite | tee report.md
+          test -f out/zeiban-ref.sqlite
+          cp base/NOTICE.ref-pack.txt out/
+          python3 py/zeiban_ref.py search out/zeiban-ref.sqlite "cotton knitted t-shirt" -n 3 > /dev/null
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+      - name: 下書きのリリース
+        if: steps.p.outputs.build == '1' && !inputs.dry_run
+        env:
+          TAG: ${{ env.BASE }}-ref-${{ steps.p.outputs.latest }}
+          REPO: ${{ github.repository }}
+        run: |
+          (cd out && sha256sum zeiban-ref.sqlite NOTICE.ref-pack.txt > SHA256SUMS.txt)
+          # 累積なので、同じもとの版の前の下書きは古い。消して作り直す。同じタグが公開済みなら、下の create が止まる
+          for t in $(gh release list --json tagName,isDraft -q ".[] | select(.isDraft and (.tagName | startswith(\"$BASE-ref-\"))) | .tagName"); do
+            gh release delete "$t" --yes
+          done
+          SHA=$(grep ' zeiban-ref.sqlite$' out/SHA256SUMS.txt | cut -d' ' -f1)
+          {
+            cat report.md
+            echo
+            echo "参照データベース（\`py/zeiban_ref.py\` で使う任意の追加物）だけを入れ替えた版。一式・実行ファイル・WebAssembly は、もとのリリース ${BASE} のものをそのまま使う。"
+            echo
+            echo '```bash'
+            echo "curl -LO https://github.com/${REPO}/releases/download/${TAG}/zeiban-ref.sqlite"
+            echo "echo \"${SHA}  zeiban-ref.sqlite\" | sha256sum -c"
+            echo '```'
+          } > notes.md
+          url=$(gh release create "$TAG" --draft --latest=false --title "zeiban ${BASE}（参照データベース、公報 ${{ steps.p.outputs.latest }} まで）" --notes-file notes.md out/zeiban-ref.sqlite out/NOTICE.ref-pack.txt out/SHA256SUMS.txt)
+          echo "DRAFT_URL=$url" >> "$GITHUB_ENV"
+      - name: issue の整理
+        run: python3 hts/ref_revoke.py issues bulletins base/zeiban-ref.sqlite ${PUBLISHED:+--published "$PUBLISHED"} ${DRAFT_URL:+--draft-url "$DRAFT_URL"} ${DRY:+--dry-run}
+      - name: 失敗の知らせ
+        if: failure() && env.ISSUE != ''
+        run: |
+          gh issue comment "$ISSUE" --body "参照データベースの作り直しか issue の整理が通らなかった（下書きのリリースは作っていないか、途中まで）: ${RUN_URL}"

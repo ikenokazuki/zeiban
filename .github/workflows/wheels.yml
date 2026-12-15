@@ -259,7 +259,7 @@ jobs:
       - name: Keep the Latest mark on the code release
         if: ${{ github.event_name == 'release' }}
         run: |
-          CODE=$(gh release list --exclude-drafts --exclude-pre-releases --json tagName -q '[.[].tagName | select(contains("-hts-") | not)][0]')
+          CODE=$(gh release list --exclude-drafts --exclude-pre-releases --json tagName -q '[.[].tagName | select((contains("-hts-") or contains("-ref-")) | not)][0]')
           test -n "$CODE"
           gh release edit "$CODE" --latest
           echo "Latest の印: $CODE"
