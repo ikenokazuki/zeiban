@@ -160,7 +160,7 @@ OTHER_MAX = 240                                 # rev_update.py と同じ。兄�
 
 def _other(name: str, siblings: list[str]) -> str:
     """品名がちょうど「その他のもの」なら、兄弟の品名を並べて「その他のもの（…以外）」にする。"""
-    names = [s for s in siblings if s and s != OTHER]
+    names = list(dict.fromkeys(s for s in siblings if s and s != OTHER))   # 同じ品名の兄弟は 1 回だけ並べる
     if name != OTHER or not names:
         return name
     joined = '、'.join(names)
@@ -307,6 +307,7 @@ def demo():
         '999910': {'text': 'あ' * 300, 'group': None}, '999990': {'text': 'その他のもの', 'group': None}}}
     cut = labels_ja(long, [['99'], ['9999'], ['999910', '999990']], ['x', 'h', 'a', 'b'])[3]
     assert cut == 'その他のもの（' + 'あ' * OTHER_MAX + '…以外）', cut                    # 兄弟の文が長すぎたら切る
+    assert _other('その他のもの', ['生きているもの', '生きているもの', '冷凍したもの']) == 'その他のもの（生きているもの、冷凍したもの以外）'  # 同じ品名の兄弟は 1 回だけ
 
     # 取り直し（update_from）: 関門を通らなければ書かない・同じなら書かない・変われば書く
     import tempfile
