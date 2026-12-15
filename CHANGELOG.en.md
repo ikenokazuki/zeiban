@@ -28,6 +28,14 @@ Earlier bundles (`v0.1.0`–`v0.6.0`) remain in the releases. The `v0.6.1` binar
 - The Python implementation (`py/zeiban.py`) also loads `v0.3.0` bundles (`8/8` agreement with the native binary) and `v0.2.x` bundles (`Zeiban('bundle', 'zeiban-encoder')`).
 - On Hugging Face, earlier versions are at revisions `v0.6.0`, `v0.5.1`, `v0.5.0`, `v0.4.0`, and `v0.2.1` (`v0.3.0` is on GitHub Releases only).
 
+## Unreleased
+
+- **Japanese names up to 6 digits.** Responses now carry `descriptionJa` on `hsCode` and `alternates` (the Japanese names of the chapter, heading and subheading joined with ` > `), `labelJa` and `diffLabelJa` on the options of the 6-digit question, and `labelJa` on the 2-, 4- and 6-digit options of `"questionMode": "prefix"` questions. The wording is that of the annex of Japan's Customs Tariff Act (e-Gov Law Search; version in force from 2026-06-01), as published. 8 and 10 digits (US-specific lines) and the options of the 10-digit question stay English only. Numbers with no line in Japan's schedule (27.16) get no Japanese field.
+- **New bundle section `label_ja`** (one Japanese line per 2-, 4- and 6-digit node; about 0.9 MB). It is recreated from `hts/ja/hs6_ja.json` on every bundle build. The `v0.6.2` binary ignores it (same responses); the new binary gives no Japanese fields on earlier bundles (other fields unchanged).
+- **Answers, confidence and English wording are unchanged** (same weights). On the `2026HTSRev24` bundle, the responses to 68 inputs minus the Japanese fields are identical, character for character, to those of the `v0.6.2` binary and WebAssembly (`hts/ja_verify.py`).
+- **Weekly refetch of Japan's tariff schedule** (`.github/workflows/ja-labels.yml`). The table is committed to main only when it changed and passes its checks; otherwise an issue is opened. A missing Japanese line never stops the build of a US revision bundle.
+- The README no longer says that every question comes in English and Japanese (the options of the 10-digit question have always been English only).
+
 ## v0.6.2
 
 2026-12-08. Easier to install, and faster on ARM64. **Answers and confidence on x86-64 are the same as v0.6.1** (identical responses on 1,200 development requests). The bundle (`zeiban.bin`, `zeiban.json`) is the same file as in v0.6.1.

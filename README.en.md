@@ -7,7 +7,7 @@ A small model that predicts the 10-digit code of the US Harmonized Tariff Schedu
 The current version is `v0.6.2`. This file describes the current version only. What changed in each version, comparisons with earlier versions, and experiments that were not adopted are in [CHANGELOG.en.md](CHANGELOG.en.md).
 
 - **Compact**: one `80.2 MB` bundle (`zeiban.bin`, `80,247,212` bytes), about `118 MB` peak resident memory, `0.11 s` median per item (AVX2; p95 `0.40 s`; see [Speed and size](#speed-and-size)).
-- **Answers with its doubts**: the 10-digit code, calibrated confidence, alternates, the basic duty rate, and **clarifying questions**: up to 3 steps (attribute → 6 digits → 10 digits, at most 5 options each) with English and Japanese wording; when no 6-digit option fits, "none of these" moves on to the next candidates ([Questions and follow-up calls](#questions-and-follow-up-calls)).
+- **Answers with its doubts**: the 10-digit code, calibrated confidence, alternates, the basic duty rate, and **clarifying questions**: up to 3 steps (attribute → 6 digits → 10 digits, at most 5 options each); the question text, and names up to 6 digits, also come in Japanese (the wording of Japan's tariff schedule; 8 and 10 digits are English only, see [Japanese names](#japanese-names)); when no 6-digit option fits, "none of these" moves on to the next candidates ([Questions and follow-up calls](#questions-and-follow-up-calls)).
 - **Follows tariff revisions**: a daily watcher archives every HTS release and diff. The tables inside the model (tree, row texts, duty rates, attributes) are data, not weights, and `hts/rev_update.py` rebuilds them for a new release without retraining ([Following tariff revisions](#following-tariff-revisions)).
 - **English and Japanese** product texts, read by one multilingual reader ([Japanese](#japanese)).
 - **Three runtimes + optional reference companion**: native Rust binary, WebAssembly, and Python, plus an optional stdlib-only SQLite FTS5 companion (**`zeiban-ref.sqlite`**, `22.2 MB`, `py/zeiban_ref.py`) for offline search of USITC legal notes (`117`) and public CBP rulings (`38,825`).
@@ -135,7 +135,8 @@ Example response (formatted; long strings shortened with "…", one alternate an
 {
   "hsCode": {
     "code": "4202924500",
-    "description": "ARTICLES OF LEATHER; … > Trunks, suitcases, … > Other: > With outer surface of sheeting of plastics or of textile materials: > Travel, sports and similar bags: > Other (other than: With outer surface of textile materials)"
+    "description": "ARTICLES OF LEATHER; … > Trunks, suitcases, … > Other: > With outer surface of sheeting of plastics or of textile materials: > Travel, sports and similar bags: > Other (other than: With outer surface of textile materials)",
+    "descriptionJa": "革製品及び動物用装着具並びに旅行用具、… > 旅行用バッグ、… > その他のもの（トランク、…以外） > 外面がプラスチックシート製又は紡織用繊維製のもの"
   },
   "sixDigit": "420292",
   "confidenceScore": 0.45,
@@ -147,7 +148,7 @@ Example response (formatted; long strings shortened with "…", one alternate an
   },
   "units": ["No.", "kg"],
   "alternates": [
-    {"code": "4202923131", "description": "… > With outer surface of textile materials: > Of man-made fibers > Other (670)", "probabilityMass": 0.33, "dutyRate": {"general": "17.6%", "special": "…", "other": "65%"}, "units": ["No.", "kg"]}
+    {"code": "4202923131", "description": "… > With outer surface of textile materials: > Of man-made fibers > Other (670)", "descriptionJa": "… > 外面がプラスチックシート製又は紡織用繊維製のもの", "probabilityMass": 0.33, "dutyRate": {"general": "17.6%", "special": "…", "other": "65%"}, "units": ["No.", "kg"]}
   ],
   "questions": [
     {
@@ -158,8 +159,8 @@ Example response (formatted; long strings shortened with "…", one alternate an
       "ask": true,
       "confidence": 0.87,
       "options": [
-        {"prefix": "420292", "label": "Other: > With outer surface of sheeting of plastics or of textile materials:", "diffLabel": "Other: > With outer surface of sheeting of plastics or of textile materials:", "code": "4202924500", "probabilityMass": 0.99, "dutyRate": {"general": "20%", "special": "…", "other": "45%"}},
-        {"prefix": "420291", "label": "Other: > With outer surface of leather or of composition leather:", "diffLabel": "Other: > With outer surface of leather or of composition leather:", "code": "4202919030", "probabilityMass": 0.007, "dutyRate": {"general": "4.5%", "special": "…", "other": "35%"}}
+        {"prefix": "420292", "label": "Other: > With outer surface of sheeting of plastics or of textile materials:", "diffLabel": "Other: > With outer surface of sheeting of plastics or of textile materials:", "labelJa": "その他のもの（トランク、…以外） > 外面がプラスチックシート製又は紡織用繊維製のもの", "diffLabelJa": "その他のもの（トランク、…以外） > 外面がプラスチックシート製又は紡織用繊維製のもの", "code": "4202924500", "probabilityMass": 0.99, "dutyRate": {"general": "20%", "special": "…", "other": "45%"}},
+        {"prefix": "420291", "label": "Other: > With outer surface of leather or of composition leather:", "diffLabel": "Other: > With outer surface of leather or of composition leather:", "labelJa": "その他のもの（トランク、…以外） > 外面が革製又はコンポジションレザー製のもの", "diffLabelJa": "その他のもの（トランク、…以外） > 外面が革製又はコンポジションレザー製のもの", "code": "4202919030", "probabilityMass": 0.007, "dutyRate": {"general": "4.5%", "special": "…", "other": "35%"}}
       ],
       "noneOfThese": {"label": "None of these", "labelJa": "どれでもない", "skip": ["420292", "420291", "420222", "420221", "420229"]}
     }
@@ -172,13 +173,13 @@ Response fields:
 
 | Field | Content |
 |---|---|
-| `hsCode` | The top 10-digit code and its path in the tariff schedule |
+| `hsCode` | The top 10-digit code and its path in the tariff schedule (`description`), with `descriptionJa`, the Japanese names up to 6 digits (see [Japanese names](#japanese-names)) |
 | `sixDigit` | The first 6 digits of the top code (the internationally shared part of the HS) |
 | `confidenceScore` | Estimated probability that the top 10-digit code is correct (0–1) |
 | `sixDigitConfidence` | Estimated probability that the first 6 digits are correct |
 | `dutyRate` | Duty columns of the schedule: `general`, `special`, `other` (column 2), in the official wording |
 | `units` | Units of quantity of the line (the "Unit of Quantity" column, in the official wording, e.g. `["doz.", "kg"]`; an empty list where the line has none) |
-| `alternates` | Up to 4 alternates; `probabilityMass` is the share among the top 5. Each carries its own `dutyRate` and `units` |
+| `alternates` | Up to 4 alternates; `probabilityMass` is the share among the top 5. Each carries its own `dutyRate`, `units` and `descriptionJa` |
 | `questions` | Zero or one question at the place where the candidates split |
 | `htsRelease` | The HTS release this bundle was built from |
 | `codes`, `scores` | The top 5 codes and scores (for checking) |
@@ -187,10 +188,10 @@ A second argument to the binary changes the number of top answers (default 5).
 
 ### Questions and follow-up calls
 
-When the text alone does not decide the code, the model returns where it is unsure as a question. There are at most 3 steps, each with at most 5 options, with English (`prompt`, `label`) and Japanese (`promptJa`, `labelJa`) wording.
+When the text alone does not decide the code, the model returns where it is unsure as a question. There are at most 3 steps, each with at most 5 options. The question text comes in English (`prompt`) and Japanese (`promptJa`). Option names come in English (`label`) and Japanese (`labelJa`) for the attribute and 6-digit questions, and in English only for the 10-digit question (US-specific lines with no official Japanese wording).
 
 1. **Attribute (`kind: "attribute"`, first call only)**: asks for the one attribute among seven kept per leaf (`material`, `construction`, `role`, `gender_age`, `power_type`, `domain_use`, `threshold`) that best separates the top candidates (values from the sixth on are merged into one `isOther: true` option). Pass the answer back in `attrs`; leaves that do not match are penalized.
-2. **6 digits (`kind: "heading6"`)**: groups the top candidates by their first 6 digits into at most 5 options. Each option carries `diffLabel` (the part of the wording that differs from the other options) and `dutyRate`. Pass the chosen option's `prefix` back. When more candidates remain beyond the options shown, the question carries `noneOfThese` ("none of these"). If no option fits, call again with its `skip` as the input `skip`: the 6-digit codes already shown are excluded and the next options (at most 5) are returned, without an attribute question in between. Choosing it again adds to the excluded codes.
+2. **6 digits (`kind: "heading6"`)**: groups the top candidates by their first 6 digits into at most 5 options. Each option carries `diffLabel` (the part of the wording that differs from the other options; `diffLabelJa` in Japanese) and `dutyRate`. Pass the chosen option's `prefix` back. When more candidates remain beyond the options shown, the question carries `noneOfThese` ("none of these"). If no option fits, call again with its `skip` as the input `skip`: the 6-digit codes already shown are excluded and the next options (at most 5) are returned, without an attribute question in between. Choosing it again adds to the excluded codes.
 3. **10 digits (`kind: "leaf10"`)**: at most 5 of the remaining 10-digit lines, with `diffLabel` and `dutyRate`.
 
 ```sh
@@ -206,6 +207,17 @@ echo '{"name": "Womens tote bag", "skip": ["420292", "420291", "420222", "420221
 `"questionMode": "prefix"` asks the split of the tree directly (a bundle without an attribute table, i.e. one from an earlier version, always answers in this form): going down from the top level, it asks the first level whose confidence is below `0.7`, with up to 30 options. `"confirm": true` asks from the top level without skipping confident levels.
 
 Every call returns an answer and the binary keeps no state. The question is an extra field; it can be ignored if only the top answer is needed.
+
+### Japanese names
+
+Up to 6 digits the HS is shared internationally, so Japan's tariff schedule (the annex of the Customs Tariff Act) has a line with the same number. Responses carry that wording as published.
+
+- `hsCode.descriptionJa` and `alternates[].descriptionJa`: the Japanese names of the chapter, heading and subheading joined with ` > ` (up to 6 digits).
+- `labelJa` (the subheading; the heading where it is not divided at 6 digits) and `diffLabelJa` on the options of the 6-digit question, and `labelJa` on the 2-, 4- and 6-digit options of `"questionMode": "prefix"` questions.
+- No Japanese field for 8 and 10 digits (US-specific lines), for the options of the 10-digit question, or for numbers that have no line in Japan's schedule (27.16, electrical energy). An absent field is left out, not sent as an empty string.
+- The wording is used as published (no translation or rewording). The only additions are ` > ` between parent and child, and, after a subheading named "その他のもの" ("other"), its sibling names as "（…以外）", the same as `Other (other than: …)` in English (cut at 240 characters with "…").
+- The table is refetched weekly from e-Gov Law Search ([Following tariff revisions](#following-tariff-revisions)); the current one is the version in force from 2026-06-01.
+- Bundles without the Japanese section (up to `v0.6.2`) give no Japanese fields; the other fields are the same.
 
 ### Confidence and duty rates
 
@@ -561,12 +573,13 @@ top 5 codes → calibrated confidence, question, duty rates
 | E-commerce gold benchmark | `ATH-MaaS/HSCodeComp` | Apache-2.0 | Evaluation only | 632 (210 dev / 422 test) |
 | Japan Customs rulings | Japan Customs website | Website terms | 70% train / 10% dev / 20% test | 9,039 rows |
 | UK Advance Tariff Rulings | HM Revenue & Customs | Open Government Licence v3.0 | Training (6-digit labels) | 6,172 rulings |
+| Japanese tariff names | Annex of Japan's Customs Tariff Act (Act No. 54 of 1910), from the e-Gov Law Search API (v2); version in force from 2026-06-01 | Laws are not subject to copyright in Japan (Copyright Act, Art. 13) | Japanese names in responses (up to 6 digits); not used for training | 96 chapters, 1,227 headings, 5,611 subheadings |
 
 Training data, raw rulings, and training scripts are not in this repository; leak guards drop near-duplicate ATLAS/calibration rulings and keep post-2025-10 rulings strictly separated.
 
 ## Following tariff revisions
 
-The daily watcher (`.github/workflows/watch.yml`) and weekly Customs Bulletin watcher (`.github/workflows/bulletin.yml`) track HTS updates under `releases/` (through `2026HTSRev24`), `diffs/`, and `bulletins/`. `hts/rev_update.py` rebuilds tree, labels, duties, units of quantity, BMX, and `leaf_attr` from any new USITC release without retraining, initializing newly born leaves via zero-shot **`blend` (parent + reader text mean)**: in simulated 80-leaf birth tests, `blend` recovers **`92.7%` Top-5 / `69.8%` Top-1 / `81.5%` 6d** with zero regression on surviving leaves (`Rev22 -> Rev23` type A: `0.00e+00` diff in `16.4 s`; `Rev22 -> Rev10` type C: `15/15` Native+WASM pass in `62.7 s`). On a type B/C revision, the `rebuild` job in `watch.yml` rebuilds the bundle, runs the checks in `hts/rev_verify.py`, and stages the result as a draft release; publishing stays a manual step, and type A revisions are not rebuilt unless the job is started by hand. The job has passed dry runs against past releases but has not yet run on a real type B/C revision. When the draft release (`<base version>-hts-<HTS release>`) is published, the jobs `rev`, `rev-pypi` and `rev-npm` in `.github/workflows/wheels.yml` put the same bundle into the packages: `zeiban-bundle` on PyPI (version `<base version>.post<n>`, for example `0.6.2.post2026024`) and a staged `zeiban` on npm (version `<base version>-hts.<n>`; it goes public when the owner approves it on npmjs.com). Before that they check the sha256 and the HTS release of the bundle and run it through both packages. `pip install -U zeiban` picks the new bundle up as is; on npm use `npm install zeiban@latest` (a range such as `^0.6.2` in `package.json` does not move to a `-hts.` version by npm's rules). These jobs ran for real on the bundle for `2026HTSRev24` (a type A revision) on 2026-12-08. When a confirmed classification notice in the Customs Bulletin revokes or modifies a ruling that is in the reference database `zeiban-ref.sqlite`, the `triage` job in `bulletin.yml` (`hts/ref_revoke.py`) builds a copy without that ruling's rows and stages it as a draft release (`<base version>-ref-<bulletin issue>`); when the owner publishes it, the download lines in the README (URL, sha256, counts, size) are updated to that release on main and the notice's issue is closed. Issues for notices that change nothing in the release are closed right away. The model bundle and the training rows are corrected at the next retraining.
+The daily watcher (`.github/workflows/watch.yml`) and weekly Customs Bulletin watcher (`.github/workflows/bulletin.yml`) track HTS updates under `releases/` (through `2026HTSRev24`), `diffs/`, and `bulletins/`. `hts/rev_update.py` rebuilds tree, labels, duties, units of quantity, BMX, and `leaf_attr` from any new USITC release without retraining, initializing newly born leaves via zero-shot **`blend` (parent + reader text mean)**: in simulated 80-leaf birth tests, `blend` recovers **`92.7%` Top-5 / `69.8%` Top-1 / `81.5%` 6d** with zero regression on surviving leaves (`Rev22 -> Rev23` type A: `0.00e+00` diff in `16.4 s`; `Rev22 -> Rev10` type C: `15/15` Native+WASM pass in `62.7 s`). On a type B/C revision, the `rebuild` job in `watch.yml` rebuilds the bundle, runs the checks in `hts/rev_verify.py`, and stages the result as a draft release; publishing stays a manual step, and type A revisions are not rebuilt unless the job is started by hand. The job has passed dry runs against past releases but has not yet run on a real type B/C revision. When the draft release (`<base version>-hts-<HTS release>`) is published, the jobs `rev`, `rev-pypi` and `rev-npm` in `.github/workflows/wheels.yml` put the same bundle into the packages: `zeiban-bundle` on PyPI (version `<base version>.post<n>`, for example `0.6.2.post2026024`) and a staged `zeiban` on npm (version `<base version>-hts.<n>`; it goes public when the owner approves it on npmjs.com). Before that they check the sha256 and the HTS release of the bundle and run it through both packages. `pip install -U zeiban` picks the new bundle up as is; on npm use `npm install zeiban@latest` (a range such as `^0.6.2` in `package.json` does not move to a `-hts.` version by npm's rules). These jobs ran for real on the bundle for `2026HTSRev24` (a type A revision) on 2026-12-08. When a confirmed classification notice in the Customs Bulletin revokes or modifies a ruling that is in the reference database `zeiban-ref.sqlite`, the `triage` job in `bulletin.yml` (`hts/ref_revoke.py`) builds a copy without that ruling's rows and stages it as a draft release (`<base version>-ref-<bulletin issue>`); when the owner publishes it, the download lines in the README (URL, sha256, counts, size) are updated to that release on main and the notice's issue is closed. Issues for notices that change nothing in the release are closed right away. The model bundle and the training rows are corrected at the next retraining. A weekly job (`.github/workflows/ja-labels.yml`, `hts/ja_labels.py`) refetches Japan's tariff schedule from e-Gov and commits `hts/ja/hs6_ja.json` to main only when it changed and passes its checks (counts of chapters, headings and subheadings; the metadata fields; no fewer 6-digit codes of the latest US release with a Japanese name); otherwise it opens an issue and the table stays as it was. Every bundle build recreates the `label_ja` section from that table; a code missing from it gets an empty line, and the US build is never stopped for it.
 
 The bundle of release `v0.6.2` was built from `2026HTSRev22`; `2026HTSRev23` and `2026HTSRev24` are type A revisions (same product lines), so its codes remain valid. A bundle rebuilt for the current `2026HTSRev24` (responses then carry `htsRelease: 2026HTSRev24`; the answers are the same) is available as the release [`v0.6.2-hts-2026HTSRev24`](https://github.com/ikenokazuki/zeiban/releases/tag/v0.6.2-hts-2026HTSRev24), as `zeiban-bundle` `0.6.2.post2026024` on PyPI and as `zeiban@0.6.2-hts.2026024` on npm.
 
@@ -584,6 +597,7 @@ The bundle of release `v0.6.2` was built from `2026HTSRev22`; `2026HTSRev23` and
 - Code and the bundle (which contains weights) are under the Apache License 2.0 (`LICENSE`, `NOTICE`).
 - Optional reference companion `zeiban-ref.sqlite` (`NOTICE.ref-pack.txt`) bundles USITC `2026HTSRev22` legal notes (Public Domain) and non-reserved training rulings (`< 2025-10-01`) from `fklc/cbp-rulings-past-2012` under the MIT License (Copyright (c) 2026 Fatih Kilic).
 - The tariff schedule, the Customs Bulletin and the rulings are works of the US Government.
+- The Japanese names are the text of the annex of Japan's Customs Tariff Act (Act No. 54 of 1910), obtained from e-Gov Law Search. Laws are not subject to copyright in Japan (Copyright Act, Article 13).
 - Base model of the reader: [`google/embeddinggemma-2`](https://huggingface.co/google/embeddinggemma-2) (Apache-2.0). All 24 text layers are used at mixed 2/4-bit (`L0, 1, 2, 23` 4-bit, `L3–22` 2-bit), fine-tuned, with the vocabulary reduced to 49,106 tokens (the `v0.3.0` bundle uses the first 6 layers at 4 bits). Upstream model card: "Deployments must adhere to the [Gemma Prohibited Use Policy](https://ai.google.dev/gemma/prohibited_use_policy)".
 - Lexical index vocabulary/tokenizer and node-vector starting values (and the base of the reader in bundles up to `v0.2.x`): [`cl-nagoya/ruri-v3-30m`](https://huggingface.co/cl-nagoya/ruri-v3-30m) (Apache-2.0), built on [`sbintuitions/modernbert-ja-30m`](https://huggingface.co/sbintuitions/modernbert-ja-30m) (MIT).
 - Data attributions: "CROSS Rulings HTS Dataset for Tariff Classification by Flexify.AI Inc. (https://www.flexify.ai)" (Apache-2.0, modified), Amazon ESCI (Apache-2.0), Shopify `product-catalogue` (Apache-2.0), [`fklc/cbp-rulings-past-2012`](https://huggingface.co/datasets/fklc/cbp-rulings-past-2012) (MIT), Japan Customs Advance Classification Ruling Cases (<https://www.customs.go.jp/>), HM Revenue & Customs Advance Tariff Rulings ([OGL v3.0](https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/)), Budget-Lab-Yale/tariff-rate-tracker (`releases/LICENSE.Budget-Lab-Yale`, MIT). Part of training data was produced with Anthropic Claude Haiku 5.5 and Google Gemini Decision 1.
