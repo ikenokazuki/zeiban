@@ -89,7 +89,7 @@ jobs:
       - name: もとの一式（学習した最新のリリース）
         run: |
           [[ "$NEW" =~ ^[0-9]{4}HTS[A-Za-z0-9]{1,12}$ ]] || { echo "版の名前の形が違う: $NEW"; exit 1; }
-          BASE=$(gh release list --exclude-drafts --exclude-pre-releases --json tagName -q '[.[].tagName | select(contains("-hts-") | not)][0]')
+          BASE=$(gh release list --exclude-drafts --exclude-pre-releases --json tagName -q '[.[].tagName | select((contains("-hts-") or contains("-ref-")) | not)][0]')
           gh release download "$BASE" -D base -p zeiban.bin -p zeiban.json -p tokenizer.json -p bmx-tokenizer.json
           gh release download "$BASE" -D rt -p zeiban.wasm
           OLD=$(python3 -c "import json; print(json.load(open('base/zeiban.json'))['htsRelease'])")

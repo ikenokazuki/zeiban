@@ -1,0 +1,38 @@
+name: ref-published
+
+# 参照データベースの下書きのリリース（<もとの版>-ref-<公報の号>。bulletin.yml が作る）を、人が画面で公開したとき:
+# 「Latest」の印をコードの版に戻し、外した判例の告示の issue を閉じる。
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: watch
+  cancel-in-progress: false
+
+jobs:
+  close:
+    if: contains(github.event.release.tag_name, '-ref-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@v4
+      # 参照データベースのリリースには一式も実行ファイルも入っていないので、「Latest」の印はコードの版に残す（wheels.yml の改訂の公開と同じ）
+      - name: Keep the Latest mark on the code release
+        run: |
+          CODE=$(gh release list --exclude-drafts --exclude-pre-releases --json tagName -q '[.[].tagName | select((contains("-hts-") or contains("-ref-")) | not)][0]')
+          test -n "$CODE"
+          gh release edit "$CODE" --latest
+          echo "Latest の印: $CODE"
+      - name: issue を閉じる
+        run: |
+          BASE="${TAG%-ref-*}"
+          gh release download "$BASE" -D base -p zeiban-ref.sqlite
+          python3 hts/ref_revoke.py issues bulletins base/zeiban-ref.sqlite --published "$TAG"
