@@ -95,8 +95,8 @@ echo "518f80e7338b9dc0e18abcadd26f5445ddeba534f84100551629776bdb3ed42d  zeiban.j
 Optionally, download the SQLite FTS5 reference companion pack (`zeiban-ref.sqlite`) for offline USITC legal notes and CBP rulings (not required for inference):
 
 ```sh
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.6.2-ref-v60n30/zeiban-ref.sqlite
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.6.2-ref-v60n30/NOTICE.ref-pack.txt
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.7.0-ref-v60n30/zeiban-ref.sqlite
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.7.0-ref-v60n30/NOTICE.ref-pack.txt
 echo "fc6acdef70134626f7604842d8c417f356116ad3cc6944a7cc658df79b8c2c2a  zeiban-ref.sqlite" | sha256sum -c
 echo "b65971d8da1973f80a7adedc11943916b84ea608c03bf3ff23304866219f5c5a  NOTICE.ref-pack.txt" | sha256sum -c
 ```
