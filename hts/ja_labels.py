@@ -12,6 +12,7 @@ import gzip
 import json
 import re
 import sys
+import unicodedata
 from pathlib import Path
 
 KANJI = str.maketrans('〇一二三四五六七八九', '0123456789')
@@ -130,7 +131,15 @@ def update_from(law: dict, table_path: Path, releases: Path, mins: tuple = MINS)
         bad.append(f'類・項・号の数が少ない（{n[0]}・{n[1]}・{n[2]}。下限 {mins[0]}・{mins[1]}・{mins[2]}）')
     if not all(new['meta'].get(k) for k in META_KEYS):
         bad.append('目録の欄（法令 ID・法令番号・施行日・改正の ID）が欠けた')
+    texts = [*new['chapters'].values(), *new['headings'].values(), *(x for v in new['subheadings'].values() for x in (v['text'], v['group'] or ''))]
+    if any(unicodedata.category(ch) == 'Cc' for x in texts for ch in x):
+        bad.append('品名に改行などの制御文字がある（一式の 1 行 1 節がずれる）')
     if old is not None:
+        # 形の変わった JSON は、番号を残したまま文の一部（まとめの行・項の文）を落とすことがある。前の表より減ったら止める
+        size = lambda t: (len(t['chapters']), sum(bool(x) for x in t['headings'].values()), sum(bool(v['group']) for v in t['subheadings'].values()))
+        for name, x, y in zip(('類', '文のある項', 'まとめの付いた号'), size(old), size(new)):
+            if y < x:
+                bad.append(f'{name}の数が減った（{x} → {y}）')
         codes6 = us6(releases)
         has = lambda t: {c for c in codes6 if (t['subheadings'].get(c) or {}).get('text')}
         if len(has(new)) < len(has(old)):
@@ -321,6 +330,12 @@ def demo():
         lost = _fixture([r for r in FIXTURE_ROWS if '四九一一・九一' not in json.dumps(r, ensure_ascii=False)] + [_row('九九・九九', '新しい項', ''), _row('九九九九・九九', '新しい号', '')])
         code, msg = update_from(lost, table_path, rel, mins)                              # 数は足りるが、米国の 6 桁で日本語のあるものが減った
         assert code == 2 and '491191' in msg and table_path.read_bytes() == before, msg
+        no_group = _fixture([r for r in FIXTURE_ROWS if r != _row('馬', '')])               # まとめの行が読めなくなった（6 桁の数は同じ）
+        code, msg = update_from(no_group, table_path, rel, mins)
+        assert code == 2 and 'まとめ' in msg and table_path.read_bytes() == before, (code, msg)
+        newline = _fixture([_row('四九一一・九一', '絵画、デザイン\n及び写真', '無税') if '四九一一・九一' in json.dumps(r, ensure_ascii=False) else r for r in FIXTURE_ROWS])
+        code, msg = update_from(newline, table_path, rel, mins)                           # 品名に改行（一式の行がずれる）
+        assert code == 2 and '制御文字' in msg and table_path.read_bytes() == before, (code, msg)
         meta_gone = _fixture(FIXTURE_ROWS)
         meta_gone['revision_info']['amendment_enforcement_date'] = ''
         assert update_from(meta_gone, table_path, rel, mins)[0] == 2                     # 目録の欄が欠けた

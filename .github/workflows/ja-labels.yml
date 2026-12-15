@@ -30,6 +30,8 @@ jobs:
       TITLE: 日本の関税率表の取り直しが通らなかった
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main              # 手で別の枝から回しても、取り直した表は main に積む（枝の中身を main に載せない）
       - name: 読み取りの試験
         run: python3 hts/ja_labels.py demo
       - name: e-Gov から取る
@@ -65,5 +67,5 @@ jobs:
             echo
             echo "${RUN_URL}"
           } > body.md
-          n=$(gh issue list --state open --search "in:title \"${TITLE}\"" --json number,title -q "[.[] | select(.title == env.TITLE)][0].number")
+          n=$(gh issue list --state open --limit 500 --json number,title -q "[.[] | select(.title == env.TITLE)][0].number")   # 検索の語の区切りに頼らず、題の一致で探す
           if [ -n "$n" ]; then gh issue comment "$n" --body-file body.md; else gh issue create --title "$TITLE" --body-file body.md; fi

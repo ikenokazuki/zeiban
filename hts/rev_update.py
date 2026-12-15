@@ -763,6 +763,13 @@ def demo() -> None:
         after = ja_of(out)
         assert {k: after[k] for k in before} == before and after['0102'] == '牛' and after['010210'] == '', after   # 表に無い 6 桁は空、ほかは前と同じ
         assert stats['ja_missing6'] == ['010210'] == sorted(stats['ja_missing6'])
+        # 前に並ぶ節が増え、ある節が消えても、行は番号で付く（label_ja のある一式から作り直す。行の数は同じ）
+        moved = [R('0101', 'Live horses', 0), R('0101.10.00', 'Ponies', 1, 'Free'), R('0101.29.00', 'Other horses', 1, '4%'),
+                 R('0101.29.00.15', 'Cotton harness', 2, '4%'), R('0101.29.00.90', 'Other', 2, '4%')]
+        (td / 'moved.json').write_text(json.dumps({'release': 'SYN3', 'records': moved}), encoding='utf-8')
+        update_bundle(td / 'same', td / 'old.json', td / 'moved.json', td / 'moved', strategy='parent', ja_table=jt)
+        got = ja_of(td / 'moved')
+        assert got == {'01': '動物', '0101': '馬', '010110': '', '010129': before['010129']}, got
         assert stats['new_release'] == 'SYN2' and stats['zeroshot_nodes'] == 4 and stats['n_nodes'][4] == 4, stats
         nman = json.loads((out / 'zeiban.json').read_text(encoding='utf-8'))
         nbin = (out / 'zeiban.bin').read_bytes()
