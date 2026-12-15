@@ -28,7 +28,7 @@ STICKER = {'name': 'Asamimichan message sticker', 'material': 'paper with plasti
 EXTRA = [STICKER, {'name': 'Human hair, unworked'}, {'name': 'Mens crew neck t-shirt', 'prefix': '610910'}, {'name': 'メンズ 半袖 Tシャツ', 'material': '綿100%'}]
 STICKER_JA = ('印刷した書籍、新聞、絵画その他の印刷物並びに手書き文書、タイプ文書、設計図及び図案 > その他の印刷物（印刷した絵画及び写真を含む。） > '
               'その他のもの（広告、商業用カタログその他これらに類する物品以外） > その他のもの（絵画、デザイン及び写真以外）')
-COVERAGE_MIN = 0.99
+COVERAGE_MIN = 0.99                                 # 27.16 も類の題名だけの descriptionJa が付くので、ふつうは 100%
 
 
 def inputs():

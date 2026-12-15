@@ -214,7 +214,8 @@ Up to 6 digits the HS is shared internationally, so Japan's tariff schedule (the
 
 - `hsCode.descriptionJa` and `alternates[].descriptionJa`: the Japanese names of the chapter, heading and subheading joined with ` > ` (up to 6 digits).
 - `labelJa` (the subheading; the heading where it is not divided at 6 digits) and `diffLabelJa` on the options of the 6-digit question, and `labelJa` on the 2-, 4- and 6-digit options of `"questionMode": "prefix"` questions.
-- No Japanese field for 8 and 10 digits (US-specific lines), for the options of the 10-digit question, or for numbers that have no line in Japan's schedule (27.16, electrical energy). An absent field is left out, not sent as an empty string.
+- No Japanese field for 8 and 10 digits (US-specific lines) or for the options of the 10-digit question. An absent field is left out, not sent as an empty string.
+- For a number whose heading and subheading have no line in Japan's schedule (27.16, electrical energy), `descriptionJa` is the chapter title only ("鉱物性燃料及び鉱物油…"), and its 6-digit option has no `labelJa`.
 - The wording is used as published (no translation or rewording). The only additions are ` > ` between parent and child, and, after a subheading named "その他のもの" ("other"), its sibling names as "（…以外）", the same as `Other (other than: …)` in English (cut at 240 characters with "…").
 - The table is refetched weekly from e-Gov Law Search ([Following tariff revisions](#following-tariff-revisions)); the current one is the version in force from 2026-06-01.
 - Bundles without the Japanese section (up to `v0.6.2`) give no Japanese fields; the other fields are the same.
