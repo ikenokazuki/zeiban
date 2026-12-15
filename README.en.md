@@ -10,7 +10,7 @@ The current version is `v0.6.2`. This file describes the current version only. W
 - **Answers with its doubts**: the 10-digit code, calibrated confidence, alternates, the basic duty rate, and **clarifying questions**: up to 3 steps (attribute → 6 digits → 10 digits, at most 5 options each) with English and Japanese wording; when no 6-digit option fits, "none of these" moves on to the next candidates ([Questions and follow-up calls](#questions-and-follow-up-calls)).
 - **Follows tariff revisions**: a daily watcher archives every HTS release and diff. The tables inside the model (tree, row texts, duty rates, attributes) are data, not weights, and `hts/rev_update.py` rebuilds them for a new release without retraining ([Following tariff revisions](#following-tariff-revisions)).
 - **English and Japanese** product texts, read by one multilingual reader ([Japanese](#japanese)).
-- **Three runtimes + optional reference companion**: native Rust binary, WebAssembly, and Python, plus an optional stdlib-only SQLite FTS5 companion (**`zeiban-ref.sqlite`**, `22.0 MB`, `py/zeiban_ref.py`) for offline search of USITC legal notes (`117`) and public CBP rulings (`38,828`).
+- **Three runtimes + optional reference companion**: native Rust binary, WebAssembly, and Python, plus an optional stdlib-only SQLite FTS5 companion (**`zeiban-ref.sqlite`**, `22.2 MB`, `py/zeiban_ref.py`) for offline search of USITC legal notes (`117`) and public CBP rulings (`38,825`).
 
 This file is a shorter English version of the [Japanese README](README.md), which is the complete write-up.
 
@@ -95,9 +95,9 @@ echo "8e361728f175e67dd02367b9536fae454b224ea1f00366f51a595922c2f944df  zeiban.j
 Optionally, download the SQLite FTS5 reference companion pack (`zeiban-ref.sqlite`) for offline USITC legal notes and CBP rulings (not required for inference):
 
 ```sh
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.6.2/zeiban-ref.sqlite
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.6.2/NOTICE.ref-pack.txt
-echo "37188c64e51671604759ceeeb89bbae3bd45e6720842052ae2844012fa9cabe7  zeiban-ref.sqlite" | sha256sum -c
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.6.2-ref-v60n30/zeiban-ref.sqlite
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.6.2-ref-v60n30/NOTICE.ref-pack.txt
+echo "fc6acdef70134626f7604842d8c417f356116ad3cc6944a7cc658df79b8c2c2a  zeiban-ref.sqlite" | sha256sum -c
 echo "b65971d8da1973f80a7adedc11943916b84ea608c03bf3ff23304866219f5c5a  NOTICE.ref-pack.txt" | sha256sum -c
 ```
 
@@ -228,9 +228,9 @@ Choose the line from the band table in [Calibration](#calibration) (at `sixDigit
 
 ### Optional reference companion (CBP rulings & USITC legal notes FTS5)
 
-For low-confidence review and legal verification, [`py/zeiban_ref.py`](py/zeiban_ref.py) (Python 3 stdlib only, zero external packages) queries the optional read-only SQLite FTS5 pack `zeiban-ref.sqlite` (`22.01 MB`, `+0 KB` anonymous RAM):
+For low-confidence review and legal verification, [`py/zeiban_ref.py`](py/zeiban_ref.py) (Python 3 stdlib only, zero external packages) queries the optional read-only SQLite FTS5 pack `zeiban-ref.sqlite` (`22.25 MB`, `+0 KB` anonymous RAM):
 
-- **Contents**: `117` USITC `2026HTSRev22` section/chapter legal notes & exclusion clauses (Public Domain) + `38,828` non-reserved training rulings (`< 2025-10-01`) from `fklc/cbp-rulings-past-2012` (MIT License; strictly isolated from all eval splits).
+- **Contents**: `117` USITC `2026HTSRev22` section/chapter legal notes & exclusion clauses (Public Domain) + `38,825` non-reserved training rulings (`< 2025-10-01`; the `38,828` training rows minus 3 revoked or modified in the Customs Bulletin) from `fklc/cbp-rulings-past-2012` (MIT License; strictly isolated from all eval splits).
 - **Performance**: `search` p50 `20.1 ms` / p95 `43.5 ms`; `enrich` p50 `19.3 ms` / p95 `47.4 ms`. Completely independent from core `zeiban` inference latency, memory, and scores.
 
 ```sh
@@ -521,7 +521,7 @@ Measured on GitHub-hosted runners with the same 64 public inputs for every runti
 | Units of quantity (`units`, `leaf_units`) | 0.04 |
 | **Total** | **80.25** (`80,247,212` bytes) |
 
-(Optional reference companion `zeiban-ref.sqlite`: `22.01 MB`, `RssAnon +0 KB`.)
+(Optional reference companion `zeiban-ref.sqlite`: `22.25 MB`, `RssAnon +0 KB`.)
 
 - The bundle is memory-mapped, so `80 MB` of the resident footprint is the file itself.
 - The latency covers tokenizing, index lookup, the 24-layer reader, scoring and taking the top 5 (not JSON reading and writing).
@@ -572,7 +572,7 @@ The bundle of release `v0.6.2` was built from `2026HTSRev22`; `2026HTSRev23` and
 
 ## Strengths and limits
 
-- **Strengths**: CPU-only offline execution (`80.2 MB`, about `118 MB` RAM, `0.11 s` median per item with AVX2), deterministic outputs, calibrated 6d/10d confidences, bilingual clarifying questions (at most 5 options, `diffLabel`, duty rate per option), a WebAssembly build, an optional SQLite FTS5 reference companion (`22.01 MB`), an HTS updater that needs no retraining, and full reporting of negative results.
+- **Strengths**: CPU-only offline execution (`80.2 MB`, about `118 MB` RAM, `0.11 s` median per item with AVX2), deterministic outputs, calibrated 6d/10d confidences, bilingual clarifying questions (at most 5 options, `diffLabel`, duty rate per option), a WebAssembly build, an optional SQLite FTS5 reference companion (`22.25 MB`), an HTS updater that needs no retraining, and full reporting of negative results.
 - **Limits**: Top-1 10-digit is not filing-ready (`32.0%` on short e-commerce titles, `49.7%` on ruling-like text); `confidenceScore >= 0.9` at 10 digits is right `80.0%` of the time (`16/20`, short of `90%`); even at `sixDigitConfidence >= 0.9`, plastics/rubber, base metals and machinery/electrical goods are right only `0.41–0.78` of the time on post-training rulings (dev), and title-only ruling text reaches `81.4%`; US HTS only; the model does not read legal notes (use the `zeiban-ref.sqlite` companion to inspect them); basic duty columns only; about 1 s or more per item on CPUs without AVX2 and in single-threaded WebAssembly; the dynamic `int8` path can swap the top answer on about 1 item in 16 against FP32; ARM64 (Linux, macOS) takes about 3 times as long as AVX2 on x86-64 (about `0.3 s` median per item with the NEON kernels), and accuracy on the evaluation sets has not been measured there.
 
 ## Version history and what did not help

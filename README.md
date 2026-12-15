@@ -10,7 +10,7 @@
 - **答えの形**: 10 桁のコード・校正済み確度・代わりの候補・基本の税率に、**確認の質問**を付けて返す。質問は、属性 → 6 桁（最大 5 択）→ 10 桁（最大 5 択）の最大 3 段階で、英語と日本語の文が付く。6 桁の選択肢がどれも合わないときは、「どれでもない」で次の候補に進める（[質問と呼び直し](#質問と呼び直し)）。
 - **改訂に付いていく仕組み**: 関税率表の版を毎日見張り、版ごとの写しと差分を残している。モデルの中の表（木・行の文・税率・属性）は重みではなくデータとして持ち、`hts/rev_update.py` で再学習なしに版を更新できる（[改訂への追従](#改訂への追従)）。
 - **英語と日本語**の商品文を受け付ける。多言語の読み手 1 つで読む（[日本語での評価](#日本語での評価)）。
-- **動かし方は 3 つ**: Rust の実行ファイル（速い・小さい）、WebAssembly、Python の実装。さらに **任意の参照コンパニオン（`zeiban-ref.sqlite` `22.0 MB` + 標準ライブラリのみ `py/zeiban_ref.py`）** で USITC 法定注記（117 件）と公開 CBP 裁定例（38,828 件）をオフライン検索できる。
+- **動かし方は 3 つ**: Rust の実行ファイル（速い・小さい）、WebAssembly、Python の実装。さらに **任意の参照コンパニオン（`zeiban-ref.sqlite` `22.2 MB` + 標準ライブラリのみ `py/zeiban_ref.py`）** で USITC 法定注記（117 件）と公開 CBP 裁定例（38,825 件）をオフライン検索できる。
 
 > **先に知っておいてほしいこと**
 >
@@ -95,9 +95,9 @@ echo "8e361728f175e67dd02367b9536fae454b224ea1f00366f51a595922c2f944df  zeiban.j
 任意の公式根拠参照データベース（SQLite FTS5 コンパニオンパック）を使う場合は、追加で以下を取る（不要なら上記 2 ファイルのみで推論できる）:
 
 ```sh
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.6.2/zeiban-ref.sqlite
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.6.2/NOTICE.ref-pack.txt
-echo "37188c64e51671604759ceeeb89bbae3bd45e6720842052ae2844012fa9cabe7  zeiban-ref.sqlite" | sha256sum -c
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.6.2-ref-v60n30/zeiban-ref.sqlite
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.6.2-ref-v60n30/NOTICE.ref-pack.txt
+echo "fc6acdef70134626f7604842d8c417f356116ad3cc6944a7cc658df79b8c2c2a  zeiban-ref.sqlite" | sha256sum -c
 echo "b65971d8da1973f80a7adedc11943916b84ea608c03bf3ff23304866219f5c5a  NOTICE.ref-pack.txt" | sha256sum -c
 ```
 
@@ -233,9 +233,9 @@ echo '{"name": "Womens tote bag", "skip": ["420292", "420291", "420222", "420221
 
 ### 任意の参照コンパニオン（CBP 裁定例・USITC 法定注記 FTS5）
 
-低確度案件の確認や公式根拠（部の注・類の注・過去の CBP 裁定例）の参照向けに、標準 Python 3 のみで動くコンパニオンヘルパー [`py/zeiban_ref.py`](py/zeiban_ref.py) と読み取り専用データベース `zeiban-ref.sqlite`（`22.01 MB`・匿名メモリ増分 `RssAnon +0 KB`）を別途配布している。
+低確度案件の確認や公式根拠（部の注・類の注・過去の CBP 裁定例）の参照向けに、標準 Python 3 のみで動くコンパニオンヘルパー [`py/zeiban_ref.py`](py/zeiban_ref.py) と読み取り専用データベース `zeiban-ref.sqlite`（`22.25 MB`・匿名メモリ増分 `RssAnon +0 KB`）を別途配布している。
 
-- **中身**: USITC `2026HTSRev22` 法定注記（部注・類注 `117` 件、パブリックドメイン）＋ 公開 CBP 裁定データセット `fklc/cbp-rulings-past-2012` の非評価用学習側（`2025-10-01` 未満の `38,828` 件、MIT License・評価データ隔離済み）。
+- **中身**: USITC `2026HTSRev22` 法定注記（部注・類注 `117` 件、パブリックドメイン）＋ 公開 CBP 裁定データセット `fklc/cbp-rulings-past-2012` の非評価用学習側（`2025-10-01` 未満の `38,828` 件から、公報で取り消し・変更された判例の 3 件を除いた `38,825` 件。MIT License・評価データ隔離済み）。
 - **性能**: `search` p50 `20.1 ms`（p95 `43.5 ms`）、`enrich` p50 `19.3 ms`（p95 `47.4 ms`）。`zeiban` 本体と独立してパイプ接続でき、本体推論の速度・精度・メモリには一切影響しない（`review` 送りの案件にだけ候補関連裁定例 `94.1%`・法定注記 `100%` を付与可能）。
 
 ```sh
@@ -565,7 +565,7 @@ GitHub のランナーで、同じ公開の入力 `64` 件を、実行系ごと�
 | 数量の単位（`units`・`leaf_units`） | 0.04 |
 | **合計** | **80.25**（`80,247,212` B） |
 
-（このほか、任意の参照コンパニオン `zeiban-ref.sqlite` が `22.01 MB`・匿名メモリ増分 `RssAnon +0 KB` で別配布されている。）
+（このほか、任意の参照コンパニオン `zeiban-ref.sqlite` が `22.25 MB`・匿名メモリ増分 `RssAnon +0 KB` で別配布されている。）
 
 - 一式はメモリにマップして読むので、常駐メモリのうち `80 MB` はファイルの写し、残りが作業領域とテーブルになる。
 - 1 件の時間には、語の区切り・索引の検索・24 層の読み手・採点・上位 5 件の取り出しまでの全部が入る（JSON の読み書きは入らない）。入力は最大 256 トークンで切る。
