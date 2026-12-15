@@ -3,7 +3,7 @@ name: ja-labels
 # 日本の関税率表（関税定率法の別表）の 2・4・6 桁の品名を、e-Gov 法令 API から毎週取り直す。
 # 関門（類・項・号の数、目録の欄、米国の最新の版の 6 桁で日本語のあるものが減らない）を通って中身が変わったときだけ、
 # hts/ja/hs6_ja.json を bot が main にコミットする（bulletins/ と同じ扱い）。次に組み立てる一式から日本語が新しくなる。
-# 関門を通らないか取得に失敗したら issue を立てる（同じ題の開いた issue があれば、コメントを足すだけ）。
+# 関門を通らない・取得や読み取りに失敗した・main に積めなかったときは issue を立てる（同じ題の開いた issue があれば、コメントを足すだけ）。
 on:
   schedule:
     - cron: '41 4 * * 2'   # 毎週火曜 04:41 UTC（日本時間 13:41）
@@ -41,29 +41,44 @@ jobs:
         id: up
         run: |
           set +e
-          python3 hts/ja_labels.py update --input law.json --table hts/ja/hs6_ja.json --releases releases > msg.txt
+          python3 hts/ja_labels.py update --input law.json --table hts/ja/hs6_ja.json --releases releases > msg.txt 2> err.txt
           code=$?
           set -e
           cat msg.txt
+          cat err.txt >&2
           echo "code=$code" >> "$GITHUB_OUTPUT"
           case "$code" in
             0) echo "表は変わらない" ;;
-            10)
-              git config user.name 'github-actions[bot]'
-              git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-              git add hts/ja/hs6_ja.json
-              git commit -q -m "data: refresh the Japanese tariff names (enforced $(python3 -c "import json; print(json.load(open('hts/ja/hs6_ja.json'))['meta']['enforced'])"), fetched $(date -u +%F))" -m "$(cat msg.txt)"
-              git pull --rebase -q origin main
-              git push origin HEAD:main ;;
+            10) echo "表が変わった" ;;
             *) exit 1 ;;
           esac
+      - name: main に積む
+        id: push
+        if: steps.up.outputs.code == '10'
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add hts/ja/hs6_ja.json
+          git commit -q -m "data: refresh the Japanese tariff names (enforced $(python3 -c "import json; print(json.load(open('hts/ja/hs6_ja.json'))['meta']['enforced'])"), fetched $(date -u +%F))" -m "$(cat msg.txt)"
+          git pull --rebase -q origin main
+          git push origin HEAD:main
       - name: 失敗の知らせ
         if: failure()
+        env:
+          PUSH_FAILED: ${{ steps.push.outcome == 'failure' }}
         run: |
           {
-            echo "日本の関税率表（e-Gov の関税定率法）の取り直しが通らなかった。hts/ja/hs6_ja.json は前のまま（米国の版の一式の組み立ては止めない）。"
-            echo
-            if [ -s msg.txt ]; then echo '```'; cat msg.txt; echo '```'; else echo "e-Gov から取れなかったか、読み取りの試験が通らなかった。"; fi
+            if [ "$PUSH_FAILED" = true ]; then
+              # 表は取り直せて関門も通ったが、main に積めなかった（ほかの bot の push と競合したなど）
+              echo "日本の関税率表は取り直せて関門も通ったが、main への push が通らなかった。hts/ja/hs6_ja.json は前のまま（次の週の取り直しで、もう一度積む）。"
+              echo
+              echo '```'; cat msg.txt; echo '```'
+            else
+              echo "日本の関税率表（e-Gov の関税定率法）の取り直しが通らなかった。hts/ja/hs6_ja.json は前のまま（米国の版の一式の組み立ては止めない）。"
+              echo
+              # msg.txt は取り直しの台本の知らせ（関門の理由など）、err.txt は台本が落ちたときのエラー
+              if [ -s msg.txt ] || [ -s err.txt ]; then echo '```'; cat msg.txt err.txt 2> /dev/null; echo '```'; else echo "e-Gov から取れなかったか、読み取りの試験が通らなかった。"; fi
+            fi
             echo
             echo "${RUN_URL}"
           } > body.md

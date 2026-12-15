@@ -16,9 +16,11 @@ hts/ja/hs6_ja.json and the label_ja section of the bundle) are the text of the
 annex (tariff schedule) of the Customs Tariff Act of Japan (関税定率法, Act
 No. 54 of 1910), as in force from 2026-06-01, obtained from e-Gov Law Search
 (https://laws.e-gov.go.jp/). Laws are not subject to copyright in Japan
-(Copyright Act, Article 13). The text is used as published; the only additions
-are " > " between parent and child names and, for items named その他のもの,
-the names of their siblings in the form その他のもの（…以外）.
+(Copyright Act, Article 13). The text is used as published, without its ruby
+readings (furigana). The only additions are " > " between parent and child
+names and, for items named その他のもの, the names of their siblings in the
+form その他のもの（A、B以外）: the names are separated by "、", each name is
+listed once, and the list is cut after 240 characters with "…".
 
 The model bundle (zeiban.bin, with tokenizer.json and bmx-tokenizer.json) and,
 up to v0.2.1, the encoder files (zeiban-encoder), all distributed as release
