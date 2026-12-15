@@ -3,7 +3,8 @@
 # 使い方: python3 hts/ref_revoke.py demo                                 （通信なしの確かめ）
 #         python3 hts/ref_revoke.py plan bulletins zeiban-ref.sqlite      （号ごと・告示ごとの型を JSON で出す）
 #         python3 hts/ref_revoke.py apply zeiban-ref.sqlite bulletins out.sqlite   （B の判例の行を消したデータベースを作って確かめる。直すものが無ければ作らない）
-#         python3 hts/ref_revoke.py issues bulletins zeiban-ref.sqlite [--published TAG] [--draft-url URL] [--dry-run]   （開いている issue を gh で整理する）
+#         python3 hts/ref_revoke.py build-check bulletins zeiban-ref.sqlite [--new 'v60n41 v60n42'] [--force] [--published-db 公開済みの sqlite]   （下書きを作るか）
+#         python3 hts/ref_revoke.py issues bulletins zeiban-ref.sqlite [--published TAG --published-db 公開済みの sqlite] [--draft-url URL] [--dry-run]   （開いている issue を gh で整理する）
 import argparse, hashlib, json, re, shutil, sqlite3, subprocess, sys, tempfile
 from pathlib import Path
 
@@ -31,6 +32,8 @@ def load_bulletins(d):
 
 
 def _stop_reason(n):
+    if not n['rulings']:
+        return '判例番号を 1 つも抜き出せなかった'
     if len(n['rulings']) != n['expected']:
         return f"題の数（{n['expected']}）と抜き出せた判例の数（{len(n['rulings'])}）が合わない"
     if n['kind'] != 'proposed' and n['classification'] and not n['new_rulings'] and not n['holding_codes']:
@@ -51,6 +54,8 @@ def plan(bulletins, con):
                 t, reason = 'stop', stop
             elif n['kind'] == 'proposed':
                 t, reason = 'proposed', '予告（まだ確定していない）'
+            elif not n['classification'] and rows:
+                t, reason = 'stop', f'分類の告示ではないと読んだが、参照データベースに該当する行が {rows} ある'
             elif not n['classification']:
                 t, reason = 'A', NOT_CLASS
             elif rows == 0:
@@ -75,6 +80,7 @@ def plan(bulletins, con):
 HEAD = '公報の見張りの自動の整理（`hts/ref_revoke.py`）:\n\n'
 RETRAIN = '- モデル本体（zeiban.bin）と学習の行は、次の学習し直しのときに外す。'
 MARK_STOP = '<!-- zeiban-ref:stop -->'
+MARK_CLOSED = '<!-- zeiban-ref:closed -->'      # 一度自動で閉じた印。人が開け直したら、もう触らない
 
 
 def ids_in_title(title):
@@ -82,8 +88,31 @@ def ids_in_title(title):
     return re.findall(r'\bv\d+n\d+\b', title.split(':', 1)[0])
 
 
-def issue_action(ids, p, published):
-    """issue に結び付いた号の告示から、('close'|'keep'|'stop', 本文) を決める。published は公開済みの -ref- のタグか None。"""
+def revoked_numbers(db):
+    """参照データベースの表 revoked にある判例番号（その版で外した判例）。表が無ければ空。"""
+    con = sqlite3.connect(f'file:{db}?mode=ro', uri=True)
+    try:
+        if not con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'revoked'").fetchone():
+            return set()
+        return {r for (r,) in con.execute('SELECT ruling_number FROM revoked')}
+    finally:
+        con.close()
+
+
+def _b_done(x, published, revoked):
+    return bool(published) and set(x['rulings']) <= revoked
+
+
+def needs_build(p, new_ids, force, revoked):
+    """下書きを作るか: 新しく取った号に B がある（または手で force）、かつ、公開済みの版（revoked）が B の判例を全部は外していない。"""
+    b = {r for ns in p['bulletins'].values() for x in ns if x['type'] == 'B' for r in x['rulings']}
+    new_b = any(x['type'] == 'B' for i in new_ids for x in p['bulletins'].get(i, []))
+    return bool(p['b_latest']) and (new_b or force) and not b <= revoked
+
+
+def issue_action(ids, p, published=None, revoked=frozenset()):
+    """issue に結び付いた号の告示から、('close'|'keep'|'stop', 本文) を決める。
+    published は公開済みの -ref- のタグ、revoked はその版が外した判例番号（revoked_numbers）。B は、その版が全部外していれば片付いたとみる。"""
     bl = p['bulletins']
     if not ids or any(i not in bl for i in ids) or not any(bl[i] for i in ids):
         return 'stop', HEAD + '号の記録が無いか、告示が 0 件。人が確かめる。\n'
@@ -92,8 +121,7 @@ def issue_action(ids, p, published):
     stops = [line(i, x, x['reason']) for i, x in ns if x['type'] == 'stop']
     if stops:
         return 'stop', HEAD + '抜き出しが怪しい告示がある。号の PDF で人が確かめる。\n\n' + '\n'.join(stops) + '\n'
-    pub = key(published.rsplit('-ref-', 1)[1]) if published else None
-    if any(x['type'] == 'B' and (pub is None or key(i) > pub) for i, x in ns):
+    if any(x['type'] == 'B' and not _b_done(x, published, revoked) for _, x in ns):
         return 'keep', '参照データベースから外した版が、まだ公開されていない'
     if any(x['type'] == 'proposed' and not x['resolved_by'] for _, x in ns):
         return 'keep', '予告の告示が、まだ確定していない'
@@ -107,33 +135,41 @@ def issue_action(ids, p, published):
     return 'close', HEAD + 'この issue の告示は片付いたので閉じる。\n\n' + '\n'.join(out) + '\n'
 
 
+def todo(act, body, comments, draft_url, has_b):
+    """issue_action の結果と、issue のこれまでのコメント（本文をつないだもの）から、すること [('comment', 本文) | ('close', None)]。"""
+    if MARK_CLOSED in comments:
+        return []
+    if act == 'close':
+        return [('comment', body + '\n' + MARK_CLOSED + '\n'), ('close', None)]
+    if act == 'stop':
+        return [] if MARK_STOP in comments else [('comment', body + '\n' + MARK_STOP + '\n')]
+    mark = f'<!-- zeiban-ref:draft:{draft_url} -->'
+    if not (draft_url and has_b) or mark in comments:
+        return []
+    return [('comment', HEAD + f'参照データベースから外した版を、下書きのリリースに置いた: {draft_url}\n\n'
+             '公開すると、この issue は自動で閉じる。公開のあと、README の参照データベースの取得の行（URL・sha256）を直す。\n\n' + mark + '\n')]
+
+
 def _gh(*args, stdin=None):
     return subprocess.run(['gh', *args], check=True, capture_output=True, text=True, input=stdin).stdout
 
 
-def issues(bd, db, published=None, draft_url=None, dry=False):
-    """開いている「公報 …」の issue を整理する（閉じる・止まる理由を書く・下書きの場所を書く）。"""
+def issues(bd, db, published=None, published_db=None, draft_url=None, dry=False):
+    """見張りが立てた、開いている「公報 …」の issue を整理する（閉じる・止まる理由を書く・下書きの場所を書く）。"""
     con = sqlite3.connect(f'file:{db}?mode=ro', uri=True)
     p = plan(load_bulletins(bd), con)
     con.close()
-    for it in json.loads(_gh('issue', 'list', '--state', 'open', '--search', '公報 in:title', '--json', 'number,title', '--limit', '100')):
+    revoked = revoked_numbers(published_db) if published_db else set()
+    lst = _gh('issue', 'list', '--state', 'open', '--author', 'app/github-actions', '--search', '公報 in:title', '--json', 'number,title', '--limit', '100')
+    for it in json.loads(lst):
         if not it['title'].startswith('公報 '):
             continue
         n, ids = str(it['number']), ids_in_title(it['title'])
-        act, body = issue_action(ids, p, published)
-        has = lambda mark: mark in _gh('issue', 'view', n, '--json', 'comments', '-q', '.comments[].body')
-        todo = []
-        if act == 'close':
-            todo = [('comment', body), ('close', None)]
-        elif act == 'stop' and not has(MARK_STOP):
-            todo = [('comment', body + '\n' + MARK_STOP + '\n')]
-        elif act == 'keep' and draft_url and any(x['type'] == 'B' for i in ids for x in p['bulletins'][i]):
-            mark = f'<!-- zeiban-ref:draft:{draft_url} -->'
-            if not has(mark):
-                todo = [('comment', HEAD + f'参照データベースから外した版を、下書きのリリースに置いた: {draft_url}\n\n'
-                         '公開すると、この issue は自動で閉じる。公開のあと、README の参照データベースの取得の行（URL・sha256）を直す。\n\n' + mark + '\n')]
+        act, body = issue_action(ids, p, published, revoked)
+        comments = _gh('issue', 'view', n, '--json', 'comments', '-q', '.comments[].body')
+        has_b = any(x['type'] == 'B' for i in ids for x in p['bulletins'].get(i, []))
         print(f"#{n} {it['title'][:60]} → {act}" + ('' if act == 'close' else f'（{body.splitlines()[-1] if act == "stop" else body}）'))
-        for kind, text in todo:
+        for kind, text in todo(act, body, comments, draft_url, has_b):
             if dry:
                 print(f'  dry-run: {kind}' + (f'\n{text}' if text else ''))
             elif kind == 'comment':
@@ -246,7 +282,9 @@ def _fixture(td, resolved=False):
     recs = {
         'v60n28': [_notice('final', ['NY N319574', 'NY L83440'], codes=('3924.90.56',), effective='2026-11-15'),
                    _notice('final', ['NY N063923'])],
-        'v60n29': [_notice('final', ['NY N33083'])],                                   # 前方一致では当てない
+        'v60n29': [_notice('final', ['NY N33083']),                                    # 前方一致では当てない
+                   _notice('final', [], expected=0),                                    # 判例番号が 1 つも取れない
+                   _notice('final', ['NY N300001'], classification=False, codes=())],  # 分類でないと読んだのに行がある
         'v60n38': [_notice('final', ['NY N352477'], classification=False, codes=())],
         'v60n39': [],
         'v60n40': [_notice('proposed', ['NY N330836'], codes=('5603.94.90',))],
@@ -275,6 +313,7 @@ def demo():
         assert n['v60n28'][0]['type'] == 'B' and n['v60n28'][0]['rows'] == 2 and n['v60n28'][0]['rulings'] == ['N319574', 'L83440']
         assert n['v60n28'][1]['type'] == 'A' and n['v60n28'][1]['rows'] == 0 and '行が無い' in n['v60n28'][1]['reason']
         assert n['v60n29'][0]['type'] == 'A' and n['v60n29'][0]['rows'] == 0
+        assert n['v60n29'][1]['type'] == 'stop' and n['v60n29'][2]['type'] == 'stop'
         assert n['v60n38'][0]['type'] == 'A' and '分類の告示ではない' in n['v60n38'][0]['reason']
         assert n['v60n39'] == []
         assert n['v60n40'][0]['type'] == 'proposed' and n['v60n40'][0]['resolved_by'] == []
@@ -288,9 +327,20 @@ def demo():
         assert act == 'close' and '分類の告示ではない' in body and '公報の見張りの自動の整理' in body and '学習し直し' not in body
         assert issue_action(['v60n40'], p, None)[0] == 'keep'                       # 予告・未解決
         assert issue_action(['v60n28'], p, None)[0] == 'keep'                       # B・未公開
-        act, body = issue_action(['v60n28'], p, 'v0.6.2-ref-v60n28')                # B・公開済み
+        act, body = issue_action(['v60n28'], p, 'v0.6.2-ref-v60n28', {'N319574', 'L83440'})   # B・公開済みの版が外した
         assert act == 'close' and 'v0.6.2-ref-v60n28' in body and '学習し直し' in body
-        assert issue_action(['v60n28'], p, 'v0.6.2-ref-v60n27')[0] == 'keep'        # 公開済みの号より新しい
+        assert issue_action(['v60n28'], p, 'v0.6.2-ref-v60n45', {'N330836'})[0] == 'keep'   # 公開済みの版は外していない
+        assert issue_action(['v60n29'], p, None)[0] == 'stop'
+        assert needs_build(p, ['v60n28'], False, set()) and not needs_build(p, [], False, set())
+        assert needs_build(p, [], True, set()) and not needs_build(p, [], True, {'N319574', 'L83440'})   # 公開済みの版で足りる
+        kinds = lambda t: [k for k, _ in t]
+        t = todo('close', 'B', '', None, False)
+        assert kinds(t) == ['comment', 'close'] and MARK_CLOSED in t[0][1]
+        assert todo('close', 'B', 'x ' + MARK_CLOSED, None, False) == []            # 一度閉じたのを人が開け直した
+        assert kinds(todo('stop', 'B', '', None, False)) == ['comment'] and todo('stop', 'B', MARK_STOP, None, False) == []
+        t = todo('keep', 'B', '', 'https://u', True)
+        assert kinds(t) == ['comment'] and 'https://u' in t[0][1] and todo('keep', 'B', t[0][1], 'https://u', True) == []
+        assert todo('keep', 'B', '', 'https://u', False) == [] and todo('keep', 'B', '', None, True) == []
         assert issue_action(['v60n41'], p, None)[0] == 'stop'                       # 件数違い
         assert issue_action(['v60n99'], p, None)[0] == 'stop'                       # 号の記録が無い
         assert issue_action(['v60n39'], p, None)[0] == 'stop'                       # 告示が 0 件
@@ -311,6 +361,7 @@ def demo():
         assert q("SELECT count(*) FROM rulings_fts WHERE rulings_fts MATCH 'potty'") == 0  # 消した行の語
         assert q("SELECT count(*) FROM rulings_fts WHERE rulings_fts MATCH 'cotton'") == 1  # 残った行は引ける
         assert 'N319574' in r and '次の学習し直し' in r
+        assert revoked_numbers(out) == {'N319574', 'L83440'} and revoked_numbers(db) == set()
         assert apply(db, bl, out2) is not None                                              # 何度回しても同じ中身
         c3 = sqlite3.connect(out2)
         assert list(c2.iterdump()) == list(c3.iterdump())
@@ -338,12 +389,20 @@ def main():
     elif cmd == 'apply' and len(sys.argv) == 5:
         r = apply(Path(sys.argv[2]), load_bulletins(Path(sys.argv[3])), Path(sys.argv[4]))
         print(r if r is not None else '直すものは無い（確定の分類の告示で、参照データベースに当たる判例が無い）')
-    elif cmd == 'issues':
-        ap = argparse.ArgumentParser(prog='ref_revoke.py issues')
+    elif cmd in ('issues', 'build-check'):
+        ap = argparse.ArgumentParser(prog=f'ref_revoke.py {cmd}')
         ap.add_argument('bulletins'), ap.add_argument('db')
-        ap.add_argument('--published'), ap.add_argument('--draft-url'), ap.add_argument('--dry-run', action='store_true')
+        ap.add_argument('--published'), ap.add_argument('--published-db')
+        ap.add_argument('--draft-url'), ap.add_argument('--dry-run', action='store_true')
+        ap.add_argument('--new', default=''), ap.add_argument('--force', action='store_true')
         a = ap.parse_args(sys.argv[2:])
-        issues(Path(a.bulletins), a.db, a.published, a.draft_url, a.dry_run)
+        if cmd == 'issues':
+            issues(Path(a.bulletins), a.db, a.published, a.published_db, a.draft_url, a.dry_run)
+        else:                                              # GITHUB_OUTPUT に足す形で出す
+            con = sqlite3.connect(f'file:{a.db}?mode=ro', uri=True)
+            p = plan(load_bulletins(Path(a.bulletins)), con)
+            revoked = revoked_numbers(a.published_db) if a.published_db else set()
+            print(f"build={'1' if needs_build(p, a.new.split(), a.force, revoked) else ''}\nlatest={p['b_latest'] or ''}")
     else:
         sys.exit(__doc__ or open(__file__, encoding='utf-8').read().split('\nimport')[0])
 

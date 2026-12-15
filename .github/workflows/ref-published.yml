@@ -35,4 +35,5 @@ jobs:
         run: |
           BASE="${TAG%-ref-*}"
           gh release download "$BASE" -D base -p zeiban-ref.sqlite
-          python3 hts/ref_revoke.py issues bulletins base/zeiban-ref.sqlite --published "$TAG"
+          gh release download "$TAG" -D pub -p zeiban-ref.sqlite      # 公開した版が実際に外した判例（表 revoked）で閉じる
+          python3 hts/ref_revoke.py issues bulletins base/zeiban-ref.sqlite --published "$TAG" --published-db pub/zeiban-ref.sqlite

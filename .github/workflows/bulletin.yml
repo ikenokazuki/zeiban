@@ -86,20 +86,18 @@ jobs:
           test -n "$BASE"
           gh release download "$BASE" -D base -p zeiban-ref.sqlite -p NOTICE.ref-pack.txt
           PUBLISHED=$(gh release list --exclude-drafts --json tagName -q "[.[].tagName | select(startswith(\"$BASE-ref-\"))][0]")
+          # 公開済みの参照データベースの版があれば取る（その版が外した判例で、B の issue を閉じてよいか・作り直しが要るかを決める）
+          if [ -n "$PUBLISHED" ]; then
+            gh release download "$PUBLISHED" -D pub -p zeiban-ref.sqlite
+            echo "PUB_DB=pub/zeiban-ref.sqlite" >> "$GITHUB_ENV"
+          fi
           { echo "BASE=$BASE"; echo "PUBLISHED=$PUBLISHED"; } >> "$GITHUB_ENV"
       - name: 仕分け
         id: p
         env:
           REBUILD: ${{ inputs.rebuild_ref && '1' || '' }}
         run: |
-          python3 hts/ref_revoke.py plan bulletins base/zeiban-ref.sqlite > plan.json
-          python3 - <<'EOF' >> "$GITHUB_OUTPUT"
-          import json, os
-          p = json.load(open('plan.json'))
-          new_b = any(x['type'] == 'B' for b in os.environ['NEW'].split() for x in p['bulletins'].get(b, []))
-          print(f"build={'1' if (new_b or os.environ['REBUILD']) and p['b_latest'] else ''}")
-          print(f"latest={p['b_latest'] or ''}")
-          EOF
+          python3 hts/ref_revoke.py build-check bulletins base/zeiban-ref.sqlite --new "$NEW" ${REBUILD:+--force} ${PUB_DB:+--published-db "$PUB_DB"} | tee -a "$GITHUB_OUTPUT"
       - name: 作り直しと確かめ
         if: steps.p.outputs.build == '1'
         run: |
@@ -116,9 +114,14 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           (cd out && sha256sum zeiban-ref.sqlite NOTICE.ref-pack.txt > SHA256SUMS.txt)
-          # 累積なので、同じもとの版の前の下書きは古い。消して作り直す。同じタグが公開済みなら、下の create が止まる
-          for t in $(gh release list --json tagName,isDraft -q ".[] | select(.isDraft and (.tagName | startswith(\"$BASE-ref-\"))) | .tagName"); do
-            gh release delete "$t" --yes
+          # 同じタグが公開済みなら止まる（タグで消すと、公開済みのほうを消しうる）
+          if gh api "repos/${REPO}/releases/tags/${TAG}" > /dev/null 2>&1; then
+            echo "同じタグ ${TAG} のリリースが公開済み。中身が違うので、人が確かめる"; exit 1
+          fi
+          # 累積なので、同じもとの版の前の下書きは古い。タグでなくリリースの番号で消す
+          ids=$(gh api --paginate "repos/${REPO}/releases" -q ".[] | select(.draft and (.tag_name | startswith(\"$BASE-ref-\"))) | .id")
+          for id in $ids; do
+            gh api -X DELETE "repos/${REPO}/releases/${id}"
           done
           SHA=$(grep ' zeiban-ref.sqlite$' out/SHA256SUMS.txt | cut -d' ' -f1)
           {
@@ -134,7 +137,7 @@ jobs:
           url=$(gh release create "$TAG" --draft --latest=false --title "zeiban ${BASE}（参照データベース、公報 ${{ steps.p.outputs.latest }} まで）" --notes-file notes.md out/zeiban-ref.sqlite out/NOTICE.ref-pack.txt out/SHA256SUMS.txt)
           echo "DRAFT_URL=$url" >> "$GITHUB_ENV"
       - name: issue の整理
-        run: python3 hts/ref_revoke.py issues bulletins base/zeiban-ref.sqlite ${PUBLISHED:+--published "$PUBLISHED"} ${DRAFT_URL:+--draft-url "$DRAFT_URL"} ${DRY:+--dry-run}
+        run: python3 hts/ref_revoke.py issues bulletins base/zeiban-ref.sqlite ${PUB_DB:+--published "$PUBLISHED" --published-db "$PUB_DB"} ${DRAFT_URL:+--draft-url "$DRAFT_URL"} ${DRY:+--dry-run}
       - name: 失敗の知らせ
         if: failure() && env.ISSUE != ''
         run: |
