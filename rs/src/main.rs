@@ -411,6 +411,9 @@ struct Model {
     calib: Option<Calib>, // 確度の係数（段ごとの a・b・c・d）。[0] は最初の応答、[1] は prefix つきの呼び直し。無ければ、合わせ込みをしない
     calib2: Option<Calib2>, // 最初の応答の確度の、広い候補つきの係数（目録の calib2 = 候補の数 pool と、段ごとの a・b・c・d・e）。あれば、最初の応答はこちらを使う
     alt: Option<Alt>,                  // 日本語の入力を読む 2 つ目の層（目録の route.ja。無い一式では、全部の入力をもとの層で読む）
+    code6: Vec<u8>,          // 6 桁の節のコード（6 バイトずつ、節の番号の順）。分けた形のコアは区画 code6、前の 1 つの一式は葉から作る
+    hs6_up: Vec<[u16; 2]>,   // 6 桁の節 → その 2・4 桁の節の番号
+    calib6: Option<(usize, [[f64; 4]; 3])>, // 6 桁の確度の係数（目録の calib6 = 候補の数 pool と、2・4・6 桁の段ごとの a・b・c・e）。最初の英語の応答だけに使う
     core_id: String, // 分けた形のコアの木の指紋（目録の treeId）。小包の coreTreeId と照らす。前の 1 つの一式では空
     trees: Vec<Tree>,                  // 国ごとの木。前の 1 つの一式では、その一式の木 1 つ。分けた形では、要求で初めて名前が出たときに読む
     #[cfg(not(target_arch = "wasm32"))]
@@ -637,6 +640,12 @@ impl Model {
                     })
                 }
             },
+            code6: Vec::new(),
+            hs6_up: Vec::new(),
+            calib6: match &b.man["calib6"] {
+                Value::Null => None,
+                c => Some((c["pool"].as_u64().context("目録の calib6.pool")? as usize, serde_json::from_value(c["coef"].clone()).context("目録の calib6.coef（段ごとの 4 つの数が 3 段ぶん）")?)),
+            },
             core_id: if mono { String::new() } else { b.man["treeId"].as_str().context("目録の treeId")?.to_string() },
             trees: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -650,6 +659,28 @@ impl Model {
         }
         if !m.labels_ja.is_empty() && m.labels_ja.len() != base {
             bail!("日本語の文の数が 2・4・6 桁の節の数と合わない");
+        }
+        if m.doc_path.chunks_exact(m.doc_stride).any(|p| (0..3).any(|t| p[t] as usize >= n_nodes[t])) {
+            bail!("BMX の文書の道筋が節の数を超える");
+        }
+        m.hs6_up = vec![[NONE; 2]; n_nodes[2]];
+        for p in m.doc_path.chunks_exact(m.doc_stride) {
+            m.hs6_up[p[2] as usize] = [p[0], p[1]];
+        }
+        m.code6 = if has("code6") {
+            b.get::<u8>("code6").to_vec()
+        } else if mono {
+            // 前の 1 つの一式: 文書 = 葉なので、葉のコードの頭 6 桁
+            let (lv, mut c) = (b.get::<u8>("leaves"), vec![0u8; n_nodes[2] * 6]);
+            for (i, p) in m.doc_path.chunks_exact(5).enumerate() {
+                c[p[2] as usize * 6..][..6].copy_from_slice(lv.get(i * 10..i * 10 + 6).context("葉のコードが短い")?);
+            }
+            c
+        } else {
+            bail!("コアに code6 区画が無い");
+        };
+        if m.code6.len() != n_nodes[2] * 6 || m.hs6_up.iter().any(|u| u[0] == NONE) {
+            bail!("6 桁の節のコード・道筋が合わない（文書の無い 6 桁の節がある）");
         }
         if mono {
             let tr = Tree::from_bundle(b, &m)?;
@@ -670,8 +701,8 @@ impl Model {
             bail!("tariff の名前が不正: {id}");
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if !self.core_id.is_empty() && self.dir.join(format!("tariff-{id}.json")).is_file() {
-            let tr = Tree::from_bundle(Bundle::open(&self.dir, &format!("tariff-{id}"))?, self)?;
+        if let Some(d) = self.pack_dirs().into_iter().find(|d| d.join(format!("tariff-{id}.json")).is_file()) {
+            let tr = Tree::from_bundle(Bundle::open(&d, &format!("tariff-{id}"))?, self)?;
             if tr.id != id {
                 bail!("小包 tariff-{id} の目録の tariff が {}", tr.id);
             }
@@ -681,12 +712,25 @@ impl Model {
         Err(Missing(id.to_string()).into())
     }
 
-    // 使える国（読んだ木と、フォルダにある小包）。名前の順
+    // 小包を探すフォルダ: コアのフォルダと、環境変数 ZEIBAN_TARIFFS（OS のパスの並び）。前の 1 つの一式では探さない
+    #[cfg(not(target_arch = "wasm32"))]
+    fn pack_dirs(&self) -> Vec<std::path::PathBuf> {
+        if self.core_id.is_empty() {
+            return Vec::new();
+        }
+        let mut v = vec![self.dir.clone()];
+        if let Some(x) = std::env::var_os("ZEIBAN_TARIFFS") {
+            v.extend(std::env::split_paths(&x).filter(|d| !d.as_os_str().is_empty()));
+        }
+        v
+    }
+
+    // 使える国（読んだ木と、探すフォルダにある小包）。名前の順
     fn installed(&self) -> Vec<String> {
         let mut v: Vec<String> = self.trees.iter().map(|t| t.id.clone()).collect();
         #[cfg(not(target_arch = "wasm32"))]
-        if !self.core_id.is_empty() {
-            for e in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+        for d in self.pack_dirs() {
+            for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
                 if let Some(id) = e.file_name().to_str().and_then(|n| n.strip_prefix("tariff-")?.strip_suffix(".json")) {
                     v.push(id.to_string());
                 }
@@ -721,6 +765,134 @@ impl Model {
                 ids
             }
         }
+    }
+
+    // 6 桁の節 h の段 t（0〜2）の節の番号
+    fn node6(&self, h: usize, t: usize) -> usize {
+        if t == 2 {
+            h
+        } else {
+            self.hs6_up[h][t] as usize
+        }
+    }
+
+    fn code6s(&self, h: usize) -> &str {
+        std::str::from_utf8(&self.code6[h * 6..][..6]).unwrap_or("")
+    }
+
+    // 6 桁の節 h の段 t の公式の文・日本語の文（親から先の分）
+    fn label6(&self, h: usize, t: usize, ja: bool) -> &'static str {
+        let v = if ja { &self.labels_ja } else { &self.labels };
+        v.get(self.n_nodes[..t].iter().sum::<usize>() + self.node6(h, t)).copied().unwrap_or("")
+    }
+
+    // 6 桁の候補（点の高い順。同点は番号の小さい順）: 点 = 2・4・6 桁の段の対数確率の和（hs6 の葉の点の、6 桁ごとの LSE と同じ）。prefix・skip の 6 桁までの分で絞る
+    fn six(&self, r: &Read, prefix: &[u8], skip: &[String]) -> Vec<(f32, usize)> {
+        let (o1, o2) = (self.n_nodes[0], self.n_nodes[0] + self.n_nodes[1]);
+        let p6 = &prefix[..prefix.len().min(6)];
+        let mut v: Vec<(f32, usize)> = (0..self.n_nodes[2])
+            .filter_map(|h| {
+                let c = &self.code6[h * 6..][..6];
+                if !c.starts_with(p6) || skip.iter().any(|x| x.len() <= 6 && c.starts_with(x.as_bytes())) {
+                    return None;
+                }
+                let [a, b] = self.hs6_up[h];
+                Some((r.s[a as usize] + r.s[o1 + b as usize] + r.s[o2 + h], h))
+            })
+            .collect();
+        v.sort_by(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)));
+        v
+    }
+
+    // 6 桁の確度（コアの係数 calib6）: 段 t（0〜2）ごとに σ(a + b·logit(上位 5 件の m) + c·1 位の点 + e·logit(上位 pool 件の m))。
+    // m は、6 桁の候補の確率（点 / temp の softmax）のうち、1 位と同じ段 t の節の分。上の段の確度は、下の段より低くしない。国によらない
+    fn six_conf(&self, cand: &[(f32, usize)]) -> Option<[f64; 3]> {
+        let (pool, c) = self.calib6?;
+        let &(best, first) = cand.first()?;
+        let w: Vec<f64> = cand.iter().take(pool).map(|x| ((x.0 - best) as f64 / self.temp).exp()).collect();
+        let lg = |x: f64| {
+            let x = x.clamp(1e-3, 1.0 - 1e-3);
+            x.ln() - (-x).ln_1p()
+        };
+        let m = |n: usize, t: usize| {
+            let (a, s) = w.iter().zip(cand).take(n).fold((0.0, 0.0), |(a, s), (&q, x)| (if self.node6(x.1, t) == self.node6(first, t) { a + q } else { a }, s + q));
+            a / s
+        };
+        let mut v = [0f64; 3];
+        for t in (0..3).rev() {
+            let z = c[t][0] + c[t][1] * lg(m(5, t)) + c[t][2] * best as f64 + c[t][3] * lg(m(pool, t));
+            let x = 1.0 / (1.0 + (-z).exp());
+            v[t] = if t < 2 { x.max(v[t + 1]) } else { x };
+        }
+        Some(v)
+    }
+
+    // 6 桁だけの答え（国の小包が無いとき）: 候補（6 桁）・確度・6 桁までの質問。確率は、候補の点 / temp の softmax
+    fn respond6(&self, cand: &[(f32, usize)], k: usize, fixed: usize, c6: Option<[f64; 3]>, o: &mut Value) {
+        let head = &cand[..k.min(cand.len())];
+        o["codes"] = json!(head.iter().map(|x| self.code6s(x.1)).collect::<Vec<_>>());
+        o["scores"] = json!(head.iter().map(|x| x.0).collect::<Vec<_>>());
+        let Some(&(best, first)) = head.first() else { return };
+        let soft = |c: &[(f32, usize)]| -> Vec<f64> {
+            let w: Vec<f64> = c.iter().map(|x| ((x.0 - best) as f64 / self.temp).exp()).collect();
+            let sum: f64 = w.iter().sum();
+            w.iter().map(|x| x / sum).collect()
+        };
+        let desc = |h: usize, ja: bool| join_nonempty(&[self.label6(h, 0, ja), self.label6(h, 1, ja), self.label6(h, 2, ja)]);
+        let p = soft(head);
+        o["hsCode"] = json!({ "code": self.code6s(first), "description": desc(first, false).unwrap_or_default() });
+        if let Some(d) = desc(first, true) {
+            o["hsCode"]["descriptionJa"] = json!(d);
+        }
+        o["sixDigit"] = json!(self.code6s(first));
+        o["confidenceScore"] = json!(c6.map_or(p[0], |v| v[2]));
+        if let Some(v) = c6 {
+            o["sixDigitConfidence"] = json!(v[2]);
+        }
+        o["alternates"] = head
+            .iter()
+            .zip(&p)
+            .skip(1)
+            .map(|(x, q)| {
+                let mut a = json!({ "code": self.code6s(x.1), "description": desc(x.1, false).unwrap_or_default(), "probabilityMass": q });
+                if let Some(d) = desc(x.1, true) {
+                    a["descriptionJa"] = json!(d);
+                }
+                a
+            })
+            .collect();
+        // 質問（respond の prefix の質問と同じ決まり）: 確度が tau より低い最初の段 t0 の、1 位と t0 の上まで同じ候補が分かれる段。無ければ、広い候補が分かれる最初の段
+        let wide = &cand[..cand.len().min(QN)];
+        let split = |pool: &[(f32, usize)], from: usize| (from..3).find(|&t| pool.iter().any(|x| self.node6(x.1, t) != self.node6(first, t)));
+        let focus = c6.and_then(|v| (fixed.min(3)..3).find(|&t| v[t] < self.tau)).and_then(|t0| {
+            let pool: Vec<(f32, usize)> = if t0 == 0 { wide.to_vec() } else { cand.iter().filter(|x| self.node6(x.1, t0 - 1) == self.node6(first, t0 - 1)).take(QN).copied().collect() };
+            split(&pool, t0).map(|t| (t, pool))
+        });
+        let mut qs = Vec::new();
+        if let Some((t, pool)) = focus.or_else(|| split(wide, 0).map(|t| (t, wide.to_vec()))) {
+            let pw = soft(&pool);
+            let mut opts: Vec<(usize, f64)> = Vec::new(); // (その選択肢で一番点の高い 6 桁, 確率の合計)
+            for (x, q) in pool.iter().zip(&pw) {
+                match opts.iter_mut().find(|y| self.node6(y.0, t) == self.node6(x.1, t)) {
+                    Some(y) => y.1 += q,
+                    None => opts.push((x.1, *q)),
+                }
+            }
+            let d = 2 * t + 2;
+            let options: Vec<Value> = opts
+                .iter()
+                .map(|&(h, q)| {
+                    let mut v = json!({ "prefix": &self.code6s(h)[..d], "label": self.label6(h, t, false), "code": self.code6s(h), "probabilityMass": q });
+                    if let Some(l) = ja_option_label(self.label6(h, t, true), if t == 2 { self.label6(h, 1, true) } else { "" }) {
+                        v["labelJa"] = json!(l);
+                    }
+                    v
+                })
+                .collect();
+            let c = c6.map_or(opts[0].1, |v| v[t]);
+            qs.push(json!({ "digits": d, "ask": c < self.tau, "confidence": c, "options": options }));
+        }
+        o["questions"] = json!(qs);
     }
 
     // 文を読む（国によらない分）: 語彙の点・トークン・問いのベクトル・2・4・6 桁の段の対数確率
@@ -1000,7 +1172,8 @@ impl Model {
     // wide は、質問を作る広い候補（top を頭に含む、点の高い順の QN 葉）。leaf は、葉の点の全部
     // confirm は、自信のある段も飛ばさずに、上の段から順に聞く（呼び手が入力に "confirm": true を足したとき）
     // cpool は、確度の式の m2 を数える広い候補（calib2 の pool 件。calib2 の無い一式・prefix つきの呼び直しでは空）
-    fn respond(&self, tr: &Tree, top: &[(f32, usize)], wide: &[(f32, usize)], cpool: &[(f32, usize)], leaf: &[f32], fixed: usize, skip: &[String], ja: bool, confirm: bool, guided: bool, attr_mode: AttrMode, asked_attrs: &[usize], o: &mut Value) {
+    // six は、コアの 6 桁の確度（最初の英語の応答で、コアに calib6 があるとき）。あれば 2・4・6 桁の段の確度はこれにし、8・10 桁の段は 6 桁の確度を超えないようにする
+    fn respond(&self, tr: &Tree, six: Option<[f64; 3]>, top: &[(f32, usize)], wide: &[(f32, usize)], cpool: &[(f32, usize)], leaf: &[f32], fixed: usize, skip: &[String], ja: bool, confirm: bool, guided: bool, attr_mode: AttrMode, asked_attrs: &[usize], o: &mut Value) {
         let Some(&(best, first)) = top.first() else { return };
         let w: Vec<f64> = top.iter().map(|x| ((x.0 as f64 - best as f64) / self.temp).exp()).collect();
         let sum: f64 = w.iter().sum();
@@ -1022,6 +1195,15 @@ impl Model {
                 None => level_conf(&c[(fixed > 0) as usize].map(|r| [r[0], r[1], r[2], r[3], 0.0]), &m, None, best as f64, fixed),
             }
         });
+        let conf = match (conf, six) {
+            (Some(mut v), Some(c6)) => {
+                v[..3].copy_from_slice(&c6);
+                v[3] = v[3].min(v[2]);
+                v[4] = v[4].min(v[3]);
+                Some(v)
+            }
+            (c, _) => c,
+        };
         o["hsCode"] = json!({ "code": tr.code(first), "description": self.description(tr, first) });
         if let Some(d) = self.description_ja(tr, first) {
             o["hsCode"]["descriptionJa"] = json!(d);
@@ -1149,28 +1331,50 @@ impl Model {
                     }
                 }
 
-                // Stage 3: 10桁確定（最大5択・差分ラベル）
+                // Stage 3: 6 桁が決まったあと（6 桁の質問を出さないとき）。候補は、決まった頭の桁（6 桁。8 桁を答えたあとは 8 桁）の下の葉の全部。
+                // その 6 桁の葉が shortlist を超えるなら、8 桁を先に聞く（8 桁の節が shortlist を超えるなら上位＋「どれでもない」）。そうでなければ葉を聞く（同じく上位＋「どれでもない」）
                 if !emitted && fixed < 5 {
-                    let leaves5 = &pool[..pool.len().min(schema.shortlist)];
-                    if leaves5.len() > 1 {
-                        let seqs: Vec<Vec<&str>> = leaves5.iter().map(|&(_, lf)| (0..5).map(|t| self.label(tr, lf, t)).filter(|s| !s.is_empty()).collect()).collect();
+                    let c1 = tr.code(first).as_bytes();
+                    let under = |i: usize, d: usize| tr.leaves[i * 10..].starts_with(&c1[..d]);
+                    let ask8 = fixed < 4 && (0..tr.leaves.len() / 10).filter(|&i| under(i, 6)).count() > schema.shortlist;
+                    let cands = pick(leaf, usize::MAX, |i| under(i, if fixed >= 4 { 8 } else { 6 }));
+                    let cw: Vec<f64> = cands.iter().map(|x| ((x.0 as f64 - best as f64) / self.temp).exp()).collect();
+                    let csum: f64 = cw.iter().sum();
+                    let cp: Vec<f64> = cw.iter().map(|x| x / csum).collect();
+                    // 選択肢: (代表の葉, 確率の合計)。8 桁なら 8 桁の節ごと（代表は点の一番高い葉）、葉ならそのまま
+                    let mut reps: Vec<(usize, f64)> = Vec::new();
+                    for (x, &q) in cands.iter().zip(&cp) {
+                        match reps.iter_mut().find(|y| ask8 && tr.leaf_path[y.0 * 5 + 3] == tr.leaf_path[x.1 * 5 + 3]) {
+                            Some(y) => y.1 += q,
+                            None => reps.push((x.1, q)),
+                        }
+                    }
+                    let more = reps.len() > schema.shortlist;
+                    reps.truncate(schema.shortlist);
+                    if reps.len() > 1 || more {
+                        let (t, d) = if ask8 { (3, 8) } else { (4, 10) };
+                        let seqs: Vec<Vec<&str>> = reps.iter().map(|&(lf, _)| (0..=t).map(|u| self.label(tr, lf, u)).filter(|s| !s.is_empty()).collect()).collect();
                         let diffs = diff_labels(&seqs);
-                        let options: Vec<Value> = leaves5
+                        let options: Vec<Value> = reps
                             .iter()
-                            .zip(&pw)
                             .zip(&diffs)
-                            .map(|((&(_, lf), &q), diff)| json!({ "prefix": tr.code(lf), "label": self.label(tr, lf, 4), "diffLabel": diff, "code": tr.code(lf), "probabilityMass": q, "dutyRate": tr.duty_rate(lf) }))
+                            .map(|(&(lf, q), diff)| json!({ "prefix": &tr.code(lf)[..d], "label": self.label(tr, lf, t), "diffLabel": diff, "code": tr.code(lf), "probabilityMass": q, "dutyRate": tr.duty_rate(lf) }))
                             .collect();
-                        let c = conf.map_or(pw[0], |v| v[4]);
-                        qs.push(json!({
-                            "kind": "leaf10",
-                            "digits": 10,
-                            "prompt": "Which specific 10-digit item description matches?",
-                            "promptJa": "最も近い詳細な品目（10桁）はどれですか？",
-                            "ask": c < self.tau,
-                            "confidence": c,
-                            "options": options
-                        }));
+                        let c = conf.map_or(reps[0].1, |v| v[t]);
+                        let mut q = if ask8 {
+                            json!({ "kind": "heading8", "digits": 8, "prompt": "Which 8-digit subheading best matches?", "promptJa": "最も近い 8 桁の区分はどれですか？" })
+                        } else {
+                            json!({ "kind": "leaf10", "digits": 10, "prompt": "Which specific 10-digit item description matches?", "promptJa": "最も近い詳細な品目（10桁）はどれですか？" })
+                        };
+                        q["ask"] = json!(c < self.tau);
+                        q["confidence"] = json!(c);
+                        q["options"] = json!(options);
+                        // 選択肢のどれでもないとき用: この skip を付けて呼び直すと、いま出した分（と、前に外した分）を除いた次の候補が出る
+                        if more {
+                            let all: Vec<&str> = skip.iter().map(String::as_str).chain(reps.iter().map(|&(lf, _)| &tr.code(lf)[..d])).collect();
+                            q["noneOfThese"] = json!({ "label": "None of these", "labelJa": "どれでもない", "skip": all });
+                        }
+                        qs.push(q);
                     }
                 }
                 o["questions"] = json!(qs);
@@ -1341,13 +1545,15 @@ fn answer(m: &mut Model, line: &str, k: usize, debug: bool) -> Result<String> {
         }
         _ => bail!("tariff は国の名前か、名前の並び"),
     };
-    // shortcut: 6 桁だけの答え（小包なし）と、複数の国の共通の 6 桁の欄は、6 桁の係数（段 4）と一緒に作る
-    if tis.is_empty() {
-        bail!("国の小包が無い（6 桁だけの答えはまだ作っていない）");
-    }
     let r = m.read(&text, &lex);
+    let cand = m.six(&r, prefix.as_bytes(), &skip);
+    // shortcut: 6 桁の確度の係数は、最初の英語の応答だけ（日本語の層・prefix つきの呼び直しは、国の木の係数のまま）
+    let c6 = if prefix.is_empty() && !r.ja { m.six_conf(&cand) } else { None };
     let mut outs = serde_json::Map::new();
-    let mut o = Value::Null;
+    let mut o = json!({});
+    if tis.is_empty() {
+        m.respond6(&cand, k, prefix.len() / 2, c6, &mut o);
+    }
     for &ti in &tis {
         let tr = &m.trees[ti];
         let (guided, asked_attrs, attr_filters) = attr_req(&v, tr)?;
@@ -1358,7 +1564,7 @@ fn answer(m: &mut Model, line: &str, k: usize, debug: bool) -> Result<String> {
         let wide = &top[..top.len().min(k.max(pool_size))]; // 質問は、広い候補から作る（件数は、calib2 の無い一式と同じ）
         let codes: Vec<&str> = head.iter().map(|&(_, i)| tr.code(i)).collect();
         let mut t = json!({ "codes": codes, "scores": head.iter().map(|x| x.0).collect::<Vec<_>>(), "htsRelease": tr.release });
-        m.respond(tr, head, wide, &top[..top.len().min(cal)], &leaf, prefix.len() / 2, &skip, r.ja, v["confirm"].as_bool().unwrap_or(false), guided, attr_mode, &asked_attrs, &mut t);
+        m.respond(tr, c6, head, wide, &top[..top.len().min(cal)], &leaf, prefix.len() / 2, &skip, r.ja, v["confirm"].as_bool().unwrap_or(false), guided, attr_mode, &asked_attrs, &mut t);
         if multi {
             outs.insert(tr.id.clone(), t);
         } else {
@@ -1370,7 +1576,14 @@ fn answer(m: &mut Model, line: &str, k: usize, debug: bool) -> Result<String> {
         }
     }
     if multi {
+        // 国ごとの答えと、共通の 6 桁の欄（コアの 1 位と確度）
         o = json!({ "tariffs": outs });
+        if let Some(&(_, h)) = cand.first() {
+            o["sixDigit"] = json!(m.code6s(h));
+        }
+        if let Some(v) = c6 {
+            o["sixDigitConfidence"] = json!(v[2]);
+        }
     }
     if r.ja {
         o["reader"] = json!("ja"); // 2 つ目の層（日本語）で読んだ印。もとの層で読んだ応答には、この欄を足さない（前の版と同じ形のまま）
