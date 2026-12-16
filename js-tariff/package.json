@@ -1,0 +1,23 @@
+{
+  "name": "zeiban-tariff-NAME",
+  "version": "0.0.0",
+  "description": "Tariff pack (8- and 10-digit codes) for zeiban",
+  "files": [
+    "tariff-NAME.json",
+    "tariff-NAME.bin",
+    "README.md"
+  ],
+  "exports": {
+    "./package.json": "./package.json",
+    "./tariff-NAME.json": "./tariff-NAME.json",
+    "./tariff-NAME.bin": "./tariff-NAME.bin"
+  },
+  "keywords": ["hts", "hs-code", "tariff", "customs", "classification"],
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ikenokazuki/zeiban.git",
+    "directory": "js-tariff"
+  },
+  "homepage": "https://github.com/ikenokazuki/zeiban#readme"
+}

@@ -2,6 +2,7 @@
 
 使い方:
   python hts/split.py <一式のフォルダ> <出力のフォルダ> [国の名前（既定 us）]
+  python hts/split.py pin <コアのフォルダ> <リリースのタグ>   （小包を取るときに確かめる sha256 をコアの目録に書く）
   python hts/split.py pack <別の国の 1 つの一式> <コアのフォルダ> <コアのもとの一式> <コアのもとの木> <別の国の木> <国の名前>
     （別の国の一式は rev_update.py update で作ったもの。小包はコアのフォルダに書く）
 
@@ -151,9 +152,22 @@ def split(src: Path, out: Path, tariff: str = 'us') -> dict:
     return {'core_bytes': cb, 'pack_bytes': pb, 'treeId': tid}
 
 
+def pin(core_dir: Path, release: str) -> dict:
+    """コアの目録の tariffs に、フォルダにある小包ごとの (リリース, 小包の目録の sha256) を書く。包み（pip・npm）が、明示されたときに小包を取って確かめるのに使う。"""
+    p = core_dir / 'zeiban.json'
+    man = json.loads(p.read_text(encoding='utf-8'))
+    man['tariffs'] = {f.name[len('tariff-'):-len('.json')]: {'release': release, 'sha256': hashlib.sha256(f.read_bytes()).hexdigest()} for f in sorted(core_dir.glob('tariff-*.json'))}
+    tmp = p.with_suffix('.json.part')
+    tmp.write_text(json.dumps(man, ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
+    os.replace(tmp, p)                  # 硬いリンクの先は書き換えない（別のファイルにしてから置き換える）
+    return man['tariffs']
+
+
 if __name__ == '__main__':
     a = sys.argv[1:]
-    if a[0] == 'pack':
+    if a[0] == 'pin':
+        print(json.dumps(pin(Path(a[1]), a[2])))
+    elif a[0] == 'pack':
         print(json.dumps(pack_other(*map(Path, a[1:6]), a[6])))
     else:
         print(json.dumps(split(Path(a[0]), Path(a[1]), a[2] if len(a) > 2 else 'us')))

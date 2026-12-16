@@ -5,7 +5,7 @@
 # 組み立てる場所で中身が変わらないよう、ソースと依存の置き場のパスを、決まった名前に置き換える（--remap-path-prefix）。
 set -eu
 cd "$(dirname "$0")"
-exports="zb_alloc zb_free zb_load zb_classify zb_out_ptr zb_out_len"
+exports="zb_alloc zb_free zb_load zb_load_tariff zb_classify zb_out_ptr zb_out_len"
 flags="-C target-feature=+simd128 -C linker=${WASM_LD:-wasm-ld} --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$PWD=/zeiban/rs"
 for f in $exports; do flags="$flags -C link-arg=--export=$f"; done
 RUSTFLAGS="$flags" exec cargo build --release --target wasm32-unknown-unknown "$@"
