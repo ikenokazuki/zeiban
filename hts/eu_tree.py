@@ -11,12 +11,17 @@
   python3 hts/eu_tree.py build {xi|uk} <raw_dir> <out.json.gz> [--release NAME]
   python3 hts/eu_tree.py check-cn <tree.json.gz> [--cn cn2026]   # 葉の頭 8 桁と EU 出版局の CN の 8 桁を突き合わせる
   python3 hts/eu_tree.py canon <tree.json.gz> <out.json>        # 段ごとの {番号: 道筋の文}（一式の節の文と同じ作り）
+  python3 hts/eu_tree.py watch                                   # 北アイルランド版を取り直し、商品の行が変わっていれば releases/eu/ に保存（watch.yml）
 """
 import argparse
 import gzip
+import hashlib
 import json
+import os
 import re
+import shutil
 import sys
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -124,6 +129,44 @@ def canon(tree_path, out):
     Path(out).write_text(json.dumps([dict(zip(lv['codes'][t], lv['texts'][t])) for t in range(5)], ensure_ascii=False), encoding='utf-8')
 
 
+def watch(rel=ROOT / 'releases/eu', diffs=ROOT / 'diffs/eu'):
+    """版の見張り（EU）: 北アイルランド版を全部取り直して木にし、releases/eu/ の最後の版と商品の行（葉・文・道筋）を比べる。
+    変わっていれば（型 B・C）、XI-<取った日（UTC）>.json.gz と差分を保存し、索引に足す。型 A（変化なし）なら何も書かない（日付だけの版は作らない）。
+    GitHub Actions の中では、結果を $GITHUB_OUTPUT（new・kind）と summary.md にも書く。"""
+    from hts import rev_diff as D, watch as W
+    index = json.loads((rel / 'index.json').read_text(encoding='utf-8'))
+    name = 'XI-' + time.strftime('%Y%m%d', time.gmtime())
+    if any(e['name'] == name for e in index):
+        print(f'今日の版は保存済み（{name}）')
+        return
+    with tempfile.TemporaryDirectory() as td:
+        fetch('xi', td)
+        tmp = Path(td) / f'{name}.json.gz'
+        build('xi', td, tmp, release=name)
+        prev = index[-1]
+        old, new = W.load(rel / prev['file']), W.load(tmp)
+        assert len(new.leaf_of) > 12000, f'商品の葉が少なすぎる: {len(new.leaf_of)}'
+        d = D.diff(old, new)
+        d['old'], d['new'] = prev['name'], name
+        k = W.kind(d)
+        if k == 'A':
+            print(f"商品の行の変化なし（{prev['name']} と同じ。葉 {len(new.leaf_of)}）")
+            return
+        p = rel / tmp.name
+        shutil.copyfile(tmp, p)
+    diffs.mkdir(parents=True, exist_ok=True)
+    (diffs / f"{prev['name']}__{name}.json").write_text(json.dumps(W.record(d, k, []), ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
+    index.append({'name': name, 'date': f'{name[3:7]}-{name[7:9]}-{name[9:]}', 'file': p.name, 'sha256': hashlib.sha256(p.read_bytes()).hexdigest(),
+                  'source': 'HMRC Trade Tariff API (xi) goods_nomenclatures/chapter', 'leaves': len(new.leaf_of), 'kind': k})
+    (rel / 'index.json').write_text(json.dumps(index, ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
+    text = W.summary(d, k, [], old, new)
+    (ROOT / 'summary.md').write_text(text, encoding='utf-8')
+    if os.environ.get('GITHUB_OUTPUT'):
+        with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:
+            f.write(f'new={name}\nkind={k}\n')
+    print(text)
+
+
 def demo():
     A = lambda code, pls, ind, decl, text: {'goods_nomenclature_item_id': code, 'producline_suffix': pls, 'number_indents': ind, 'declarable': decl, 'description': text}
     items = [A('8500000000', '80', 0, False, 'ELECTRICAL MACHINERY'),
@@ -149,6 +192,7 @@ def main():
     ap = argparse.ArgumentParser()
     sp = ap.add_subparsers(dest='cmd', required=True)
     sp.add_parser('demo')
+    sp.add_parser('watch')
     f = sp.add_parser('fetch')
     f.add_argument('kind', choices=sorted(API))
     f.add_argument('raw')
@@ -166,6 +210,8 @@ def main():
     a = ap.parse_args()
     if a.cmd == 'demo':
         demo()
+    elif a.cmd == 'watch':
+        watch()
     elif a.cmd == 'fetch':
         fetch(a.kind, a.raw)
     elif a.cmd == 'build':

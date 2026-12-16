@@ -12,7 +12,9 @@ name: wheels
 #
 # 改訂の一式（リリース `<もとの版>-hts-<関税表の版>`。watch.yml が下書きで作る）は、下のジョブ rev・rev-pypi・rev-npm が PyPI と npm に出す。
 #   引き金: 人が下書きのリリースを公開したとき（release: published）。または手で、revision にタグを入れて回す（dry_run なら、組んで確かめるだけ。下書きのままでも回せる）。
-#   PyPI: zeiban-bundle を `<もとの版>.post<n>` で出す（環境 `pypi-bundle`）。npm: zeiban を `<もとの版>-hts.<n>` で「承認待ち」に置く（環境 `npm`。npmjs.com で承認すると公開）。
+#   小包の改訂（リリースに tariff-<国>.json がある。v0.8.0 から）: zeiban-tariff-<国> を PyPI に `<もとの版>.post<n>`（環境 `pypi-tariff-<国>`）、
+#     npm に `<もとの版>-hts.<n>` の「承認待ち」（環境 `npm`）で出す。コア・実行ファイルはもとの版のまま。
+#   1 つの一式の改訂（v0.7.x）: zeiban-bundle を `<もとの版>.post<n>` で出す（環境 `pypi-bundle`）。npm: zeiban を `<もとの版>-hts.<n>` で「承認待ち」に置く（環境 `npm`。npmjs.com で承認すると公開）。
 #   版の番号の決まりは hts/rev_pkg.py。このファイルの名前は変えない（PyPI・npm の公開元の登録が、ファイルの名前で結び付いている）。
 on:
   release:
@@ -364,6 +366,9 @@ jobs:
       hts: ${{ steps.v.outputs.hts }}
       pypi: ${{ steps.v.outputs.pypi }}
       npm: ${{ steps.v.outputs.npm }}
+      mode: ${{ steps.m.outputs.mode }}
+      pkg: ${{ steps.m.outputs.pkg }}
+      env: ${{ steps.m.outputs.env }}
     defaults:
       run:
         shell: bash
@@ -374,9 +379,22 @@ jobs:
         run: |
           python3 hts/rev_pkg.py demo
           python3 hts/rev_pkg.py versions "$REV_TAG" | tee v.json
-          for k in base hts pypi npm; do
+          for k in base hts tariff pypi npm; do
             echo "$k=$(python3 -c "import json; print(json.load(open('v.json'))['$k'])")" >> "$GITHUB_OUTPUT"
           done
+      # 小包の改訂（リリースに tariff-<国>.json がある）か、1 つの一式の改訂か
+      - name: Kind of revision
+        id: m
+        env:
+          T: ${{ steps.v.outputs.tariff }}
+        run: |
+          if gh release view "$REV_TAG" --json assets -q '.assets[].name' | grep -qx "tariff-$T.json"; then
+            { echo "mode=pack"; echo "pkg=zeiban-tariff-$T"; echo "env=pypi-tariff-$T"; } >> "$GITHUB_OUTPUT"
+          else
+            test "$T" = us
+            { echo "mode=bundle"; echo "pkg=zeiban"; echo "env=pypi-bundle"; } >> "$GITHUB_OUTPUT"
+          fi
+          cat "$GITHUB_OUTPUT"
       # 改訂のリリースには実行ファイルが入っていないので、GitHub の「Latest」の印は、コードの版（`-hts-` でない最新のリリース）に残す。
       # 下書きを画面で公開すると、既定で改訂のほうに印が付くので、ここで戻す。
       - name: Keep the Latest mark on the code release
@@ -391,7 +409,17 @@ jobs:
         with:
           ref: ${{ steps.v.outputs.base }}
           path: base
+      - name: Download and verify (tariff pack)
+        if: steps.m.outputs.mode == 'pack'
+        env:
+          T: ${{ steps.v.outputs.tariff }}
+          HTS: ${{ steps.v.outputs.hts }}
+        run: |
+          gh release download "$REV_TAG" -D rev -p "tariff-$T.json" -p "tariff-$T.bin" -p SHA256SUMS.txt
+          (cd rev && grep -E "  tariff-$T\.(json|bin)\$" SHA256SUMS.txt > sums.txt && test "$(wc -l < sums.txt)" = 2 && sha256sum -c sums.txt)
+          test "$(python3 -c "import json; print(json.load(open('rev/tariff-$T.json'))['htsRelease'])")" = "$HTS"
       - name: Download and verify
+        if: steps.m.outputs.mode == 'bundle'
         env:
           BASE: ${{ steps.v.outputs.base }}
           HTS: ${{ steps.v.outputs.hts }}
@@ -406,7 +434,60 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: '24'
+      - name: Build the tariff wheel (zeiban-tariff-<tariff>)
+        if: steps.m.outputs.mode == 'pack'
+        env:
+          T: ${{ steps.v.outputs.tariff }}
+          PYPI_V: ${{ steps.v.outputs.pypi }}
+          HTS: ${{ steps.v.outputs.hts }}
+        run: |
+          d="$RUNNER_TEMP/tariff-$T"
+          cp -r base/python-tariff "$d" && mkdir "$d/zeiban_tariffs" && cp "rev/tariff-$T.json" "rev/tariff-$T.bin" "$d/zeiban_tariffs/"
+          sed -i "s/NAME/$T/g; s/^version = \"0.0.0\"/version = \"$PYPI_V\"/" "$d/pyproject.toml" "$d/README.md"
+          sed -i -E "s/^(description = \"[^\"]+)\"/\\1 (tariff schedule $HTS)\"/" "$d/pyproject.toml"
+          grep -nE '^(name|version|description) = ' "$d/pyproject.toml"
+          python -m pip install build
+          python -m build --wheel --outdir dist-pypi "$d"
+          ls -l dist-pypi
+      - name: Check with the pip packages (tariff pack)
+        if: steps.m.outputs.mode == 'pack'
+        env:
+          T: ${{ steps.v.outputs.tariff }}
+          BASE: ${{ steps.v.outputs.base }}
+          HTS: ${{ steps.v.outputs.hts }}
+        run: |
+          python -m pip install "zeiban==${BASE#v}"
+          python -m pip install --no-index --find-links dist-pypi "zeiban-tariff-$T"
+          python -m pip list | grep -i zeiban
+          cd "$RUNNER_TEMP" && python "$GITHUB_WORKSPACE/hts/rev_pkg.py" check-pack "$T" "$HTS"
+      - name: Build the npm package (zeiban-tariff-<tariff>)
+        if: steps.m.outputs.mode == 'pack'
+        env:
+          T: ${{ steps.v.outputs.tariff }}
+          NPM_V: ${{ steps.v.outputs.npm }}
+        run: |
+          mkdir pkg dist-npm
+          sed "s/NAME/$T/g" base/js-tariff/package.json > pkg/package.json
+          cp base/js-tariff/README.md LICENSE "rev/tariff-$T.json" "rev/tariff-$T.bin" pkg/
+          (cd pkg && npm pkg set version="$NPM_V" && npm pack --pack-destination ../dist-npm)
+          ls -l dist-npm
+      - name: Check the npm package (tariff pack)
+        if: steps.m.outputs.mode == 'pack'
+        env:
+          T: ${{ steps.v.outputs.tariff }}
+          BASE: ${{ steps.v.outputs.base }}
+          HTS: ${{ steps.v.outputs.hts }}
+        run: |
+          mkdir "$RUNNER_TEMP/n" && cd "$RUNNER_TEMP/n" && npm init -y > /dev/null && npm install "zeiban@${BASE#v}" "$GITHUB_WORKSPACE"/dist-npm/zeiban-tariff-*.tgz
+          node --input-type=module -e "
+          import { open } from 'zeiban';
+          const z = await open();
+          const r = z.classify({ name: 'Mens crew neck t-shirt', material: '100% cotton, knitted', tariff: process.env.T });
+          if (r.htsRelease !== process.env.HTS || r.tariff !== process.env.T || r.codes.length !== 5 || !/^[0-9]{10}$/.test(r.hsCode.code)) throw new Error(JSON.stringify(r));
+          console.log('npm check ok', z.engine, r.htsRelease, r.hsCode.code);
+          z.close?.();"
       - name: Build the data wheel (zeiban-bundle)
+        if: steps.m.outputs.mode == 'bundle'
         env:
           PYPI_V: ${{ steps.v.outputs.pypi }}
           HTS: ${{ steps.v.outputs.hts }}
@@ -418,6 +499,7 @@ jobs:
           python -m build --wheel --outdir dist-pypi python-bundle
           ls -l dist-pypi
       - name: Check with the pip package
+        if: steps.m.outputs.mode == 'bundle'
         env:
           BASE: ${{ steps.v.outputs.base }}
           HTS: ${{ steps.v.outputs.hts }}
@@ -427,6 +509,7 @@ jobs:
           python -m pip list | grep -i zeiban
           cd "$RUNNER_TEMP" && python "$GITHUB_WORKSPACE/hts/rev_pkg.py" check "$HTS"
       - name: Build the npm package (zeiban)
+        if: steps.m.outputs.mode == 'bundle'
         env:
           NPM_V: ${{ steps.v.outputs.npm }}
         run: |
@@ -436,6 +519,7 @@ jobs:
           (cd pkg && npm pkg set version="$NPM_V" && npm pack --pack-destination ../dist-npm)
           ls -l dist-npm
       - name: Check the npm package
+        if: steps.m.outputs.mode == 'bundle'
         env:
           HTS: ${{ steps.v.outputs.hts }}
         run: |
@@ -453,14 +537,17 @@ jobs:
           NPM_V: ${{ steps.v.outputs.npm }}
           HTS: ${{ steps.v.outputs.hts }}
           DRY: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          PKG: ${{ steps.m.outputs.pkg }}
+          MODE: ${{ steps.m.outputs.mode }}
         run: |
+          if [ "$MODE" = pack ]; then PY_PKG="$PKG"; else PY_PKG=zeiban-bundle; fi
           {
             echo "### 改訂の一式 ${REV_TAG}（関税表 ${HTS}）"
             echo
             echo "| 出す先 | パッケージ | 版 |"
             echo "|---|---|---|"
-            echo "| PyPI | zeiban-bundle | \`${PYPI_V}\` |"
-            echo "| npm | zeiban | \`${NPM_V}\`（承認待ちに置く。npmjs.com の Staged Packages で承認すると公開） |"
+            echo "| PyPI | ${PY_PKG} | \`${PYPI_V}\` |"
+            echo "| npm | ${PKG} | \`${NPM_V}\`（承認待ちに置く。npmjs.com の Staged Packages で承認すると公開） |"
             echo
             if [ "$DRY" = "true" ]; then echo "dry_run: 組んで確かめただけで、公開していない。"; fi
           } >> "$GITHUB_STEP_SUMMARY"
@@ -478,7 +565,7 @@ jobs:
     needs: rev
     if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
     runs-on: ubuntu-latest
-    environment: pypi-bundle
+    environment: ${{ needs.rev.outputs.env }}      # 小包の改訂は pypi-tariff-<国>、1 つの一式の改訂は pypi-bundle
     permissions:
       id-token: write
     steps:
@@ -491,7 +578,7 @@ jobs:
         with:
           skip-existing: true
 
-  # npm は、トークンなしで「承認待ち」に置く（npm の Trusted Publisher。zeiban の Settings に、このファイルと環境 `npm` を登録しておく）。
+  # npm は、トークンなしで「承認待ち」に置く（npm の Trusted Publisher。zeiban・zeiban-tariff-<国> の Settings に、このファイルと環境 `npm` を登録しておく）。
   # 公開は、持ち主が npmjs.com の Staged Packages で承認したとき。改訂の版は `-hts.` の付く形なので、latest の札を明示して置く。
   rev-npm:
     name: Stage the revision bundle on npm
@@ -519,9 +606,11 @@ jobs:
       - name: Stage
         env:
           NPM_V: ${{ needs.rev.outputs.npm }}
+          PKG: ${{ needs.rev.outputs.pkg }}
         run: |
           cd pkg
-          if npm view "zeiban@$NPM_V" version > /dev/null 2>&1; then echo "zeiban@$NPM_V は npm にもう在る。何もしない"; exit 0; fi
+          test "$(npm pkg get name | tr -d '"')" = "$PKG"
+          if npm view "$PKG@$NPM_V" version > /dev/null 2>&1; then echo "$PKG@$NPM_V は npm にもう在る。何もしない"; exit 0; fi
           npm stage publish --tag latest --access public
-          echo "npm に zeiban@$NPM_V を承認待ちで置いた。npmjs.com の Staged Packages で承認すると公開される。" >> "$GITHUB_STEP_SUMMARY"
+          echo "npm に $PKG@$NPM_V を承認待ちで置いた。npmjs.com の Staged Packages で承認すると公開される。" >> "$GITHUB_STEP_SUMMARY"
 

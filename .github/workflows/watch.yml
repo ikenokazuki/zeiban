@@ -1,14 +1,26 @@
 name: watch
 
+# 版の見張りと、改訂のときの組み立て直し。
+#   米国（ジョブ watch、毎日）: USITC の版の一覧を見て、新しい版の JSON を releases/ に、差分を diffs/ に保存する。
+#   EU（ジョブ eu-watch、毎週月曜と 1 月 2 日）: HMRC の Trade Tariff API の北アイルランド版を取り直し、商品の行が変わっていれば releases/eu/ と diffs/eu/ に保存する。
+#   商品の行が変わった版（型 B・C）では、ジョブ rebuild が学習し直さずに組み立て直し、確かめを通ったものを「下書き」のリリースに置く（公開するかどうかは人が決める）。
+#     もとのリリースがコアと国の小包の形（v0.8.0 から）なら、その国の小包だけを作り直す（hts/split.py rebuild → hts/rev_verify.py pack）。コアは変えない。
+#     前の 1 つの一式の形（v0.7.x）なら、今までどおり一式を作り直す（米国だけ。EU は小包の形のリリースが出るまで作らない）。
 on:
   schedule:
-    - cron: '23 3 * * *'   # 毎日 03:23 UTC（日本時間 12:23）
+    - cron: '23 3 * * *'   # 米国: 毎日 03:23 UTC（日本時間 12:23）
+    - cron: '41 4 * * 1'   # EU: 毎週月曜 04:41 UTC
+    - cron: '41 4 2 1 *'   # EU: 1 月 2 日（CN の年の改訂は 1 月 1 日に入る）
   workflow_dispatch:
     inputs:
       rebuild:
-        description: 'この版へ一式を組み立て直して、下書きのリリースを作る（例: 2026HTSRev23。空なら見張りだけ）'
+        description: 'この版へ組み立て直して、下書きのリリースを作る（例: 2026HTSRev25・XI-20270101。空なら見張りだけ）'
         required: false
         default: ''
+      eu:
+        description: 'EU（北アイルランド版）も見張る'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -20,6 +32,7 @@ concurrency:
 
 jobs:
   watch:
+    if: github.event_name != 'schedule' || github.event.schedule == '23 3 * * *'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
@@ -45,6 +58,7 @@ jobs:
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add releases diffs
           git commit -m "archive: ${NEW} (kind ${KIND})"
+          git pull --rebase -q origin "$GITHUB_REF_NAME"
           git push
       - name: 知らせ
         id: n
@@ -57,20 +71,97 @@ jobs:
           url=$(gh issue create --title "関税表の改訂 ${NEW}: 商品の行が変わった（型 ${KIND}）" --body-file summary.md)
           echo "issue=${url}" >> "$GITHUB_OUTPUT"
 
-  # 商品の行が変わった版（型 B・C）が出たら、学習し直さずに一式を組み立て直し、確かめを通ったものを「下書き」のリリースに置く。
-  # 公開するかどうかは人が決める（下書きは外から見えない）。型 A（行の変化なし）では作らない。手で動かすときは rebuild に版の名前を入れる。
-  rebuild:
+  # 型 A（商品の行の変化なし）は保存しない（取った日の名前の版が毎週できるのを避ける）。保存するのは型 B・C だけ
+  eu-watch:
     needs: watch
-    if: inputs.rebuild != '' || (needs.watch.outputs.new != '' && needs.watch.outputs.kind != 'A')
+    if: ${{ !cancelled() && ((github.event_name == 'schedule' && github.event.schedule != '23 3 * * *') || inputs.eu) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      new: ${{ steps.w.outputs.new }}
+      kind: ${{ steps.w.outputs.kind }}
+      issue: ${{ steps.n.outputs.issue }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}   # 上のジョブが push した保存の分まで含める
+      - name: 道具の試験
+        run: |
+          python3 hts/eu_tree.py demo
+          python3 hts/rev_diff.py demo
+      - name: 見張り
+        id: w
+        run: python3 hts/eu_tree.py watch
+      - name: 保存
+        if: steps.w.outputs.new != ''
+        env:
+          NEW: ${{ steps.w.outputs.new }}
+          KIND: ${{ steps.w.outputs.kind }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add releases/eu diffs/eu
+          git commit -m "archive: ${NEW} (EU, kind ${KIND})"
+          git pull --rebase -q origin "$GITHUB_REF_NAME"
+          git push
+      - name: 知らせ
+        id: n
+        if: steps.w.outputs.new != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEW: ${{ steps.w.outputs.new }}
+          KIND: ${{ steps.w.outputs.kind }}
+        run: |
+          url=$(gh issue create --title "EU の関税表（北アイルランド版）の改訂 ${NEW}: 商品の行が変わった（型 ${KIND}）" --body-file summary.md)
+          echo "issue=${url}" >> "$GITHUB_OUTPUT"
+
+  # 組み立て直す版の並び（手で入れた版、米国・EU の見張りの型 B・C の版）
+  targets:
+    needs: [watch, eu-watch]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    outputs:
+      list: ${{ steps.t.outputs.list }}
+    steps:
+      - id: t
+        env:
+          MANUAL: ${{ inputs.rebuild }}
+          US_NEW: ${{ needs.watch.outputs.new }}
+          US_KIND: ${{ needs.watch.outputs.kind }}
+          US_ISSUE: ${{ needs.watch.outputs.issue }}
+          EU_NEW: ${{ needs.eu-watch.outputs.new }}
+          EU_ISSUE: ${{ needs.eu-watch.outputs.issue }}
+        run: |
+          python3 - <<'EOF' >> "$GITHUB_OUTPUT"
+          import json, os
+          e = os.environ
+          t = []
+          if e.get('MANUAL'):
+              t.append({'new': e['MANUAL'], 'issue': ''})
+          if e.get('US_NEW') and e.get('US_KIND') != 'A':
+              t.append({'new': e['US_NEW'], 'issue': e.get('US_ISSUE', '')})
+          if e.get('EU_NEW'):
+              t.append({'new': e['EU_NEW'], 'issue': e.get('EU_ISSUE', '')})
+          print('list=' + json.dumps(t))
+          EOF
+
+  rebuild:
+    needs: targets
+    if: ${{ !cancelled() && needs.targets.outputs.list != '[]' && needs.targets.outputs.list != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        target: ${{ fromJSON(needs.targets.outputs.list) }}
     defaults:
       run:
         shell: bash          # 明示すると pipefail が付く（付けないと「確かめ | tee」の失敗が tee の成功で隠れる）
     env:
       GH_TOKEN: ${{ github.token }}
-      NEW: ${{ inputs.rebuild || needs.watch.outputs.new }}
-      ISSUE: ${{ needs.watch.outputs.issue }}
+      NEW: ${{ matrix.target.new }}
+      ISSUE: ${{ matrix.target.issue }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - uses: actions/checkout@v4
@@ -86,39 +177,82 @@ jobs:
           python3 hts/rev_update.py demo
           python3 hts/rev_verify.py demo
           python3 hts/rev_pkg.py demo
-      - name: もとの一式（学習した最新のリリース）
+      - name: もとのリリース（学習した最新のリリース）
         run: |
-          [[ "$NEW" =~ ^[0-9]{4}HTS[A-Za-z0-9]{1,12}$ ]] || { echo "版の名前の形が違う: $NEW"; exit 1; }
+          if [[ "$NEW" =~ ^[0-9]{4}HTS[A-Za-z0-9]{1,12}$ ]]; then T=us; TREE="releases/$NEW.json.gz"
+          elif [[ "$NEW" =~ ^XI-20[0-9]{6}$ ]]; then T=eu; TREE="releases/eu/$NEW.json.gz"
+          else echo "版の名前の形が違う: $NEW"; exit 1; fi
+          test -f "$TREE"
           BASE=$(gh release list --exclude-drafts --exclude-pre-releases --json tagName -q '[.[].tagName | select((contains("-hts-") or contains("-ref-")) | not)][0]')
-          gh release download "$BASE" -D base -p zeiban.bin -p zeiban.json -p tokenizer.json -p bmx-tokenizer.json
+          if gh release view "$BASE" --json assets -q '.assets[].name' | grep -qx 'tariff-us.json'; then MODE=pack; else MODE=bundle; fi
+          { echo "T=$T"; echo "TREE=$TREE"; echo "BASE=$BASE"; echo "MODE=$MODE"; echo "TAG=$BASE-hts-$NEW"; } >> "$GITHUB_ENV"
+          echo "もとのリリース $BASE（形 $MODE）・国 $T・木 $TREE"
+          if [ "$MODE" = bundle ] && [ "$T" = eu ]; then
+            echo "SKIP=1" >> "$GITHUB_ENV"
+            echo "EU の小包は、コアと小包の形のリリース（v0.8.0 から）がもとのときだけ作る。$BASE は前の 1 つの一式の形なので作らない。" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           gh release download "$BASE" -D rt -p zeiban.wasm
-          OLD=$(python3 -c "import json; print(json.load(open('base/zeiban.json'))['htsRelease'])")
-          test -f "releases/$OLD.json.gz" && test -f "releases/$NEW.json.gz"
-          { echo "BASE=$BASE"; echo "OLD=$OLD"; echo "TAG=$BASE-hts-$NEW"; } >> "$GITHUB_ENV"
+          if [ "$MODE" = pack ]; then
+            gh release download "$BASE" -D base -p zeiban.bin -p zeiban.json -p tokenizer.json -p bmx-tokenizer.json -p 'tariff-*.json' -p 'tariff-*.bin'
+          else
+            gh release download "$BASE" -D base -p zeiban.bin -p zeiban.json -p tokenizer.json -p bmx-tokenizer.json
+            OLD=$(python3 -c "import json; print(json.load(open('base/zeiban.json'))['htsRelease'])")
+            test -f "releases/$OLD.json.gz"
+            echo "OLD=$OLD" >> "$GITHUB_ENV"
+          fi
       - name: 組み立て直し
-        run: python3 hts/rev_update.py update base "releases/$OLD.json.gz" "releases/$NEW.json.gz" out --strategy blend | tee stats.json
+        if: env.SKIP != '1'
+        run: |
+          if [ "$MODE" = pack ]; then
+            python3 hts/split.py rebuild base "$T" "$TREE" out | tee stats.json
+          else
+            python3 hts/rev_update.py update base "releases/$OLD.json.gz" "$TREE" out --strategy blend | tee stats.json
+          fi
       - name: 実行ファイル
+        if: env.SKIP != '1'
         run: cargo build --release --locked --manifest-path rs/Cargo.toml
       - name: 確かめ
+        if: env.SKIP != '1'
         run: |
-          python3 hts/rev_verify.py check base out "releases/$NEW.json.gz" --bin rs/target/release/zeiban --wasm rt/zeiban.wasm --stats stats.json | tee report.md
+          if [ "$MODE" = pack ]; then
+            python3 hts/rev_verify.py pack "$T" base out "$TREE" --bin rs/target/release/zeiban --wasm rt/zeiban.wasm --stats stats.json | tee report.md
+          else
+            python3 hts/rev_verify.py check base out "$TREE" --bin rs/target/release/zeiban --wasm rt/zeiban.wasm --stats stats.json | tee report.md
+          fi
           cat report.md >> "$GITHUB_STEP_SUMMARY"
       - name: 下書きのリリース
+        if: env.SKIP != '1'
         run: |
-          (cd out && sha256sum zeiban.bin zeiban.json tokenizer.json bmx-tokenizer.json > SHA256SUMS.txt)
+          if [ "$MODE" = pack ]; then
+            FILES=("tariff-$T.json" "tariff-$T.bin")
+            WHAT="コア・実行ファイル・WebAssembly・参照データベースと、ほかの国の小包は、もとのリリース ${BASE} のものをそのまま使う。"
+            PKG="zeiban-tariff-$T"
+          else
+            FILES=(zeiban.bin zeiban.json tokenizer.json bmx-tokenizer.json)
+            WHAT="実行ファイル・WebAssembly・参照データベースは、もとのリリース ${BASE} のものをそのまま使う。"
+            PKG=""
+          fi
+          (cd out && sha256sum "${FILES[@]}" > SHA256SUMS.txt)
           if [ "$(gh release view "$TAG" --json isDraft -q .isDraft 2>/dev/null)" = "true" ]; then gh release delete "$TAG" --yes; fi   # 前に作った下書きは作り直す。公開済みなら、下の create が止まる
-          { cat report.md; echo; echo "実行ファイル・WebAssembly・参照データベースは、もとのリリース ${BASE} のものをそのまま使う。"; } > notes.md
+          { cat report.md; echo; echo "$WHAT"; } > notes.md
           # パッケージの版（hts/rev_pkg.py）。公開すると wheels.yml が PyPI と npm に出すので、利用者向けの入れ方をリリースの文に、持ち主向けの手順を報告に足す
           if python3 hts/rev_pkg.py versions "$TAG" > v.json; then
             PYPI_V=$(python3 -c "import json; print(json.load(open('v.json'))['pypi'])")
             NPM_V=$(python3 -c "import json; print(json.load(open('v.json'))['npm'])")
-            { echo; echo "この一式は、PyPI の \`zeiban-bundle\` ${PYPI_V}（\`pip install -U zeiban-bundle\`）と、npm の \`zeiban@${NPM_V}\`（\`npm install zeiban@latest\`）でも配る。"; } >> notes.md
-            { echo; echo "このリリースを公開すると、\`wheels.yml\` が PyPI に \`zeiban-bundle\` ${PYPI_V} を出し、npm に \`zeiban@${NPM_V}\` を承認待ちで置く（npmjs.com の Staged Packages で承認すると公開）。公開の前に包みを確かめるなら、\`wheels.yml\` を revision=${TAG}・dry_run で回す。"; } >> report.md
+            if [ -n "$PKG" ]; then
+              { echo; echo "この小包は、PyPI の \`${PKG}\` ${PYPI_V}（\`pip install -U \"zeiban[$T]\"\`）と、npm の \`${PKG}@${NPM_V}\`（\`npm install ${PKG}@latest\`）でも配る。"; } >> notes.md
+              { echo; echo "このリリースを公開すると、\`wheels.yml\` が PyPI に \`${PKG}\` ${PYPI_V} を出し、npm に \`${PKG}@${NPM_V}\` を承認待ちで置く（npmjs.com の Staged Packages で承認すると公開）。公開の前に包みを確かめるなら、\`wheels.yml\` を revision=${TAG}・dry_run で回す。"; } >> report.md
+            else
+              { echo; echo "この一式は、PyPI の \`zeiban-bundle\` ${PYPI_V}（\`pip install -U zeiban-bundle\`）と、npm の \`zeiban@${NPM_V}\`（\`npm install zeiban@latest\`）でも配る。"; } >> notes.md
+              { echo; echo "このリリースを公開すると、\`wheels.yml\` が PyPI に \`zeiban-bundle\` ${PYPI_V} を出し、npm に \`zeiban@${NPM_V}\` を承認待ちで置く（npmjs.com の Staged Packages で承認すると公開）。公開の前に包みを確かめるなら、\`wheels.yml\` を revision=${TAG}・dry_run で回す。"; } >> report.md
+            fi
           fi
-          url=$(gh release create "$TAG" --draft --latest=false --title "zeiban ${BASE}（関税表 ${NEW}）" --notes-file notes.md out/zeiban.bin out/zeiban.json out/tokenizer.json out/bmx-tokenizer.json out/SHA256SUMS.txt)
+          TITLE="zeiban ${BASE}（関税表 ${NEW}）"
+          url=$(gh release create "$TAG" --draft --latest=false --title "$TITLE" --notes-file notes.md "${FILES[@]/#/out/}" out/SHA256SUMS.txt)
           { echo; echo "下書きのリリース: ${url}"; } >> report.md
           if [ -n "$ISSUE" ]; then gh issue comment "$ISSUE" --body-file report.md; fi
       - name: 失敗の知らせ
         if: failure() && env.ISSUE != ''
         run: |
-          gh issue comment "$ISSUE" --body "一式の組み立て直しが通らなかった（下書きのリリースは作っていない）: ${RUN_URL}"
+          gh issue comment "$ISSUE" --body "組み立て直しが通らなかった（下書きのリリースは作っていない）: ${RUN_URL}"

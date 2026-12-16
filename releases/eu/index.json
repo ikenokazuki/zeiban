@@ -1,0 +1,11 @@
+[
+ {
+  "name": "XI-20261216",
+  "date": "2026-12-16",
+  "file": "XI-20261216.json.gz",
+  "sha256": "3dc3d51ae1382b01e11073de1f235280f3d6e344bacafe82bbd0c07527c4f03f",
+  "source": "HMRC Trade Tariff API (xi) goods_nomenclatures/chapter",
+  "leaves": 16702,
+  "kind": "first"
+ }
+]
