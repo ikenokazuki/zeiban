@@ -11,6 +11,7 @@
 使い方:
   python3 hts/rev_verify.py demo
   python3 hts/rev_verify.py check <もとの一式> <新しい一式> <新しい版.json.gz> --bin <zeiban> --wasm <zeiban.wasm> [--stats stats.json]
+  python3 hts/rev_verify.py pack <国> <もとのリリース（コアと小包）> <新しいコアと小包> <新しい版.json.gz> --bin <zeiban> --wasm <zeiban.wasm> [--stats rebuild.json]
     → 標準出力に報告（Markdown）。関門を通らなければ、終了コード 1
 """
 import argparse
@@ -38,7 +39,7 @@ FIXTURES = [
     {'name': 'Automatic drip coffee maker 900W', 'categories': 'kitchen appliances'},
     {'name': 'Cotton canvas travel backpack', 'material': 'cotton'},
 ]
-KINDS = {'attribute', 'heading6', 'leaf10'}
+KINDS = {'attribute', 'heading6', 'heading8', 'leaf10'}
 SAME_SCORE = 1e-5                                          # 葉の増減が無いときの、もとの一式との点の差の上限
 KEEP_MIN, AGREE_MIN = 0.5, 0.8                              # 1 位が保たれた割合・実行ファイルと WASM の 1 位の一致の、下限（大きな壊れを止めるための線）
 
@@ -81,8 +82,8 @@ def tree_units(recs):
     return out
 
 
-def ask(cmd, d):
-    p = subprocess.run([*cmd, str(d)], input='\n'.join(json.dumps(r) for r in FIXTURES) + '\n', text=True, capture_output=True, check=True)
+def ask(cmd, d, reqs=FIXTURES):
+    p = subprocess.run([*cmd, str(d)], input='\n'.join(json.dumps(r) for r in reqs) + '\n', text=True, capture_output=True, check=True)
     return [json.loads(x) for x in p.stdout.splitlines() if x.strip()]
 
 
@@ -169,6 +170,71 @@ def check(a):
     return 1 if bad else 0
 
 
+def pack_leaves(d, tariff):
+    """コアと小包のフォルダ → (コアの目録, 小包の目録, 小包の葉の番号の並び)。大きさと sha256 が目録と合わない・小包がこのコアのものでないなら止める。"""
+    cman = json.loads((d / 'zeiban.json').read_text(encoding='utf-8'))
+    man = json.loads((d / f'tariff-{tariff}.json').read_text(encoding='utf-8'))
+    for m in (cman, man):
+        raw = (d / m['file']).read_bytes()
+        assert len(raw) == m['bytes'] and hashlib.sha256(raw).hexdigest() == m['sha256'], f"{m['file']} の大きさか sha256 が目録と違う"
+    assert man['coreTreeId'] == cman['treeId'], '小包がこのコアのものでない（coreTreeId）'
+    s = man['sections']['leaves']
+    n, w = s['shape']
+    return cman, man, [raw[s['offset'] + i * w:s['offset'] + (i + 1) * w].decode('ascii') for i in range(n)]
+
+
+def check_pack(a):
+    """split.py rebuild で作った改訂の小包の確かめ。もとのリリース（コアと小包）と比べる。上の 1〜5 に加えて:
+    コアのファイルがもとのリリースと同じ・6 桁の答えと確度が、もとの小包の答えと 1 文字も違わない（6 桁はコアが決める）。"""
+    t = a.tariff
+    cman0, man0, leaves0 = pack_leaves(a.base, t)
+    cman, man, leaves = pack_leaves(a.new, t)
+    tree = set(W.load(a.tree).leaf_of)
+    release = a.tree.name.split('.')[0]
+    bad = []
+    if cman['sha256'] != cman0['sha256'] or (a.new / 'zeiban.json').read_bytes() != (a.base / 'zeiban.json').read_bytes():
+        bad.append('コアがもとのリリースと違う')
+    if man['htsRelease'] != release:
+        bad.append(f"小包の目録の版が違う: {man['htsRelease']}")
+    if leaves != sorted(tree):
+        bad.append(f'葉の並びが新しい版の木と違う（小包 {len(leaves)}・木 {len(tree)}）')
+    units = bundle_units(a.new, man)
+    if units is None:
+        bad += ['もとの小包にある数量の単位が、新しい小包に無い'] if 'units' in man0['sections'] else []
+    else:
+        j = json.loads(gzip.open(a.tree, 'rt', encoding='utf-8').read())
+        want = tree_units(j['records'] if isinstance(j, dict) else j)
+        wrong = sum(want.get(c) != u for c, u in zip(leaves, units))
+        bad += [f'数量の単位が版の JSON と違う葉: {wrong}'] if wrong else []
+    reqs = [{**r, 'tariff': t} for r in FIXTURES]
+    native, wasm = [str(a.bin)], ['node', str(ROOT / 'js/zeiban.mjs'), str(a.wasm)]
+    n_new, w_new = ask(native, a.new, reqs), ask(wasm, a.new, reqs)
+    bad += [f'実行ファイル {x}' for x in sane(n_new, release, tree)] + [f'WASM {x}' for x in sane(w_new, release, tree)]
+    keep = diff = agree = None
+    if not bad:
+        n_base = ask(native, a.base, reqs)
+        six = sum(x.get('sixDigit') != y.get('sixDigit') or x.get('sixDigitConfidence') != y.get('sixDigitConfidence') for x, y in zip(n_base, n_new))
+        bad += [f'6 桁の答えか確度が、もとの小包と違う品: {six}'] if six else []
+        keep, diff, b = compare(n_base, n_new, leaves == leaves0)
+        agree = sum(x['codes'][0] == y['codes'][0] for x, y in zip(n_new, w_new)) / len(n_new)
+        bad += b + ([f'実行ファイルと WASM の 1 位の一致が低い: {agree:.2f}'] if agree < AGREE_MIN else [])
+    stats = json.loads(a.stats.read_text(encoding='utf-8')) if a.stats else {}
+    up, pk = stats.get('update', {}), stats.get('pack', {})
+    sha = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
+    fmt = lambda x, f: '—' if x is None else format(x, f)
+    md = [f"# 国の小包 {t} の組み立て直し: {man0['htsRelease']} → {release}", '',
+          f"**確かめ: {'通らなかった' if bad else '通った'}**", '',
+          f"- 葉の数: {len(leaves0)} → {len(leaves)}（増えた {up.get('born_leaves', '—')}・消えた {up.get('gone_leaves', '—')}。公式の文から作ったベクトルの節 {up.get('zeroshot_nodes', '—')}・そのまま写した節 {up.get('copied_nodes', '—')}）",
+          f"- コアの BMX の文書 {pk.get('docs_mapped', '—')} 件を、この小包の葉 {pk.get('leaves_with_docs', '—')} 個に付けた",
+          f"- 合成の品 {len(FIXTURES)} 件: 6 桁の答えと確度はもとの小包と同じ・実行ファイルと WASM の 1 位の一致 {fmt(agree, '.0%')}・もとの小包から 1 位が保たれた割合 {fmt(keep, '.0%')}・番号の並びが同じ品での点の差の最大 {fmt(diff, '.2e')}",
+          f"- コアはもとのリリースのまま（`zeiban.bin` sha256 `{cman['sha256']}`）",
+          f"- `tariff-{t}.bin` {man['bytes']} B・sha256 `{man['sha256']}`", f"- `tariff-{t}.json` sha256 `{sha(a.new / f'tariff-{t}.json')}`"]
+    md += ['', '## 通らなかった理由', ''] + [f'- {x}' for x in bad] if bad else []
+    md += ['', f"学習はし直していない。Other の重みと確度の係数は、もとの小包のものを引き継いだ（`hts/split.py rebuild`。`{' '.join(stats.get('strategy', []))}`）。"]
+    print('\n'.join(md))
+    return 1 if bad else 0
+
+
 def demo():
     import tempfile
     with tempfile.TemporaryDirectory() as td:
@@ -212,8 +278,15 @@ def main():
     c.add_argument('--bin', type=Path, required=True)
     c.add_argument('--wasm', type=Path, required=True)
     c.add_argument('--stats', type=Path)
+    k = sub.add_parser('pack')
+    k.add_argument('tariff')
+    for name in ('base', 'new', 'tree'):
+        k.add_argument(name, type=Path)
+    k.add_argument('--bin', type=Path, required=True)
+    k.add_argument('--wasm', type=Path, required=True)
+    k.add_argument('--stats', type=Path, help='split.py rebuild の出力（JSON）')
     a = ap.parse_args()
-    sys.exit(demo() if a.cmd == 'demo' else check(a))
+    sys.exit(demo() if a.cmd == 'demo' else check(a) if a.cmd == 'check' else check_pack(a))
 
 
 if __name__ == '__main__':

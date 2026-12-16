@@ -3,8 +3,11 @@
 使い方:
   python hts/split.py <一式のフォルダ> <出力のフォルダ> [国の名前（既定 us）]
   python hts/split.py pin <コアのフォルダ> <リリースのタグ>   （小包を取るときに確かめる sha256 をコアの目録に書く）
+  python hts/split.py rebuild <もとのリリースのフォルダ（コアと小包）> <国の名前> <新しい木.json.gz> <出力のフォルダ> [版の JSON の置き場（既定 releases/）]
+    （改訂の小包。出力のフォルダに、コアのファイル（硬いリンク）と新しい小包を置く）
+  python hts/split.py join <コアのフォルダ> <国の名前> <出力のフォルダ>   （コアとコアを作ったときの国の小包から、前の 1 つの一式を組み直す。split の逆）
   python hts/split.py pack <別の国の 1 つの一式> <コアのフォルダ> <コアのもとの一式> <コアのもとの木> <別の国の木> <国の名前>
-    [前の版の小包の目録（Other の重みと確度の係数を引き継ぐ）]
+    [前の版の小包の目録（Other の重みと確度の係数を引き継ぐ）] [--same-codes（コアを作ったときの国の改訂: 番号が同じ葉を引き継ぐ）]
     （別の国の一式は rev_update.py update で作ったもの。小包はコアのフォルダに書く）
 
 コアは zeiban.json・zeiban.bin、小包は tariff-<国>.json・tariff-<国>.bin。ほかのファイルは硬いリンク（できなければ写し）。
@@ -109,10 +112,12 @@ def other_bias(pack: dict, n_fine: list[int], b8: float, b10: float) -> np.ndarr
     return b
 
 
-def pack_other(tree_dir: Path, core_dir: Path, us_dir: Path, us_tree: Path, new_tree: Path, tariff: str, like: Path | None = None) -> dict:
+def pack_other(tree_dir: Path, core_dir: Path, us_dir: Path, us_tree: Path, new_tree: Path, tariff: str, like: Path | None = None, same_codes: bool = False) -> dict:
     """別の国の 1 つの一式から、コアに合わせた小包を作る。葉の道筋の 0〜2 列はコアの節の番号に付け替える（2・4・6 桁のコードで引く）。
     doc_leaf: コアの BMX の文書（コアのもとの一式の葉）ごとに、頭 6 桁が同じこの国の葉のうち、公式の文の語がいちばん重なる 1 つ（rev_update の b2 と同じ）。
-    like: 前の版の小包の目録。あれば、その Other の重み（nodeBias）と確度の係数（calib・calibPrefix・calib2）を引き継ぐ（改訂のたびに当てはめ直さない）。"""
+    like: 前の版の小包の目録。あれば、その Other の重み（nodeBias）と確度の係数（calib・calibPrefix・calib2）を引き継ぐ（改訂のたびに当てはめ直さない）。
+    same_codes: コアを作ったときの国の改訂（番号の意味が同じ）。番号が新しい木にもある文書は、その葉に付ける（語の重なりで選ぶのは、消えた葉の分だけ）。
+      全部の文書がそのままの葉に付くなら doc_leaf を置かない（split で作った小包と同じ形。join で組み直せる）。"""
     man, sec = load(tree_dir)
     uman, usec = load(us_dir)
     cman = json.loads((core_dir / 'zeiban.json').read_text(encoding='utf-8'))
@@ -138,7 +143,13 @@ def pack_other(tree_dir: Path, core_dir: Path, us_dir: Path, us_tree: Path, new_
     doc_leaf = np.full(len(old_leaves), NONE, np.uint16)
     for oi, ni in pairs:
         doc_leaf[oi] = ni
-    pack['doc_leaf'] = doc_leaf
+    if same_codes:
+        at = {c: i for i, c in enumerate(new_leaves)}
+        for oi, c in enumerate(old_leaves):
+            if c in at:
+                doc_leaf[oi] = at[c]
+    if not (same_codes and old_leaves == new_leaves):
+        pack['doc_leaf'] = doc_leaf
     if like:
         prev = json.loads(Path(like).read_text(encoding='utf-8'))
         man = {**man, **{k: prev[k] for k in ('nodeBias', 'calib', 'calibPrefix', 'calib2') if k in prev}}
@@ -180,6 +191,92 @@ def split(src: Path, out: Path, tariff: str = 'us') -> dict:
     return {'core_bytes': cb, 'pack_bytes': pb, 'treeId': tid}
 
 
+def join(core_dir: Path, tariff: str, out: Path) -> dict:
+    """コアと、コアを作ったときの国の小包（doc_leaf なし = 文書が葉）から、前の 1 つの一式を組み直す（改訂で小包を作り直すときの、rev_update.py update のもと）。
+    split の逆。コアの calib6・treeId・tariffs は落とす（1 つの一式の目録に無い欄）。"""
+    cman = json.loads((core_dir / 'zeiban.json').read_text(encoding='utf-8'))
+    pman = json.loads((core_dir / f'tariff-{tariff}.json').read_text(encoding='utf-8'))
+    craw, praw = (core_dir / cman['file']).read_bytes(), (core_dir / pman['file']).read_bytes()
+    get = lambda raw, m: {k: np.frombuffer(raw, s['dtype'], int(np.prod(s['shape'])), s['offset']).reshape(s['shape']) for k, s in m['sections'].items()}
+    core, pack = get(craw, cman), get(praw, pman)
+    assert pman['coreTreeId'] == cman['treeId'], '小包がこのコアのものでない'
+    assert 'doc_leaf' not in pack, 'コアを作ったときの国の小包だけ（doc_leaf のある小包は、コアの文書と葉が別）'
+    nn = cman['n_nodes'] + pman['n_fine']
+    base = sum(nn[:3])
+    assert len(core['doc_path']) == nn[4] and (core['doc_path'] == pack['leaf_path'][:, :3]).all(), 'コアの文書と小包の葉の道筋が合わない'
+    sec = {}
+    for k, a in core.items():
+        if k in ('doc_path', 'code6'):
+            continue
+        if k in ('node4', 'node4.n', 'node', 'node.s'):
+            a = np.concatenate([a, pack[k]])
+        elif k == 'label':
+            a = np.frombuffer(a.tobytes() + b'\n' + pack[k].tobytes(), np.uint8)
+        sec[k] = a
+    if 'node.bias' in core or 'node.bias' in pack:
+        b = np.zeros(sum(nn), np.float32)
+        if 'node.bias' in core:
+            b[:base] = core['node.bias']
+        if 'node.bias' in pack:
+            b[base:] = pack['node.bias']
+        sec['node.bias'] = b
+    for k, a in pack.items():
+        if k not in sec and k not in ('node4', 'node4.n', 'node', 'node.s', 'label', 'node.bias'):
+            sec[k] = a
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True)
+    for f in core_dir.iterdir():
+        if f.is_file() and f.name not in ('zeiban.json', cman['file']) and not f.name.startswith('tariff-'):
+            try:
+                os.link(f, out / f.name)
+            except OSError:
+                shutil.copy2(f, out / f.name)
+    ms, mb, mh = write_sections(out / 'zeiban.bin', sec)
+    man = {k: v for k, v in cman.items() if k not in ('sections', 'bytes', 'sha256', 'treeId', 'calib6', 'tariffs', 'n_nodes', 'file')}
+    man.update({k: pman[k] for k in TREE_KEYS if k in pman})
+    man.update({'file': 'zeiban.bin', 'bytes': mb, 'sha256': mh, 'n_nodes': nn, 'sections': ms})
+    (out / 'zeiban.json').write_text(json.dumps(man, ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
+    return {'bytes': mb, 'n_nodes': nn, 'htsRelease': man.get('htsRelease')}
+
+
+def rebuild(base: Path, tariff: str, new_tree: Path, out: Path, trees: Path = Path(__file__).resolve().parent.parent / 'releases') -> dict:
+    """改訂の小包: もとのリリースのコアと小包（base）から、新しい木（new_tree）の tariff の小包を作り、out にコアのファイル（硬いリンク）と一緒に置く。
+    コアを作ったときの国の小包（doc_leaf なし）を join で前の 1 つの一式に戻し、rev_update.py update で新しい木へ移してから pack する。
+      同じ国の改訂: --strategy blend（番号で引き継ぎ、増えた節は親と公式の文から）・same_codes。
+      別の国（EU など）: --strategy parent --fresh-levels 8,10 --bmx-hs6 b2（段 131・132 と同じ。番号で引き継がない）。
+    Other の重みと確度の係数は、もとの小包から引き継ぐ。trees は、コアを作ったときの国の版の JSON の置き場。"""
+    import subprocess
+    import tempfile
+    own = [p.name[len('tariff-'):-len('.json')] for p in sorted(base.glob('tariff-*.json')) if 'doc_leaf' not in json.loads(p.read_text(encoding='utf-8'))['sections']]
+    assert len(own) == 1, f'コアを作ったときの国の小包（doc_leaf なし）が 1 つでない: {own}'
+    own = own[0]
+    assert (base / f'tariff-{tariff}.json').exists(), f'もとのリリースに {tariff} の小包が無い'
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True)
+    work = Path(tempfile.mkdtemp(prefix='rebuild-', dir=out.parent))
+    try:
+        src = work / 'src'
+        rel = join(base, own, src)['htsRelease']
+        old = trees / f'{rel}.json.gz'
+        assert old.exists(), f'コアを作ったときの版の JSON が無い: {old}'
+        args = ['--strategy', 'blend'] if tariff == own else ['--strategy', 'parent', '--fresh-levels', '8,10', '--bmx-hs6', 'b2']
+        p = subprocess.run([sys.executable, '-I', str(Path(__file__).resolve().parent / 'rev_update.py'), 'update', str(src), str(old), str(new_tree), str(work / 'one'), *args],
+                           check=True, stdout=subprocess.PIPE, text=True)     # 途中の知らせと失敗の理由は標準エラーにそのまま出す
+        stats = json.loads(p.stdout)
+        for f in base.iterdir():
+            if f.is_file() and not f.name.startswith('tariff-'):
+                try:
+                    os.link(f, out / f.name)
+                except OSError:
+                    shutil.copy2(f, out / f.name)
+        r = pack_other(work / 'one', out, src, old, new_tree, tariff, like=base / f'tariff-{tariff}.json', same_codes=tariff == own)
+    finally:
+        shutil.rmtree(work)
+    return {'tariff': tariff, 'own': own, 'old': rel, 'strategy': args, 'update': stats, 'pack': r}
+
+
 def pin(core_dir: Path, release: str) -> dict:
     """コアの目録の tariffs に、フォルダにある小包ごとの (リリース, 小包の目録の sha256) を書く。包み（pip・npm）が、明示されたときに小包を取って確かめるのに使う。"""
     p = core_dir / 'zeiban.json'
@@ -195,7 +292,13 @@ if __name__ == '__main__':
     a = sys.argv[1:]
     if a[0] == 'pin':
         print(json.dumps(pin(Path(a[1]), a[2])))
+    elif a[0] == 'rebuild':
+        print(json.dumps(rebuild(Path(a[1]), a[2], Path(a[3]), Path(a[4]), *(Path(x) for x in a[5:6]))))
+    elif a[0] == 'join':
+        print(json.dumps(join(Path(a[1]), a[2], Path(a[3]))))
     elif a[0] == 'pack':
-        print(json.dumps(pack_other(*map(Path, a[1:6]), a[6], Path(a[7]) if len(a) > 7 else None)))
+        same = '--same-codes' in a
+        a = [x for x in a if x != '--same-codes']
+        print(json.dumps(pack_other(*map(Path, a[1:6]), a[6], Path(a[7]) if len(a) > 7 else None, same)))
     else:
         print(json.dumps(split(Path(a[0]), Path(a[1]), a[2] if len(a) > 2 else 'us')))
