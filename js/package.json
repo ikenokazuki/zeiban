@@ -41,10 +41,10 @@
     "node": ">=18"
   },
   "optionalDependencies": {
-    "zeiban-bin-linux-x64": "0.0.0",
-    "zeiban-bin-linux-arm64": "0.0.0",
-    "zeiban-bin-darwin-x64": "0.0.0",
-    "zeiban-bin-darwin-arm64": "0.0.0",
-    "zeiban-bin-win32-x64": "0.0.0"
+    "zeiban-bin-linux-x64": "0.7.0",
+    "zeiban-bin-linux-arm64": "0.7.0",
+    "zeiban-bin-darwin-x64": "0.7.0",
+    "zeiban-bin-darwin-arm64": "0.7.0",
+    "zeiban-bin-win32-x64": "0.7.0"
   }
 }

@@ -1,9 +1,14 @@
 name: wheels
 
-# pip のパッケージを組んで確かめる（もとは `maturin generate-ci github` の形）。
-#   zeiban:        実行ファイルを入れた wheel（OS・CPU ごと）と sdist
-#   zeiban-bundle: 一式（zeiban.bin・zeiban.json）だけを入れた wheel（1 つ）。リリースから取って、sha256 を確かめてから詰める
-# 手で回す。publish にチェックを入れたときだけ、PyPI に出す（PyPI の Trusted Publisher。トークンは置かない。環境は zeiban が `pypi`、zeiban-bundle が `pypi-bundle`）。
+# pip と npm のパッケージを組んで確かめる（もとは `maturin generate-ci github` の形）。
+#   zeiban:              実行ファイルを入れた wheel（OS・CPU ごと）と sdist
+#   zeiban-bundle:       コア（zeiban.bin・zeiban.json。6 桁まで）だけを入れた wheel（1 つ）
+#   zeiban-tariff-<国>:  国の小包（tariff-<国>.json・.bin。8・10 桁）だけを入れた wheel（国ごとに 1 つ）。`pip install "zeiban[us]"` で入る
+#   npm:                 zeiban（包み・コア・zeiban.wasm）・zeiban-bin-<os>-<cpu>（実行ファイル）・zeiban-tariff-<国>（ジョブ npm・npm-test）
+# コア・小包・zeiban.wasm は本体のリリース（下の CORE_RELEASE）から取り、リポジトリの releases/zeiban-<タグ>.sha256 と照らしてから詰める（hts/release_files.sh）。
+# 手で回す。publish にチェックを入れたときだけ、PyPI に出す（PyPI の Trusted Publisher。トークンは置かない。環境は zeiban が `pypi`、
+# zeiban-bundle が `pypi-bundle`、zeiban-tariff-<国> が `pypi-tariff-<国>`）。npm は出さない: 成果物 npm-packages の .tgz を、
+# zeiban-bin-*・zeiban-tariff-* を先に、zeiban を最後に、手で npm publish する。
 #
 # 改訂の一式（リリース `<もとの版>-hts-<関税表の版>`。watch.yml が下書きで作る）は、下のジョブ rev・rev-pypi・rev-npm が PyPI と npm に出す。
 #   引き金: 人が下書きのリリースを公開したとき（release: published）。または手で、revision にタグを入れて回す（dry_run なら、組んで確かめるだけ。下書きのままでも回せる）。
@@ -29,6 +34,11 @@ on:
 
 permissions:
   contents: read
+
+env:
+  # 本体のリリース（コア・国の小包・zeiban.wasm の取り元）と国の小包。リリースのときに、sha256 の一覧 releases/zeiban-<タグ>.sha256 と一緒に直す
+  CORE_RELEASE: v0.8.0
+  TARIFFS: us eu
 
 jobs:
   linux:
@@ -113,28 +123,35 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - name: Download the v0.7.0 bundle
+      - name: Download the core and the tariff packs
         run: |
-          cd python-bundle/zeiban_bundle
-          for f in zeiban.bin zeiban.json; do
-            curl -fsSL --retry 3 -o "$f" "https://github.com/ikenokazuki/zeiban/releases/download/v0.7.0/$f"
-          done
-          sha256sum -c <<'SUMS'
-          d117e9fdf841a69a3303675e3afcf10a898bd80bf135e5a9e162f062501ee6bb  zeiban.bin
-          518f80e7338b9dc0e18abcadd26f5445ddeba534f84100551629776bdb3ed42d  zeiban.json
-          SUMS
-          cp ../../LICENSE ../../NOTICE .
-      - name: Build the data wheel
+          hts/release_files.sh "$CORE_RELEASE" python-bundle/zeiban_bundle zeiban.bin zeiban.json
+          # shellcheck disable=SC2046
+          hts/release_files.sh "$CORE_RELEASE" rel $(for n in $TARIFFS; do echo "tariff-$n.json tariff-$n.bin"; done)
+          cp LICENSE NOTICE python-bundle/zeiban_bundle/
+      - name: Build the data wheels
         run: |
           python -m pip install build
           python -m build --wheel --outdir dist python-bundle
-          ls -l dist
+          # 小包の wheel は、コアの wheel と同じ版
+          V=$(python -c "import tomllib; print(tomllib.load(open('python-bundle/pyproject.toml', 'rb'))['project']['version'])")
+          for n in $TARIFFS; do
+            d="$RUNNER_TEMP/tariff-$n"
+            cp -r python-tariff "$d" && mkdir "$d/zeiban_tariffs" && cp "rel/tariff-$n.json" "rel/tariff-$n.bin" "$d/zeiban_tariffs/"
+            sed -i "s/NAME/$n/g; s/^version = \"0.0.0\"/version = \"$V\"/" "$d/pyproject.toml" "$d/README.md"
+            python -m build --wheel --outdir dist-tariffs "$d"
+          done
+          ls -l dist dist-tariffs
       - uses: actions/upload-artifact@v6
         with:
           name: bundle-wheel
           path: dist
+      - uses: actions/upload-artifact@v6
+        with:
+          name: tariff-wheels
+          path: dist-tariffs
 
-  # 組んだ wheel を、その OS・CPU の機械に入れて動かす（一式は、一緒に入る zeiban-bundle のもの）
+  # 組んだ wheel を、その OS・CPU の機械に入れて動かす（コアは一緒に入る zeiban-bundle、小包は extras の zeiban-tariff-<国> のもの）
   test:
     needs: [linux, windows, macos, bundle]
     runs-on: ${{ matrix.platform.runner }}
@@ -165,12 +182,32 @@ jobs:
         with:
           name: bundle-wheel
           path: dist
+      - uses: actions/download-artifact@v7
+        with:
+          name: tariff-wheels
+          path: dist
       - name: Install the wheels
         shell: bash
-        run: python -m pip install --no-index --find-links dist zeiban
+        run: python -m pip install --no-index --find-links dist "zeiban[us]"
       - name: Smoke test
         shell: bash
         run: python python/tests/smoke_test.py
+      - name: Tariff packs (two packs, missing packs, opt-in download)
+        shell: bash
+        run: |
+          python -m pip install --no-index --find-links dist "zeiban[us,eu]"
+          # 入れた 2 つの小包で答える。それから、入れたコアと小包を 1 つのフォルダに集めて、tariff_test に渡す
+          python -c "
+          import glob, os, shutil, zeiban, zeiban_bundle
+          with zeiban.Zeiban() as z:
+              m = z.classify({'name': 'Mens crew neck t-shirt', 'material': '100% cotton, knitted', 'tariff': ['us', 'eu']})
+              assert sorted(m['tariffs']) == ['eu', 'us'] and m['sixDigit'] == '610910', m
+          os.makedirs('tsrc')
+          for f in ('zeiban.json', 'zeiban.bin'): shutil.copy(os.path.join(zeiban_bundle.path(), f), 'tsrc')
+          for d in zeiban.tariff_dirs():
+              for f in glob.glob(os.path.join(d, 'tariff-*')): shutil.copy(f, 'tsrc')
+          print(sorted(os.listdir('tsrc')))"
+          python python/tests/tariff_test.py "$(python -c 'import zeiban; print(zeiban.find_bin())')" tsrc
 
   musl-test:
     needs: [linux, bundle]
@@ -185,15 +222,79 @@ jobs:
         with:
           name: bundle-wheel
           path: dist
+      - uses: actions/download-artifact@v7
+        with:
+          name: tariff-wheels
+          path: dist
       - name: Install and run on Alpine
-        run: docker run --rm -v "$PWD:/w" -w /w python:3.12-alpine sh -c "pip install -q --no-index --find-links dist zeiban && python python/tests/smoke_test.py"
+        run: docker run --rm -v "$PWD:/w" -w /w python:3.12-alpine sh -c "pip install -q --no-index --find-links dist 'zeiban[us]' && python python/tests/smoke_test.py"
+
+  # npm のパッケージを組む: 実行ファイルは上で組んだ wheel から取り出す（hts/npm_pkgs.py）。版は js/package.json の version
+  npm:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.revision == '' }}
+    needs: [linux, windows, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: wheels-*
+          merge-multiple: true
+          path: wheels
+      - name: Download the core, the tariff packs and zeiban.wasm
+        run: |
+          # shellcheck disable=SC2046
+          hts/release_files.sh "$CORE_RELEASE" rel zeiban.json zeiban.bin zeiban.wasm $(for n in $TARIFFS; do echo "tariff-$n.json tariff-$n.bin"; done)
+      - name: Build the npm packages
+        run: |
+          python3 hts/npm_pkgs.py wheels rel npm-dist
+          set -- npm-dist/zeiban-bin-*.tgz && test $# -eq 5
+      - uses: actions/upload-artifact@v6
+        with:
+          name: npm-packages
+          path: npm-dist/*.tgz
+
+  # npm で入れて動かす（その OS・CPU の実行ファイル・WebAssembly への切り替え・コマンド。Node と、Sora の CI と同じ版の Bun）
+  npm-test:
+    needs: [npm]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-latest]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - uses: actions/download-artifact@v7
+        with:
+          name: npm-packages
+          path: npm-dist
+      - name: Install from the packages
+        shell: bash
+        run: |
+          V=$(node -p "require('./js/package.json').version")
+          P=$(node -p "process.platform + '-' + process.arch")
+          mkdir app && cd app && npm init -y > /dev/null
+          # 登録先に繋がない: ほかの OS・CPU の zeiban-bin-* は取れずに飛ばされ、この機械の分は手元の .tgz から入る
+          npm install --registry http://127.0.0.1:9 --fetch-retries=0 "../npm-dist/zeiban-$V.tgz" "../npm-dist/zeiban-bin-$P-$V.tgz" "../npm-dist/zeiban-tariff-us-$V.tgz" "../npm-dist/zeiban-tariff-eu-$V.tgz"
+          cp ../js/tests/npm_check.mjs .
+      - name: Check
+        shell: bash
+        working-directory: app
+        run: |
+          node npm_check.mjs
+          bun npm_check.mjs
+          ZEIBAN_BIN=no-such-zeiban node npm_check.mjs wasm
+          echo '{"name": "Womens tote bag", "tariff": "eu"}' | npx zeiban | head -c 80; echo
 
   # PyPI は、同じ設定（リポジトリ・ワークフロー・環境）の登録待ちの公開元を、別のプロジェクト名で 2 つ持てない。
   # それで、一式（zeiban-bundle）と本体（zeiban）を、環境の名前が違う 2 つの段に分けて出す。一式が先（本体がこれに依存するので）。
   publish-bundle:
     name: Publish zeiban-bundle to PyPI
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish && inputs.revision == '' }}
-    needs: [test, musl-test, sdist]
+    needs: [test, musl-test, sdist, npm-test]
     runs-on: ubuntu-latest
     environment: pypi-bundle
     permissions:
@@ -208,10 +309,32 @@ jobs:
         with:
           skip-existing: true
 
+  # 国の小包。環境を国ごとに分ける（登録待ちの公開元は、同じ設定で 1 つしか持てないので）。国の並びは上の TARIFFS と同じにする
+  publish-tariffs:
+    name: Publish zeiban-tariff-${{ matrix.name }} to PyPI
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish && inputs.revision == '' }}
+    needs: [publish-bundle]
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        name: [us, eu]
+    environment: pypi-tariff-${{ matrix.name }}
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: tariff-wheels
+          path: all
+      - run: mkdir dist && mv all/zeiban_tariff_${{ matrix.name }}-*.whl dist/ && ls -l dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
+
   publish:
     name: Publish zeiban to PyPI
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish && inputs.revision == '' }}
-    needs: [publish-bundle]
+    needs: [publish-bundle, publish-tariffs]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -308,7 +431,7 @@ jobs:
           NPM_V: ${{ steps.v.outputs.npm }}
         run: |
           mkdir pkg dist-npm
-          cp base/js/zeiban.mjs base/js/package.json base/js/README.md pkg/
+          cp base/js/zeiban*.mjs base/js/package.json base/js/README.md pkg/
           cp rt/zeiban.wasm rev/zeiban.bin rev/zeiban.json pkg/
           (cd pkg && npm pkg set version="$NPM_V" && npm pack --pack-destination ../dist-npm)
           ls -l dist-npm

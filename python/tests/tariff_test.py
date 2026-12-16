@@ -17,6 +17,7 @@ from zeiban import MissingTariff, Zeiban  # noqa: E402
 BIN, SRC = sys.argv[1], Path(sys.argv[2])
 ITEM = {'name': 'Mens crew neck t-shirt', 'material': '100% cotton, knitted'}
 zeiban.find_bin = lambda: BIN
+zeiban.tariff_dirs = lambda: []    # 入れた zeiban-tariff-<国> は見ない（ここで確かめるのは、コアのフォルダと取得）
 names = sorted(f.name[len('tariff-'):-len('.json')] for f in SRC.glob('tariff-*.json'))
 assert len(names) >= 2, names
 
