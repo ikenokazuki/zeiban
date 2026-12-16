@@ -175,7 +175,8 @@ async function native(bin, coreDir, P, download) {
     const { port1, port2 } = new MessageChannel();
     const flag = new Int32Array(new SharedArrayBuffer(4));
     const env = { ...process.env, ZEIBAN_TARIFFS: P.dirs().join(P.path.delimiter) };
-    const w = new Worker(new URL('./zeiban-native.mjs', import.meta.url), { workerData: { bin, args: [coreDir, String(k)], env, flag, port: port2 }, transferList: [port2] });
+    // execArgv: [] — 受け継ぐと、node -e のコードを番のスレッドでも動かし、主のスレッドの Atomics.wait と互いに待って止まる
+    const w = new Worker(new URL('./zeiban-native.mjs', import.meta.url), { execArgv: [], workerData: { bin, args: [coreDir, String(k)], env, flag, port: port2 }, transferList: [port2] });
     w.unref();
     return { w, port1, flag };
   };

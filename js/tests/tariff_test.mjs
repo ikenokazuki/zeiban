@@ -145,6 +145,12 @@ for (const out of [outN, outW]) {
   assert.equal(out[2].missingTariff, names[1]);
 }
 assert.deepEqual(outN[0], answers.native);
+// node -e から使っても止まらない（番のスレッドが -e のコードを受け継ぐと、主のスレッドと互いに待って止まった）
+if (!globalThis.Deno) {
+  const code = `import { open } from 'zeiban'; const z = await open(); console.log(z.engine, z.classify(${JSON.stringify(ITEM)}).tariff); z.close();`;
+  const ev = spawnSync(process.execPath, process.versions.bun ? ['-e', code] : ['--input-type=module', '-e', code], { cwd: path.join(tmp, 'app'), encoding: 'utf8', timeout: 60000 });
+  assert.equal(ev.stdout.trim(), `native ${names[0]}`, ev.stderr || `終わらない（${ev.signal}）`);
+}
 
 srv.close();
 fs.rmSync(tmp, { recursive: true, force: true });
