@@ -2,6 +2,11 @@
 // 一式（zeiban.bin と目録 zeiban.json。リリースで配る）をメモリにマップして読み、1 件ごとに全部を自分で行う:
 //   語彙の点（NFKC・小文字 → 語の区切り → BMX の上位 64 葉）→ モデルの語の区切り（256 トークンまで）→ 3 層のエンコーダ
 //   → 5 段の点（scale × cos + λ × BMX）→ 葉の点（段ごとの対数確率の和）。計算は、学習のときの Python の実装と同じ。
+//   目録・区画で選べる読み方（無ければ上のとおり）:
+//     区画 node.bias（節ごとの float32）: 段の点に足す事前の重み。
+//     目録の "decode": "hs6": 6 桁を 2・4・6 桁の段だけで決める。8・10 桁の段の点の和は、同じ 6 桁の葉の中だけで正規化する
+//       （葉の点 = 2・4・6 桁の対数確率の和 + log p(葉 | 6 桁)。6 桁ごとの確率の和は 2・4・6 桁の点だけで決まる）。
+//       1 位は、6 桁ごとの確率の和が最大の 6 桁の中で点が最大の葉。2 位以下は葉の点の順。
 // 使い方: zeiban <一式のフォルダ> [k | debug | bench | ids]
 //   標準入力に 1 行 1 件の JSON。2 通り:
 //     {"name": 品名, "material": 素材, "categories": 分類（文か、文の並び）, "description": 説明}（name のほかは無くてよい）
@@ -362,6 +367,8 @@ struct Model {
     n_nodes: Vec<usize>,
     scale: &'static [f32],
     lam: &'static [f32],
+    node_bias: &'static [f32], // 節ごとの事前の重み（区画 node.bias）。無い一式では空
+    hs6: bool,                 // 目録の "decode": "hs6"（6 桁を 2・4・6 桁の段だけで決める）
     leaf_path: &'static [u16],
     leaves: &'static [u8],
     q_len: usize,
@@ -415,6 +422,21 @@ fn is_ja(s: &str, share: f64) -> bool {
 // 質問を作る候補の葉の数。応答に出す上位 k 件（既定 5）とは別に、点の高い順にこの数まで見て、頭の桁が分かれる最初の段を質問にする。
 // 5 件だけから作ると、正解の枝が選択肢に出ないことが多い（新しい判例の文で、質問 3 回までの 10 桁は 5 件 0.70・30 件 0.79）
 const QN: usize = 30;
+
+// 葉ごとの値 x を、6 桁の節（leaf_path の段 2）ごとにまとめた (最大, Σ exp(x − 最大))。-inf の葉は数えない（葉の無い 6 桁は (-inf, 0)）
+fn group_lse(x: &[f32], leaf_path: &[u16], n6: usize) -> (Vec<f32>, Vec<f64>) {
+    let mut mx = vec![f32::NEG_INFINITY; n6];
+    for (i, p) in leaf_path.chunks_exact(5).enumerate() {
+        mx[p[2] as usize] = mx[p[2] as usize].max(x[i]);
+    }
+    let mut sm = vec![0f64; n6];
+    for (i, p) in leaf_path.chunks_exact(5).enumerate() {
+        if x[i] > f32::NEG_INFINITY {
+            sm[p[2] as usize] += ((x[i] - mx[p[2] as usize]) as f64).exp();
+        }
+    }
+    (mx, sm)
+}
 
 // 葉の点（-inf は対象の外）から、keep が真の葉の上位 n 件（点の高い順、同じ点は番号の小さい順）
 fn pick(leaf: &[f32], n: usize, keep: impl Fn(usize) -> bool) -> Vec<(f32, usize)> {
@@ -472,6 +494,12 @@ impl Model {
             node_s: b.get(if g6 { "node4.n" } else { "node.s" }),
             scale: b.get(if g6 { "g.scale" } else { "scale" }),
             lam: b.get(if g6 { "g.lam" } else { "lam" }),
+            node_bias: if b.man["sections"]["node.bias"].is_object() { b.get("node.bias") } else { &[] },
+            hs6: match &b.man["decode"] {
+                Value::Null => false,
+                Value::String(x) if x == "hs6" => true,
+                x => bail!("目録の decode が不明: {x}"),
+            },
             leaf_path: b.get("leaf_path"),
             leaves: b.get("leaves"),
             q_len: num("q_len")?,
@@ -548,6 +576,9 @@ impl Model {
         let total: usize = m.n_nodes.iter().sum();
         if m.n_nodes.len() != 5 || m.node.len() + m.node4.len() * 2 != total * D || m.node_s.len() != total || m.leaf_path.len() != m.n_nodes[4] * 5 || m.leaves.len() != m.n_nodes[4] * 10 {
             bail!("節・葉の数が目録と合わない");
+        }
+        if !m.node_bias.is_empty() && m.node_bias.len() != total {
+            bail!("node.bias の数が節の数と合わない");
         }
         if !m.leaf_attr.is_empty() && m.leaf_attr.len() != m.n_nodes[4] {
             bail!("leaf_attr の数が葉の数と合わない");
@@ -628,7 +659,14 @@ impl Model {
             let mut mx = f32::NEG_INFINITY;
             for j in at..at + n {
                 s[j] = scale[t] * (s[j] * self.node_s[j]) + lam[t] * bm[j];
+                if !self.node_bias.is_empty() {
+                    s[j] += self.node_bias[j];
+                }
                 mx = mx.max(s[j]);
+            }
+            if self.hs6 && t >= 3 {
+                at += n; // 8・10 桁の段は生の点のまま（下で、同じ 6 桁の葉の中で正規化する）
+                continue;
             }
             let lse = mx as f64 + s[at..at + n].iter().map(|&x| ((x - mx) as f64).exp()).sum::<f64>().ln();
             for x in &mut s[at..at + n] {
@@ -638,7 +676,24 @@ impl Model {
         }
         // 葉の点 = 道の節の対数確率の和。上位 k 件（点の高い順、同じ点は番号の小さい順）
         // prefix があれば、その頭の桁の葉だけ（質問に答えたあとの呼び直し）
-        let mut leaf: Vec<f32> = self.leaf_path.chunks_exact(5).enumerate().map(|(i, p)| if self.leaves[i * 10..].starts_with(prefix) { (0..5).fold(0f32, |a, t| a + s[offs[t] + p[t] as usize]) } else { f32::NEG_INFINITY }).collect();
+        let mut leaf: Vec<f32> = if self.hs6 {
+            // 葉の点 = 2・4・6 桁の対数確率の和 + log p(葉 | 6 桁)。p(葉 | 6 桁) は、8・10 桁の段の生の点の和 g の、同じ 6 桁の葉の中での softmax
+            let g: Vec<f32> = self.leaf_path.chunks_exact(5).map(|p| s[offs[3] + p[3] as usize] + s[offs[4] + p[4] as usize]).collect();
+            let (gmx, gsum) = group_lse(&g, self.leaf_path, self.n_nodes[2]);
+            self.leaf_path
+                .chunks_exact(5)
+                .enumerate()
+                .map(|(i, p)| {
+                    if !self.leaves[i * 10..].starts_with(prefix) {
+                        return f32::NEG_INFINITY;
+                    }
+                    let h = p[2] as usize;
+                    (0..3).fold(0f32, |a, t| a + s[offs[t] + p[t] as usize]) + ((g[i] - gmx[h]) as f64 - gsum[h].ln()) as f32
+                })
+                .collect()
+        } else {
+            self.leaf_path.chunks_exact(5).enumerate().map(|(i, p)| if self.leaves[i * 10..].starts_with(prefix) { (0..5).fold(0f32, |a, t| a + s[offs[t] + p[t] as usize]) } else { f32::NEG_INFINITY }).collect()
+        };
         // skip の頭の桁の葉は、候補から外す（呼び手が「どれでもない」と答えた分）
         if !skip.is_empty() {
             for (i, x) in leaf.iter_mut().enumerate() {
@@ -650,7 +705,22 @@ impl Model {
         if let Some(schema) = &self.attr_schema {
             apply_leaf_attr_filters(&mut leaf, self.leaf_attr, schema, self.temp, filters, attr_mode);
         }
-        let top = pick(&leaf, k.max(pool_size), |_| true); // 質問を作るために、応答に出す k 件より広く取る（応答の欄は、呼び手の側で頭の k 件だけを使う）
+        let mut top = pick(&leaf, k.max(pool_size), |_| true); // 質問を作るために、応答に出す k 件より広く取る（応答の欄は、呼び手の側で頭の k 件だけを使う）
+        if self.hs6 && !top.is_empty() {
+            // 1 位は、6 桁ごとの確率の和（葉の点の LSE。絞り・外し・属性の重みのあとの点）が最大の 6 桁の中で、点が最大の葉（同点は番号の小さい方）
+            let (mx, sm) = group_lse(&leaf, self.leaf_path, self.n_nodes[2]);
+            let mass = |h: usize| mx[h] as f64 + sm[h].ln();
+            let h6 = (0..mx.len()).filter(|&h| mx[h] > f32::NEG_INFINITY).fold(None, |b: Option<usize>, h| if b.is_none_or(|b| mass(h) > mass(b)) { Some(h) } else { b });
+            if let Some(h6) = h6 {
+                let first = pick(&leaf, 1, |i| self.leaf_path[i * 5 + 2] as usize == h6)[0];
+                if top[0].1 != first.1 {
+                    let n = top.len();
+                    top.retain(|x| x.1 != first.1);
+                    top.insert(0, first);
+                    top.truncate(n);
+                }
+            }
+        }
         Pred { ids, bmx, top, leaf, ja }
     }
 }
@@ -1217,6 +1287,15 @@ mod tests {
                 AttrDef { name: "role".into(), shift: 4, mask: 3, unspec: 2, prompt: "role".into(), prompt_ja: "role".into(), values: role_vals },
             ],
         }
+    }
+
+    #[test]
+    fn test_group_lse() {
+        // 葉 3 つ: 6 桁の節 0 に 2 つ、節 1 に 1 つ。-inf の葉は数えない。葉の無い節 2 は (-inf, 0)
+        let lp: [u16; 15] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 1, 2];
+        let (mx, sm) = group_lse(&[1.0, 3.0, f32::NEG_INFINITY], &lp, 3);
+        assert_eq!(mx, vec![3.0, f32::NEG_INFINITY, f32::NEG_INFINITY]);
+        assert!((sm[0] - (1.0 + (-2f64).exp())).abs() < 1e-12 && sm[1] == 0.0 && sm[2] == 0.0);
     }
 
     #[test]
