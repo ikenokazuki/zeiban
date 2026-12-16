@@ -330,8 +330,12 @@ def rebuild_node4(
     diff_obj: dict,
     strategy: str = 'blend',
     wipe_leaves: set[str] | None = None,
+    fresh_levels: tuple[int, ...] = (),
+    enc_cache: Path | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
-    """古い node4 から存続節・改番葉を写し、新設節は strategy={parent,encoder,blend} で生成する。"""
+    """古い node4 から存続節・改番葉を写し、新設節は strategy={parent,encoder,blend} で生成する。
+    fresh_levels: 番号で引き継がない段（0〜4）。別の国の木（EU の 8・10 桁）のように、同じ番号でも意味が違う段に使う。
+    その段の親の平均は、同じ段の古い節のうち頭の 6・4・2 桁が同じものから取る。"""
     wipe_leaves = wipe_leaves or set()
     old_n = bman['n_nodes']
     old_offs = [0]
@@ -352,12 +356,13 @@ def rebuild_node4(
             if p not in old_q_map[t]:
                 j = old_offs[t] + int(old_lp[li, t])
                 qv = old_q[j]
-                old_q_map[t][p] = qv
+                if t not in fresh_levels:
+                    old_q_map[t][p] = qv
                 nrm = max(float(np.linalg.norm(qv.astype(np.float64))), 1e-12)
                 old_u_map[t][p] = (qv.astype(np.float64) / nrm)
 
     # 単なる番号変更葉 (old_code -> new_code)
-    rename_rev = {
+    rename_rev = {} if 4 in fresh_levels else {
         info[0]: old_c
         for old_c, info in diff_obj['remap'].items()
         if info[2] == '番号だけ替わった' and info[0] not in wipe_leaves and old_c not in wipe_leaves
@@ -378,7 +383,7 @@ def rebuild_node4(
     global_mean = np.mean(list(old_u_map[4].values()), axis=0)
 
     def parent_vec_for(t: int, code: str) -> np.ndarray:
-        for anc_dig in (8, 6, 4, 2):
+        for anc_dig in ((6, 4, 2) if t in fresh_levels else (8, 6, 4, 2)):
             if anc_dig <= len(code):
                 cand = parent_pools[t].get(code[:anc_dig]) or leaf_pools.get(code[:anc_dig])
                 if cand:
@@ -402,12 +407,17 @@ def rebuild_node4(
         r = z.base
         pre = z.g6['text_prefix']
         by_txt = {}
+        if enc_cache and Path(enc_cache).exists():                    # 同じ一式・同じ文なら、読んだベクトルを使い回す（EU の 2 万件で 1〜2 時間）
+            c = np.load(enc_cache, allow_pickle=False)
+            by_txt = dict(zip(json.loads(str(c['texts'])), c['q']))
         for _, _, txt in missing:
             if txt not in by_txt:
                 raw = np.asarray(z.gtk.encode(pre + txt).ids, np.int64)
                 ids = np.searchsorted(z.gid, raw)
                 q = (r['q_w'].astype(np.float64) @ r['state'](ids) + r['q_b']).reshape(5, 256)
                 by_txt[txt] = q / np.maximum(np.linalg.norm(q, axis=1, keepdims=True), 1e-12)
+        if enc_cache:
+            np.savez(enc_cache, texts=np.asarray(json.dumps(list(by_txt), ensure_ascii=False)), q=np.stack(list(by_txt.values())))
         for t, j, txt in missing:
             enc_vecs[(t, j)] = by_txt[txt][t]
 
@@ -445,8 +455,10 @@ def rebuild_bmx(
     new_lv: dict,
     diff_obj: dict,
     wipe_leaves: set[str] | None = None,
+    bmx_hs6: bool = False,
 ) -> dict[str, np.ndarray]:
-    """存続葉・改番葉の BMX ポスティングを継承し、新設葉のみ公式文で索引生成して再計算する。"""
+    """存続葉・改番葉の BMX ポスティングを継承し、新設葉のみ公式文で索引生成して再計算する。
+    bmx_hs6: 番号で引き継がず、新しい葉の全部に、頭 6 桁が同じ古い葉の語を全部写し、自分の公式の文の語を足す（別の国の木）。"""
     wipe_leaves = wipe_leaves or set()
     old_leaves = [bytes(r).decode('ascii') for r in old_sec['leaves']]
     old_ptr = old_sec['bmx.ptr'].astype(np.int64)
@@ -477,11 +489,31 @@ def rebuild_bmx(
 
     # 1. 継承ポスティングの抽出
     all_terms = np.repeat(np.arange(n_terms, dtype=np.int64), np.diff(old_ptr))
-    mapped_docs = old_to_new[old_doc]
-    keep = mapped_docs >= 0
-    keep_d = mapped_docs[keep]
-    keep_w = all_terms[keep]
-    keep_f = old_tf[keep]
+    if bmx_hs6:
+        # 古い葉 → 頭 6 桁が同じ新しい葉の全部（1 対多）。新しい葉は全部、公式の文の語も足す
+        new_by6 = collections.defaultdict(list)
+        for ni, c in enumerate(new_lv['leaves']):
+            new_by6[c[:6]].append(ni)
+        pairs = [(oi, ni) for oi, c in enumerate(old_leaves) for ni in new_by6.get(c[:6], ())]
+        po = np.asarray([a for a, _ in pairs], np.int64)
+        pn = np.asarray([b for _, b in pairs], np.int64)
+        order_o = np.argsort(po, kind='stable')
+        po, pn = po[order_o], pn[order_o]
+        start = np.searchsorted(po, np.arange(n_old))
+        cnt = np.searchsorted(po, np.arange(n_old), side='right') - start
+        rep_n = cnt[old_doc]
+        src = np.repeat(np.arange(len(old_doc)), rep_n)
+        off = np.arange(len(src)) - np.repeat(np.cumsum(rep_n) - rep_n, rep_n)
+        keep_d = pn[start[old_doc[src]] + off]
+        keep_w = all_terms[src]
+        keep_f = old_tf[src]
+        born_new_idxs = list(range(n_new))
+    else:
+        mapped_docs = old_to_new[old_doc]
+        keep = mapped_docs >= 0
+        keep_d = mapped_docs[keep]
+        keep_w = all_terms[keep]
+        keep_f = old_tf[keep]
 
     # 2. 新設葉は公式テキストを bmx-tokenizer で語分割してポスティング生成
     if born_new_idxs:
@@ -506,6 +538,11 @@ def rebuild_bmx(
             keep_w = np.concatenate([keep_w, np.asarray(add_w, np.int64)])
             keep_f = np.concatenate([keep_f, np.asarray(add_f, np.float64)])
 
+    if bmx_hs6:
+        key = keep_w * n_new + keep_d
+        uk, inv = np.unique(key, return_inverse=True)
+        keep_f = np.bincount(inv, weights=keep_f, minlength=len(uk))
+        keep_w, keep_d = uk // n_new, uk % n_new
     # FastIndex と同一の集計・定数計算
     order = np.lexsort((keep_d, keep_w))
     docs_s, terms_s, tf_s = keep_d[order], keep_w[order], keep_f[order]
@@ -563,6 +600,9 @@ def update_bundle(
     wipe_leaves: set[str] | None = None,
     overwrite: bool = True,
     ja_table: Path = JA_TABLE,
+    fresh_levels: tuple[int, ...] = (),
+    bmx_hs6: bool = False,
+    enc_cache: Path | None = None,
 ) -> dict:
     bman = json.loads((src_dir / 'zeiban.json').read_text(encoding='utf-8'))
     raw_bin = (src_dir / bman['file']).read_bytes()
@@ -580,8 +620,8 @@ def update_bundle(
     titles = dict(zip(old_ch, old_sec['label'].tobytes().decode('utf-8').split('\n')))
     new_lv = build_canonical_levels(new_tr, new_recs, titles)
 
-    node4, node4_n, n4_stats = rebuild_node4(src_dir, bman, old_sec, new_lv, diff_obj, strategy=strategy, wipe_leaves=wipe_leaves)
-    bmx_secs = rebuild_bmx(src_dir, bman, old_sec, new_lv, diff_obj, wipe_leaves=wipe_leaves)
+    node4, node4_n, n4_stats = rebuild_node4(src_dir, bman, old_sec, new_lv, diff_obj, strategy=strategy, wipe_leaves=wipe_leaves, fresh_levels=fresh_levels, enc_cache=enc_cache)
+    bmx_secs = rebuild_bmx(src_dir, bman, old_sec, new_lv, diff_obj, wipe_leaves=wipe_leaves, bmx_hs6=bmx_hs6)
 
     replace_keys = {
         'node4', 'node4.n', 'leaf_path', 'leaves', 'label', 'duty', 'leaf_duty', 'units', 'leaf_units',
@@ -780,6 +820,16 @@ def demo() -> None:
         lb = nman['sections']['label']
         labels = nbin[lb['offset']:lb['offset'] + lb['size']].decode('utf-8').split('\n')
         assert labels[0].startswith('LIVE ANIMALS') and labels[1] == 'Live horses', labels[:2]      # 類の題名を引き継ぐ・項の文を落とさない
+
+        # 別の国の木（EU）の形: 8・10 桁は番号が同じでも引き継がない。語は頭 6 桁が同じ古い葉の全部から写し、公式の文の語を足す
+        eu = update_bundle(src, td / 'old.json', td / 'old.json', td / 'eu', strategy='parent', ja_table=jt, fresh_levels=(3, 4), bmx_hs6=True)
+        assert eu['copied_nodes'] == 4 and eu['zeroshot_nodes'] == 5, eu
+        eman = json.loads((td / 'eu' / 'zeiban.json').read_text(encoding='utf-8'))
+        ebin = (td / 'eu' / 'zeiban.bin').read_bytes()
+        es = lambda k: np.frombuffer(ebin, eman['sections'][k]['dtype'], int(np.prod(eman['sections'][k]['shape'])), eman['sections'][k]['offset'])
+        ptr, doc, tf = es('bmx.ptr'), es('bmx.doc'), es('bmx.tf')
+        post = {w: list(zip(doc[ptr[w]:ptr[w + 1]].tolist(), tf[ptr[w]:ptr[w + 1]].tolist())) for w in range(len(ptr) - 1)}
+        assert post == {0: [(1, 2), (2, 1)], 1: [(1, 1), (2, 1)], 2: []}, post      # cotton は自分の文の分 +1。010121 の葉（0）には何も来ない
     print('demo ok')
 
 
@@ -793,10 +843,14 @@ def main() -> None:
     up.add_argument('new_tree', type=Path)
     up.add_argument('out_dir', type=Path)
     up.add_argument('--strategy', choices=('parent', 'encoder', 'blend'), default='blend')
+    up.add_argument('--fresh-levels', default='', help='番号で引き継がない桁（例: 8,10。別の国の木に使う）')
+    up.add_argument('--bmx-hs6', action='store_true', help='語の索引を、頭 6 桁が同じ古い葉の全部から写す（別の国の木に使う）')
+    up.add_argument('--enc-cache', type=Path, help='節の文を読んだベクトルの写し（.npz）。あれば使い、無ければ作る')
     args = ap.parse_args()
     if args.cmd == 'demo':
         return demo()
-    res = update_bundle(args.src_bundle, args.old_tree, args.new_tree, args.out_dir, strategy=args.strategy)
+    fresh = tuple(LEVELS.index(int(x)) for x in args.fresh_levels.split(',') if x)
+    res = update_bundle(args.src_bundle, args.old_tree, args.new_tree, args.out_dir, strategy=args.strategy, fresh_levels=fresh, bmx_hs6=args.bmx_hs6, enc_cache=args.enc_cache)
     print(json.dumps(res, ensure_ascii=False, indent=2))
 
 
