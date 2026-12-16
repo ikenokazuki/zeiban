@@ -4,6 +4,7 @@
   python hts/split.py <一式のフォルダ> <出力のフォルダ> [国の名前（既定 us）]
   python hts/split.py pin <コアのフォルダ> <リリースのタグ>   （小包を取るときに確かめる sha256 をコアの目録に書く）
   python hts/split.py pack <別の国の 1 つの一式> <コアのフォルダ> <コアのもとの一式> <コアのもとの木> <別の国の木> <国の名前>
+    [前の版の小包の目録（Other の重みと確度の係数を引き継ぐ）]
     （別の国の一式は rev_update.py update で作ったもの。小包はコアのフォルダに書く）
 
 コアは zeiban.json・zeiban.bin、小包は tariff-<国>.json・tariff-<国>.bin。ほかのファイルは硬いリンク（できなければ写し）。
@@ -90,9 +91,28 @@ def write_pack(out: Path, tariff: str, man: dict, pack: dict, tid: str) -> int:
     return pb
 
 
-def pack_other(tree_dir: Path, core_dir: Path, us_dir: Path, us_tree: Path, new_tree: Path, tariff: str) -> dict:
+def other_bias(pack: dict, n_fine: list[int], b8: float, b10: float) -> np.ndarray:
+    """Other の重み（区画 node.bias の値）: 自分の段の文が Other で始まる 8 桁の節に b8、同じく Other の葉で、その 8 桁の節に葉が 2 つ以上あるもの（選ぶ余地がある）に b10。
+    文の無い暗黙の 8 桁の節（8 桁で細分されていない 6 桁の、唯一の節）には置かない（6 桁の中では定数で、選ぶのに効かず、確度だけを動かす）。"""
+    import collections
+    labels = pack['label'].tobytes().decode('utf-8').split('\n')
+    assert len(labels) == n_fine[0] + n_fine[1]
+    other = lambda t: t.split(' > ')[-1].startswith('Other')
+    lp, leaves = pack['leaf_path'], [bytes(r).decode('ascii') for r in pack['leaves']]
+    kids = collections.Counter(c[:8] for c in leaves)
+    b = np.zeros(n_fine[0] + n_fine[1], np.float32)
+    for i, c in enumerate(leaves):
+        if other(labels[lp[i, 3]]):
+            b[lp[i, 3]] = b8
+        if other(labels[n_fine[0] + lp[i, 4]]) and kids[c[:8]] > 1:
+            b[n_fine[0] + lp[i, 4]] = b10
+    return b
+
+
+def pack_other(tree_dir: Path, core_dir: Path, us_dir: Path, us_tree: Path, new_tree: Path, tariff: str, like: Path | None = None) -> dict:
     """別の国の 1 つの一式から、コアに合わせた小包を作る。葉の道筋の 0〜2 列はコアの節の番号に付け替える（2・4・6 桁のコードで引く）。
-    doc_leaf: コアの BMX の文書（コアのもとの一式の葉）ごとに、頭 6 桁が同じこの国の葉のうち、公式の文の語がいちばん重なる 1 つ（rev_update の b2 と同じ）。"""
+    doc_leaf: コアの BMX の文書（コアのもとの一式の葉）ごとに、頭 6 桁が同じこの国の葉のうち、公式の文の語がいちばん重なる 1 つ（rev_update の b2 と同じ）。
+    like: 前の版の小包の目録。あれば、その Other の重み（nodeBias）と確度の係数（calib・calibPrefix・calib2）を引き継ぐ（改訂のたびに当てはめ直さない）。"""
     man, sec = load(tree_dir)
     uman, usec = load(us_dir)
     cman = json.loads((core_dir / 'zeiban.json').read_text(encoding='utf-8'))
@@ -119,6 +139,14 @@ def pack_other(tree_dir: Path, core_dir: Path, us_dir: Path, us_tree: Path, new_
     for oi, ni in pairs:
         doc_leaf[oi] = ni
     pack['doc_leaf'] = doc_leaf
+    if like:
+        prev = json.loads(Path(like).read_text(encoding='utf-8'))
+        man = {**man, **{k: prev[k] for k in ('nodeBias', 'calib', 'calibPrefix', 'calib2') if k in prev}}
+        if prev.get('nodeBias'):
+            pack.pop('node.bias', None)
+            b = other_bias(pack, nn[3:], prev['nodeBias']['other8'], prev['nodeBias']['other10'])
+            if b.any():
+                pack['node.bias'] = b
     pb = write_pack(core_dir, tariff, man, pack, tid)
     return {'pack_bytes': pb, 'docs_mapped': len(pairs), 'leaves_with_docs': int(len(np.unique(doc_leaf[doc_leaf != NONE]))), 'leaves': len(new_leaves)}
 
@@ -168,6 +196,6 @@ if __name__ == '__main__':
     if a[0] == 'pin':
         print(json.dumps(pin(Path(a[1]), a[2])))
     elif a[0] == 'pack':
-        print(json.dumps(pack_other(*map(Path, a[1:6]), a[6])))
+        print(json.dumps(pack_other(*map(Path, a[1:6]), a[6], Path(a[7]) if len(a) > 7 else None)))
     else:
         print(json.dumps(split(Path(a[0]), Path(a[1]), a[2] if len(a) > 2 else 'us')))
