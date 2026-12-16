@@ -455,10 +455,15 @@ def rebuild_bmx(
     new_lv: dict,
     diff_obj: dict,
     wipe_leaves: set[str] | None = None,
-    bmx_hs6: bool = False,
+    bmx_hs6: str = '',
+    old_texts: dict[str, str] | None = None,
 ) -> dict[str, np.ndarray]:
     """存続葉・改番葉の BMX ポスティングを継承し、新設葉のみ公式文で索引生成して再計算する。
-    bmx_hs6: 番号で引き継がず、新しい葉の全部に、頭 6 桁が同じ古い葉の語を全部写し、自分の公式の文の語を足す（別の国の木）。"""
+    bmx_hs6（別の国の木。番号で引き継がず、新しい葉の全部に自分の公式の文の語を足す）:
+      'b1' = 新しい葉に、頭 6 桁が同じ古い葉の語を全部写す。
+      'b2' = 古い葉ごとに、頭 6 桁が同じ新しい葉のうち公式の文の語がいちばん重なる 1 つへ写す（同点は木の順の先。old_texts = 古い葉の公式の文）。"""
+    bmx_hs6 = 'b1' if bmx_hs6 is True else (bmx_hs6 or '')
+    assert bmx_hs6 in ('', 'b1', 'b2') and (bmx_hs6 != 'b2' or old_texts is not None)
     wipe_leaves = wipe_leaves or set()
     old_leaves = [bytes(r).decode('ascii') for r in old_sec['leaves']]
     old_ptr = old_sec['bmx.ptr'].astype(np.int64)
@@ -487,14 +492,40 @@ def rebuild_bmx(
         else:
             born_new_idxs.append(ni)
 
+    # 公式の文 → 語の回数（bmx-tokenizer で語に分けて、索引の語の番号へ）
+    tk = None
+    def terms(text):
+        nonlocal tk
+        if tk is None:
+            from tokenizers import Tokenizer
+            tk = Tokenizer.from_file(str(src_dir / bman['enc']['bmx_tokenizer']))
+            tk.no_padding()
+            tk.no_truncation()
+        import unicodedata
+        lex = ' ' + ' '.join(unicodedata.normalize('NFKC', text).lower().split())
+        ids = tk.encode(lex, add_special_tokens=False).ids
+        return collections.Counter(int(t) for t in old_sec['tok.term'][ids] if t != NONE and int(t) < n_terms)
+
     # 1. 継承ポスティングの抽出
     all_terms = np.repeat(np.arange(n_terms, dtype=np.int64), np.diff(old_ptr))
     if bmx_hs6:
-        # 古い葉 → 頭 6 桁が同じ新しい葉の全部（1 対多）。新しい葉は全部、公式の文の語も足す
         new_by6 = collections.defaultdict(list)
         for ni, c in enumerate(new_lv['leaves']):
             new_by6[c[:6]].append(ni)
-        pairs = [(oi, ni) for oi, c in enumerate(old_leaves) for ni in new_by6.get(c[:6], ())]
+        if bmx_hs6 == 'b1':     # 古い葉 → 頭 6 桁が同じ新しい葉の全部（1 対多）
+            pairs = [(oi, ni) for oi, c in enumerate(old_leaves) for ni in new_by6.get(c[:6], ())]
+        else:                   # 古い葉 → 頭 6 桁が同じ新しい葉のうち、公式の文の語がいちばん重なる 1 つ
+            new_set = {}
+            pairs = []
+            for oi, c in enumerate(old_leaves):
+                cand = new_by6.get(c[:6], ())
+                if not cand:
+                    continue
+                ow = set(terms(old_texts[c]))
+                for ni in cand:
+                    if ni not in new_set:
+                        new_set[ni] = set(terms(new_lv['leaf_texts_bmx'][ni]))
+                pairs.append((oi, max(cand, key=lambda ni: (len(ow & new_set[ni]), -ni))))
         po = np.asarray([a for a, _ in pairs], np.int64)
         pn = np.asarray([b for _, b in pairs], np.int64)
         order_o = np.argsort(po, kind='stable')
@@ -517,19 +548,9 @@ def rebuild_bmx(
 
     # 2. 新設葉は公式テキストを bmx-tokenizer で語分割してポスティング生成
     if born_new_idxs:
-        from tokenizers import Tokenizer
-        import unicodedata
-        bmx_tok_path = src_dir / bman['enc']['bmx_tokenizer']
-        tk = Tokenizer.from_file(str(bmx_tok_path))
-        tk.no_padding()
-        tk.no_truncation()
-        term_lut = old_sec['tok.term']
         add_d, add_w, add_f = [], [], []
         for ni in born_new_idxs:
-            lex = ' ' + ' '.join(unicodedata.normalize('NFKC', new_lv['leaf_texts_bmx'][ni]).lower().split())
-            ids = tk.encode(lex, add_special_tokens=False).ids
-            cnt = collections.Counter(int(t) for t in term_lut[ids] if t != NONE and int(t) < n_terms)
-            for t, tfv in cnt.items():
+            for t, tfv in terms(new_lv['leaf_texts_bmx'][ni]).items():
                 add_d.append(ni)
                 add_w.append(t)
                 add_f.append(float(tfv))
@@ -601,7 +622,7 @@ def update_bundle(
     overwrite: bool = True,
     ja_table: Path = JA_TABLE,
     fresh_levels: tuple[int, ...] = (),
-    bmx_hs6: bool = False,
+    bmx_hs6: str = '',
     enc_cache: Path | None = None,
 ) -> dict:
     bman = json.loads((src_dir / 'zeiban.json').read_text(encoding='utf-8'))
@@ -621,7 +642,11 @@ def update_bundle(
     new_lv = build_canonical_levels(new_tr, new_recs, titles)
 
     node4, node4_n, n4_stats = rebuild_node4(src_dir, bman, old_sec, new_lv, diff_obj, strategy=strategy, wipe_leaves=wipe_leaves, fresh_levels=fresh_levels, enc_cache=enc_cache)
-    bmx_secs = rebuild_bmx(src_dir, bman, old_sec, new_lv, diff_obj, wipe_leaves=wipe_leaves, bmx_hs6=bmx_hs6)
+    old_texts = None
+    if bmx_hs6 == 'b2':
+        old_lv = build_canonical_levels(old_tr, load_usitc_records(old_tree_path)[1], titles)
+        old_texts = dict(zip(old_lv['leaves'], old_lv['leaf_texts_bmx']))
+    bmx_secs = rebuild_bmx(src_dir, bman, old_sec, new_lv, diff_obj, wipe_leaves=wipe_leaves, bmx_hs6=bmx_hs6, old_texts=old_texts)
 
     replace_keys = {
         'node4', 'node4.n', 'leaf_path', 'leaves', 'label', 'duty', 'leaf_duty', 'units', 'leaf_units',
@@ -830,6 +855,12 @@ def demo() -> None:
         ptr, doc, tf = es('bmx.ptr'), es('bmx.doc'), es('bmx.tf')
         post = {w: list(zip(doc[ptr[w]:ptr[w + 1]].tolist(), tf[ptr[w]:ptr[w + 1]].tolist())) for w in range(len(ptr) - 1)}
         assert post == {0: [(1, 2), (2, 1)], 1: [(1, 1), (2, 1)], 2: []}, post      # cotton は自分の文の分 +1。010121 の葉（0）には何も来ない
+        eu2 = update_bundle(src, td / 'old.json', td / 'old.json', td / 'eu2', strategy='parent', ja_table=jt, fresh_levels=(3, 4), bmx_hs6='b2')
+        eman = json.loads((td / 'eu2' / 'zeiban.json').read_text(encoding='utf-8'))
+        ebin = (td / 'eu2' / 'zeiban.bin').read_bytes()
+        ptr, doc, tf = es('bmx.ptr'), es('bmx.doc'), es('bmx.tf')
+        post2 = {w: list(zip(doc[ptr[w]:ptr[w + 1]].tolist(), tf[ptr[w]:ptr[w + 1]].tolist())) for w in range(len(ptr) - 1)}
+        assert post2 == {0: [(1, 2)], 1: [(1, 1)], 2: []}, post2      # b2: Cotton harness → 同じ文の葉 1。Other（語の重なり 0・同点）→ 木の順の先の葉 1
     print('demo ok')
 
 
@@ -844,7 +875,7 @@ def main() -> None:
     up.add_argument('out_dir', type=Path)
     up.add_argument('--strategy', choices=('parent', 'encoder', 'blend'), default='blend')
     up.add_argument('--fresh-levels', default='', help='番号で引き継がない桁（例: 8,10。別の国の木に使う）')
-    up.add_argument('--bmx-hs6', action='store_true', help='語の索引を、頭 6 桁が同じ古い葉の全部から写す（別の国の木に使う）')
+    up.add_argument('--bmx-hs6', nargs='?', const='b1', default='', choices=('b1', 'b2'), help='語の索引を頭 6 桁が同じ古い葉から写す（別の国の木に使う）。b1 = 全部から、b2 = 古い葉ごとに語のいちばん重なる 1 つへ')
     up.add_argument('--enc-cache', type=Path, help='節の文を読んだベクトルの写し（.npz）。あれば使い、無ければ作る')
     args = ap.parse_args()
     if args.cmd == 'demo':
