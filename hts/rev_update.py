@@ -448,6 +448,42 @@ def rebuild_node4(
     return packed, norms, {'copied_nodes': copied, 'zeroshot_nodes': zeroshot}
 
 
+def bmx_terms(src_dir: Path, bman: dict, tok_term: np.ndarray, n_terms: int):
+    """公式の文 → 語の回数（bmx-tokenizer で語に分けて、索引の語の番号へ）の関数。語の区切りは初めて使うときに読む。"""
+    tk = None
+
+    def terms(text: str) -> collections.Counter:
+        nonlocal tk
+        if tk is None:
+            from tokenizers import Tokenizer
+            tk = Tokenizer.from_file(str(src_dir / bman['enc']['bmx_tokenizer']))
+            tk.no_padding()
+            tk.no_truncation()
+        import unicodedata
+        lex = ' ' + ' '.join(unicodedata.normalize('NFKC', text).lower().split())
+        ids = tk.encode(lex, add_special_tokens=False).ids
+        return collections.Counter(int(t) for t in tok_term[ids] if t != NONE and int(t) < n_terms)
+    return terms
+
+
+def b2_pairs(old_leaves: list[str], old_texts: dict[str, str], new_leaves: list[str], new_texts: list[str], terms) -> list[tuple[int, int]]:
+    """古い葉ごとに、頭 6 桁が同じ新しい葉のうち公式の文の語がいちばん重なる 1 つ（同点は木の順の先）→ [(古い葉, 新しい葉)]。頭 6 桁が同じ新しい葉が無い古い葉は入らない。"""
+    new_by6 = collections.defaultdict(list)
+    for ni, c in enumerate(new_leaves):
+        new_by6[c[:6]].append(ni)
+    new_set, pairs = {}, []
+    for oi, c in enumerate(old_leaves):
+        cand = new_by6.get(c[:6], ())
+        if not cand:
+            continue
+        ow = set(terms(old_texts[c]))
+        for ni in cand:
+            if ni not in new_set:
+                new_set[ni] = set(terms(new_texts[ni]))
+        pairs.append((oi, max(cand, key=lambda ni: (len(ow & new_set[ni]), -ni))))
+    return pairs
+
+
 def rebuild_bmx(
     src_dir: Path,
     bman: dict,
@@ -492,19 +528,7 @@ def rebuild_bmx(
         else:
             born_new_idxs.append(ni)
 
-    # 公式の文 → 語の回数（bmx-tokenizer で語に分けて、索引の語の番号へ）
-    tk = None
-    def terms(text):
-        nonlocal tk
-        if tk is None:
-            from tokenizers import Tokenizer
-            tk = Tokenizer.from_file(str(src_dir / bman['enc']['bmx_tokenizer']))
-            tk.no_padding()
-            tk.no_truncation()
-        import unicodedata
-        lex = ' ' + ' '.join(unicodedata.normalize('NFKC', text).lower().split())
-        ids = tk.encode(lex, add_special_tokens=False).ids
-        return collections.Counter(int(t) for t in old_sec['tok.term'][ids] if t != NONE and int(t) < n_terms)
+    terms = bmx_terms(src_dir, bman, old_sec['tok.term'], n_terms)
 
     # 1. 継承ポスティングの抽出
     all_terms = np.repeat(np.arange(n_terms, dtype=np.int64), np.diff(old_ptr))
@@ -515,17 +539,7 @@ def rebuild_bmx(
         if bmx_hs6 == 'b1':     # 古い葉 → 頭 6 桁が同じ新しい葉の全部（1 対多）
             pairs = [(oi, ni) for oi, c in enumerate(old_leaves) for ni in new_by6.get(c[:6], ())]
         else:                   # 古い葉 → 頭 6 桁が同じ新しい葉のうち、公式の文の語がいちばん重なる 1 つ
-            new_set = {}
-            pairs = []
-            for oi, c in enumerate(old_leaves):
-                cand = new_by6.get(c[:6], ())
-                if not cand:
-                    continue
-                ow = set(terms(old_texts[c]))
-                for ni in cand:
-                    if ni not in new_set:
-                        new_set[ni] = set(terms(new_lv['leaf_texts_bmx'][ni]))
-                pairs.append((oi, max(cand, key=lambda ni: (len(ow & new_set[ni]), -ni))))
+            pairs = b2_pairs(old_leaves, old_texts, new_lv['leaves'], new_lv['leaf_texts_bmx'], terms)
         po = np.asarray([a for a, _ in pairs], np.int64)
         pn = np.asarray([b for _, b in pairs], np.int64)
         order_o = np.argsort(po, kind='stable')
@@ -612,6 +626,27 @@ def build_leaf_attr(new_lv: dict) -> np.ndarray:
     return packed
 
 
+def write_sections(path: Path, S: dict) -> tuple[dict, int, str]:
+    """区画を 64 バイトの境界にそろえて書く → (目録の sections, 大きさ, sha256)。"""
+    sec, at = {}, 0
+    h = hashlib.sha256()
+    with open(path, 'wb') as f:
+        for name, a in S.items():
+            a = np.ascontiguousarray(a)
+            pad = -at % 64
+            if pad:
+                z = b'\0' * pad
+                f.write(z)
+                h.update(z)
+                at += pad
+            raw_b = a.tobytes()
+            sec[name] = {'offset': at, 'size': len(raw_b), 'dtype': a.dtype.name, 'shape': list(a.shape)}
+            f.write(raw_b)
+            h.update(raw_b)
+            at += len(raw_b)
+    return sec, at, h.hexdigest()
+
+
 def update_bundle(
     src_dir: Path,
     old_tree_path: Path,
@@ -688,28 +723,13 @@ def update_bundle(
         except OSError:
             shutil.copy2(item, dst)
 
-    sec, at = {}, 0
-    h = hashlib.sha256()
-    with open(out_dir / 'zeiban.bin', 'wb') as f:
-        for name, a in S.items():
-            a = np.ascontiguousarray(a)
-            pad = -at % 64
-            if pad:
-                z = b'\0' * pad
-                f.write(z)
-                h.update(z)
-                at += pad
-            raw_b = a.tobytes()
-            sec[name] = {'offset': at, 'size': len(raw_b), 'dtype': a.dtype.name, 'shape': list(a.shape)}
-            f.write(raw_b)
-            h.update(raw_b)
-            at += len(raw_b)
+    sec, at, sha = write_sections(out_dir / 'zeiban.bin', S)
 
     man = {
         **bman,
         'htsRelease': new_lv['release'],
         'bytes': at,
-        'sha256': h.hexdigest(),
+        'sha256': sha,
         'n_nodes': new_lv['n_nodes'],
         'sections': sec,
     }
