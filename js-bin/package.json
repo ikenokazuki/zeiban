@@ -1,0 +1,23 @@
+{
+  "name": "zeiban-bin-PLATFORM-ARCH",
+  "version": "0.0.0",
+  "description": "Native executable of zeiban for PLATFORM-ARCH (the zeiban npm package uses it when present)",
+  "os": ["PLATFORM"],
+  "cpu": ["ARCH"],
+  "files": [
+    "zeiban",
+    "zeiban.exe",
+    "README.md"
+  ],
+  "exports": {
+    "./package.json": "./package.json"
+  },
+  "keywords": ["hts", "hs-code", "tariff", "customs", "classification"],
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ikenokazuki/zeiban.git",
+    "directory": "js-bin"
+  },
+  "homepage": "https://github.com/ikenokazuki/zeiban#readme"
+}

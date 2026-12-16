@@ -1,15 +1,15 @@
 #!/usr/bin/env node
-// zeiban.wasm を読む小さな包み（Node 18 以上・Bun・Deno・ブラウザ。依存なし）。答えは Rust の実行ファイルと同じ。
-//   import { load } from './zeiban.mjs';
-//   const z = await load(wasm, manifest, bundle);   // 3 つとも Uint8Array（zeiban.wasm・zeiban.json・zeiban.bin の中身）
-//   const r = z.classify({ name: 'Mens crew neck t-shirt', material: '100% cotton' });   // 入力と応答は README の「使い方」と同じ
-// npm で入れたとき（zeiban.wasm と一式が隣に入っている）: import { open } from 'zeiban'; const z = await open();
-//   別の一式を使うときは open('<一式のフォルダ>')
+// zeiban の JS の包み（Node 18 以上・Bun・Deno・ブラウザ。依存なし）。
+// Node・Bun・Deno（open・コマンド）: OS・CPU に合う実行ファイル（npm の zeiban-bin-<os>-<cpu>。optionalDependencies で 1 つだけ入る）があればそれを動かし、
+//   無ければ zeiban.wasm（WebAssembly）で動かす。実行ファイルは WebAssembly より約 5 倍速く、メモリも少ない。答えはほぼ同じ（計算の細部が違うので完全には一致しない）。
+//   import { open } from 'zeiban'; const z = await open(); const r = z.classify({ name: 'Mens crew neck t-shirt', material: '100% cotton', tariff: 'us' });
+//   別の一式を使うときは open('<一式のフォルダ>')。open(dir, wasm, { engine: 'wasm' }) で WebAssembly に決める（'native' は実行ファイルが無ければエラー）。z.engine に使っている方。
+// ブラウザ・低い層: import { load } from './zeiban.mjs'; const z = await load(wasm, manifest, bundle);   // 3 つとも Uint8Array（zeiban.wasm・zeiban.json・zeiban.bin の中身）
 // 国の小包（8・10 桁）: 一式（コア）は 6 桁まで。国の 8・10 桁は小包 tariff-<国>.json・.bin（npm の zeiban-tariff-<国>）。要求の tariff で国を選ぶ。
-//   load の答えに addTariff(manifest, bin) で渡す。open は、要求で初めて名前が出たときに、一式のフォルダ・ZEIBAN_TARIFFS・入れた zeiban-tariff-<国>・取って置いた分から読む。
+//   open は、要求で初めて名前が出たときに、一式のフォルダ・ZEIBAN_TARIFFS・入れた zeiban-tariff-<国>・取って置いた分から読む。load では addTariff(manifest, bin) で渡す。
 //   小包を取りに行くのは、open(dir, wasm, { download: true }) のときだけ（classifyAsync か ensure(['eu']) で取る。sha256 はコアの目録 tariffs で確かめる）。
 // コマンドとして: node js/zeiban.mjs [zeiban.wasm] [一式のフォルダ] [k]   （標準入力に 1 行 1 件の JSON → 標準出力に 1 行 1 件の JSON）
-//   zeiban.wasm・一式のフォルダを省くと、この包みの隣のものを使う（npm で入れたときは `npx zeiban`。k だけ渡すなら `npx zeiban 3`）
+//   zeiban.wasm を渡すと WebAssembly で動かす。一式のフォルダを省くと、この包みの隣のもの（npm で入れたときは `npx zeiban`。k だけ渡すなら `npx zeiban 3`）
 export async function load(wasm, manifest, bundle) {
   const { instance } = await WebAssembly.instantiate(wasm, {});
   const ex = instance.exports;
@@ -54,26 +54,51 @@ const bundleFiles = (dir) => (dir ? [`${dir}/zeiban.json`, `${dir}/zeiban.bin`] 
 
 export const PACK_URL = 'https://github.com/ikenokazuki/zeiban/releases/download/{release}/tariff-{name}.{ext}';
 
-/** Node・Bun・Deno 用: 一式（zeiban.json・zeiban.bin）を読んで load する。dir・wasm を省くと、この包みの隣のものを使う。
- *  国の小包は、要求で初めて名前が出たときにディスクから読む。download: true のときだけ、無い小包を取りに行く（classifyAsync・ensure） */
-export async function open(dir, wasm = new URL('./zeiban.wasm', import.meta.url), { download = false } = {}) {
+// npm のパッケージを探す node_modules（この包みの中・隣・今のフォルダ。npm・pnpm・yarn・bun の置き方）。
+// require.resolve は使わない（Bun 1.3 は、実行ファイルの番のスレッドがあるときに、見つからない resolve で落ちる）
+async function nodeModules() {
+  const path = await import('node:path');
+  const here = path.dirname((await import('node:url')).fileURLToPath(import.meta.url));
+  return [path.join(here, 'node_modules'), path.dirname(here), path.join(process.cwd(), 'node_modules')];
+}
+
+/** この OS・CPU の実行ファイルの場所（ZEIBAN_BIN、または npm の zeiban-bin-<os>-<cpu>）。無い・動かないときは null */
+export async function findBin() {
+  if (typeof process === 'undefined' || !process.versions?.node) return null;
+  const path = await import('node:path');
+  const { existsSync } = await import('node:fs');
+  const { spawnSync } = await import('node:child_process');
+  const exe = process.platform === 'win32' ? 'zeiban.exe' : 'zeiban';
+  const bin = process.env.ZEIBAN_BIN || (await nodeModules()).map((nm) => path.join(nm, `zeiban-bin-${process.platform}-${process.arch}`, exe)).find((f) => existsSync(f));
+  if (!bin) return null;
+  // 引数なしで起こすと使い方を出してすぐ終わる。起動そのものの失敗（無い・形式が違う・権限）だけを見る
+  return spawnSync(bin, [], { stdio: 'ignore', timeout: 10000 }).error ? null : bin;
+}
+
+/** Node・Bun・Deno 用: 一式（zeiban.json・zeiban.bin）を開く。dir・wasm を省くと、この包みの隣のものを使う。
+ *  engine: 'auto'（実行ファイルがあればそれ、無ければ WebAssembly）・'native'・'wasm'。download: true のときだけ、無い小包を取りに行く（classifyAsync・ensure） */
+export async function open(dir, wasm = new URL('./zeiban.wasm', import.meta.url), { download = false, engine = 'auto' } = {}) {
   const { readFile } = await import('node:fs/promises');
   const [manifest, bundle] = bundleFiles(dir);
   const m = await readFile(manifest);
-  return withPacks(await load(await readFile(wasm), m, await readFile(bundle)), JSON.parse(new TextDecoder().decode(m)), dir, download);
+  const man = JSON.parse(new TextDecoder().decode(m));
+  const P = await packs(man, dir);
+  const bin = engine === 'wasm' ? null : await findBin();
+  if (engine === 'native' && !bin) throw new Error('zeiban: この OS・CPU の実行ファイルが無い（npm の zeiban-bin-<os>-<cpu> か ZEIBAN_BIN）');
+  if (bin) return native(bin, dir ? String(dir) : P.here, P, download);
+  return withPacks(await load(await readFile(wasm), m, await readFile(bundle)), man, P, download);
 }
 
-// 小包を探す場所: 一式のフォルダ・ZEIBAN_TARIFFS（パスの並び）・取って置いた分（ZEIBAN_CACHE か ~/.cache/zeiban の、コアの木ごとのフォルダ）・入れた npm の zeiban-tariff-<国>
-async function withPacks(z, man, dir, download) {
+// 小包を探す場所と取り方（実行ファイル・WebAssembly で共通）: 一式のフォルダ・ZEIBAN_TARIFFS（パスの並び）・取って置いた分（ZEIBAN_CACHE か ~/.cache/zeiban の、
+// コアの木ごとのフォルダ）・入れた npm の zeiban-tariff-<国>（この包みからと、今のフォルダから探す）
+async function packs(man, dir) {
   const fs = await import('node:fs');
   const path = await import('node:path');
   const os = await import('node:os');
   const { fileURLToPath } = await import('node:url');
-  const { createRequire } = await import('node:module');
-  const req = createRequire(import.meta.url);
-  const cache = man.treeId ? path.join(process.env.ZEIBAN_CACHE || path.join(os.homedir(), '.cache', 'zeiban'), man.treeId.slice(0, 16)) : null;
   const here = path.dirname(fileURLToPath(import.meta.url));
-  const base = () => [dir ? String(dir) : here, ...(process.env.ZEIBAN_TARIFFS || '').split(path.delimiter).filter(Boolean), ...(cache ? [cache] : [])];
+  const nms = await nodeModules();
+  const cache = man.treeId ? path.join(process.env.ZEIBAN_CACHE || path.join(os.homedir(), '.cache', 'zeiban'), man.treeId.slice(0, 16)) : null;
   const ls = (d) => {
     try {
       return fs.readdirSync(d);
@@ -81,18 +106,129 @@ async function withPacks(z, man, dir, download) {
       return [];
     }
   };
-  const dirs = (name) => {
-    const v = base();
-    try {
-      v.push(path.dirname(req.resolve(`zeiban-tariff-${name}/package.json`)));
-    } catch {}
-    return v;
+  const base = () => [dir ? String(dir) : here, ...(process.env.ZEIBAN_TARIFFS || '').split(path.delimiter).filter(Boolean), ...(cache ? [cache] : [])];
+  const npmAll = () => nms.flatMap((nm) => ls(nm).filter((f) => /^zeiban-tariff-[a-z0-9]{1,16}$/.test(f)).map((f) => path.join(nm, f)));
+  const P = {
+    fs,
+    path,
+    here,
+    // 小包のある場所（無ければ undefined）
+    find: (name) => (man.treeId && /^[a-z0-9]{1,16}$/.test(name) ? P.dirs().find((d) => fs.existsSync(path.join(d, `tariff-${name}.json`))) : undefined),
+    // 使える国（探す場所にある小包）
+    names: () => [...new Set([...base(), ...npmAll()].flatMap((d) => ls(d)).map((f) => /^tariff-([a-z0-9]{1,16})\.json$/.exec(f)?.[1]).filter(Boolean))].sort(),
+    dirs: () => (man.treeId ? [...new Set([...base(), ...npmAll()])] : []),
+    async fetch(name) {
+      const pin = man.tariffs?.[name];
+      if (!pin || !cache) throw Object.assign(new Error(`zeiban: 国 ${name} の小包は取れない（この一式の目録に無い）`), { missingTariff: name });
+      const { createHash } = await import('node:crypto');
+      const get = async (ext, sha) => {
+        const url = PACK_URL.replace('{release}', pin.release).replace('{name}', name).replace('{ext}', ext);
+        const r = await fetch(url);
+        if (!r.ok) throw new Error(`zeiban: ${url}: ${r.status}`);
+        const b = new Uint8Array(await r.arrayBuffer());
+        if (createHash('sha256').update(b).digest('hex') !== sha) throw new Error(`zeiban: ${url}: sha256 が目録と合わない`);
+        return b;
+      };
+      const pj = await get('json', pin.sha256);
+      const pb = await get('bin', JSON.parse(new TextDecoder().decode(pj)).sha256);
+      fs.mkdirSync(cache, { recursive: true });
+      for (const [ext, b] of [['bin', pb], ['json', pj]]) {
+        // 中身を先に（目録があれば中身もある）。別の名前に書いてから置き換える
+        const tmp = path.join(cache, `.tariff-${name}.${ext}.part`);
+        fs.writeFileSync(tmp, b);
+        fs.renameSync(tmp, path.join(cache, `tariff-${name}.${ext}`));
+      }
+    },
   };
+  return P;
+}
+
+// 小包の取得（ensure・classifyAsync）は、実行ファイル・WebAssembly で同じ
+function fetching(api, P, download, have) {
+  api.ensure = async (names) => {
+    for (const n of names) {
+      if (have(n)) continue;
+      if (!download) throw Object.assign(new Error(`zeiban: 国 ${n} の小包が無い`), { missingTariff: n });
+      await P.fetch(n);
+      if (!have(n)) throw new Error(`zeiban: 国 ${n} の小包を読めない`);
+    }
+  };
+  api.classifyAsync = async (r, k) => {
+    for (;;) {
+      try {
+        return api.classify(r, k);
+      } catch (e) {
+        if (!e.missingTariff || !download) throw e;
+        await api.ensure([e.missingTariff]);
+      }
+    }
+  };
+  return api;
+}
+
+// 実行ファイルで動かす: 番をするスレッド（zeiban-native.mjs）が実行ファイルを立てたままにし、classify は Atomics.wait で応答を待つ（同期のまま）。
+// k ごとに 1 つ（実行ファイルは起こすときに k を決める）。小包は実行ファイルが ZEIBAN_TARIFFS から探す
+async function native(bin, coreDir, P, download) {
+  const { Worker, MessageChannel, receiveMessageOnPort } = await import('node:worker_threads');
+  const procs = new Map();
+  const start = (k) => {
+    const { port1, port2 } = new MessageChannel();
+    const flag = new Int32Array(new SharedArrayBuffer(4));
+    const env = { ...process.env, ZEIBAN_TARIFFS: P.dirs().join(P.path.delimiter) };
+    const w = new Worker(new URL('./zeiban-native.mjs', import.meta.url), { workerData: { bin, args: [coreDir, String(k)], env, flag, port: port2 }, transferList: [port2] });
+    w.unref();
+    return { w, port1, flag };
+  };
+  const send = (k, req) => {
+    let p = procs.get(k);
+    if (!p) procs.set(k, (p = start(k)));
+    Atomics.store(p.flag, 0, 0);
+    p.port1.postMessage(JSON.stringify(req));
+    Atomics.wait(p.flag, 0, 0);
+    const m = receiveMessageOnPort(p.port1)?.message;
+    if (typeof m !== 'string') {
+      // 実行ファイルが落ちた: 捨てて、次の要求で立て直す
+      procs.delete(k);
+      p.port1.close();
+      p.w.terminate();
+      throw new Error(`zeiban: ${m?.exit ?? '実行ファイルの応答が無い'}`);
+    }
+    return JSON.parse(m);
+  };
+  return fetching(
+    {
+      engine: 'native',
+      /** req → 応答（入力と応答は README の「使い方」と同じ）。k は上位の件数 */
+      classify(req, k = 5) {
+        const o = send(Number(k) || 5, req);
+        // 実行ファイルは、不正な要求に {"error", "missingTariff"?} だけを返す
+        if (typeof o.error === 'string' && Object.keys(o).every((x) => x === 'error' || x === 'missingTariff')) {
+          throw Object.assign(new Error(`zeiban: ${o.error}`), o.missingTariff ? { missingTariff: o.missingTariff } : {});
+        }
+        return o;
+      },
+      /** 実行ファイルを止める（呼ばなくても、プログラムの終わりで止まる） */
+      close() {
+        for (const p of procs.values()) {
+          p.port1.close();
+          p.w.terminate();
+        }
+        procs.clear();
+      },
+    },
+    P,
+    download,
+    (n) => !!P.find(n),
+  );
+}
+
+// WebAssembly で動かす: 国の小包は、要求で初めて名前が出たときに探して addTariff する
+function withPacks(z, man, P, download) {
+  const { fs, path } = P;
   const loaded = new Set();
   const fromDisk = (name) => {
     if (loaded.has(name)) return true;
-    if (!man.treeId || !/^[a-z0-9]{1,16}$/.test(name)) return false;
-    const d = dirs(name).find((x) => fs.existsSync(path.join(x, `tariff-${name}.json`)));
+    const d = P.find(name);
     if (!d) return false;
     const pm = fs.readFileSync(path.join(d, `tariff-${name}.json`));
     const pj = JSON.parse(new TextDecoder().decode(pm));
@@ -101,40 +237,10 @@ async function withPacks(z, man, dir, download) {
     loaded.add(name);
     return true;
   };
-  const fetchPack = async (name) => {
-    const pin = man.tariffs?.[name];
-    if (!pin || !cache) throw Object.assign(new Error(`zeiban: 国 ${name} の小包は取れない（この一式の目録に無い）`), { missingTariff: name });
-    const { createHash } = await import('node:crypto');
-    const get = async (ext, sha) => {
-      const url = PACK_URL.replace('{release}', pin.release).replace('{name}', name).replace('{ext}', ext);
-      const r = await fetch(url);
-      if (!r.ok) throw new Error(`zeiban: ${url}: ${r.status}`);
-      const b = new Uint8Array(await r.arrayBuffer());
-      if (createHash('sha256').update(b).digest('hex') !== sha) throw new Error(`zeiban: ${url}: sha256 が目録と合わない`);
-      return b;
-    };
-    const pj = await get('json', pin.sha256);
-    const pb = await get('bin', JSON.parse(new TextDecoder().decode(pj)).sha256);
-    fs.mkdirSync(cache, { recursive: true });
-    for (const [ext, b] of [['bin', pb], ['json', pj]]) {
-      // 中身を先に（目録があれば中身もある）。別の名前に書いてから置き換える
-      const tmp = path.join(cache, `.tariff-${name}.${ext}.part`);
-      fs.writeFileSync(tmp, b);
-      fs.renameSync(tmp, path.join(cache, `tariff-${name}.${ext}`));
-    }
-  };
-  // 使える国（読んだ分と、探す場所にある小包。npm はこの包みの隣の zeiban-tariff-<国>）。名前の順
-  const installed = () => {
-    const v = new Set(loaded);
-    for (const d of base()) for (const f of ls(d)) v.add(/^tariff-([a-z0-9]{1,16})\.json$/.exec(f)?.[1]);
-    for (const f of ls(path.dirname(here))) v.add(/^zeiban-tariff-([a-z0-9]{1,16})$/.exec(f)?.[1]);
-    v.delete(undefined);
-    return [...v].sort();
-  };
   const classify = (r, k) => {
     // tariff の無い要求（実行ファイルと同じ決まり）: 小包が 1 つならそれ、無ければ 6 桁だけ、2 つ以上ならエラー
     if (man.treeId && r?.tariff == null) {
-      const names = installed();
+      const names = [...new Set([...loaded, ...P.names()])].sort();
       if (names.length > 1) throw new Error(`zeiban: 国の小包が 2 つ以上ある（${names.join('・')}）。tariff で選ぶ`);
       if (names.length === 1) fromDisk(names[0]);
     }
@@ -145,33 +251,20 @@ async function withPacks(z, man, dir, download) {
       return classify(r, k);
     }
   };
-  return {
-    addTariff(m, b) {
-      z.addTariff(m, b);
-      loaded.add(JSON.parse(new TextDecoder().decode(m)).tariff);
+  return fetching(
+    {
+      engine: 'wasm',
+      addTariff(m, b) {
+        z.addTariff(m, b);
+        loaded.add(JSON.parse(new TextDecoder().decode(m)).tariff);
+      },
+      classify,
+      close() {},
     },
-    classify,
-    /** 名前の国の小包を読む（ディスクに無ければ、download: true のときだけ取る） */
-    async ensure(names) {
-      for (const n of names) {
-        if (fromDisk(n)) continue;
-        if (!download) throw Object.assign(new Error(`zeiban: 国 ${n} の小包が無い`), { missingTariff: n });
-        await fetchPack(n);
-        if (!fromDisk(n)) throw new Error(`zeiban: 国 ${n} の小包を読めない`);
-      }
-    },
-    /** classify と同じ。小包が無ければ、download: true のときだけ取ってから答える */
-    async classifyAsync(r, k) {
-      for (;;) {
-        try {
-          return classify(r, k);
-        } catch (e) {
-          if (!e.missingTariff || !download) throw e;
-          await this.ensure([e.missingTariff]);
-        }
-      }
-    },
-  };
+    P,
+    download,
+    fromDisk,
+  );
 }
 
 // コマンドとして呼ばれたとき（npm の bin はリンクなので、リンクの先の場所で比べる）
@@ -187,27 +280,36 @@ const main = async () => {
 if (await main()) {
   const { readFileSync, writeFileSync } = await import('node:fs');
   const args = process.argv.slice(2);
-  const wasm = args[0]?.endsWith('.wasm') ? args.shift() : new URL('./zeiban.wasm', import.meta.url);
+  const wasmArg = args[0]?.endsWith('.wasm') ? args.shift() : null;
   const dir = args.length && !/^\d+$/.test(args[0]) ? args.shift() : undefined; // 数だけなら k（一式は隣のもの）
   const [k] = args;
   const [manifest, bundle] = bundleFiles(dir);
-  let z;
+  let man;
   try {
-    const m = readFileSync(manifest);
-    z = await withPacks(await load(readFileSync(wasm), m, readFileSync(bundle)), JSON.parse(new TextDecoder().decode(m)), dir, false);
+    man = JSON.parse(readFileSync(manifest, 'utf8'));
   } catch (e) {
     if (e?.code !== 'ENOENT') throw e;
     throw new Error(`一式が見つからない: ${e.path}\n使い方: zeiban [zeiban.wasm] [一式のフォルダ] [k]`);
   }
-  // 不正な行で止まらない: その行の代わりに {"error": 理由} を返して、次の行へ
-  const one = (line) => {
-    try {
-      return z.classify(JSON.parse(line), Number(k) || 5);
-    } catch (e) {
-      return { error: String(e?.message ?? e).replace(/^zeiban: /, '') };
-    }
-  };
-  const out = readFileSync(0, 'utf8').split('\n').filter((line) => line.trim()).map((line) => JSON.stringify(one(line)));
-  // まとめて 1 回で書く（Bun 1.3 は、パイプへの console.log を続けると、まれに改行を落とす）
-  if (out.length) writeFileSync(1, `${out.join('\n')}\n`);
+  const P = await packs(man, dir);
+  const bin = wasmArg ? null : await findBin();
+  if (bin) {
+    // 実行ファイルに、標準入出力をそのまま渡す
+    const { spawn } = await import('node:child_process');
+    const c = spawn(bin, [dir ?? P.here, ...(k ? [k] : [])], { stdio: 'inherit', env: { ...process.env, ZEIBAN_TARIFFS: P.dirs().join(P.path.delimiter) } });
+    c.on('exit', (code, sig) => process.exit(sig ? 1 : (code ?? 1)));
+  } else {
+    const z = withPacks(await load(readFileSync(wasmArg ?? new URL('./zeiban.wasm', import.meta.url)), readFileSync(manifest), readFileSync(bundle)), man, P, false);
+    // 不正な行で止まらない: その行の代わりに {"error": 理由} を返して、次の行へ
+    const one = (line) => {
+      try {
+        return z.classify(JSON.parse(line), Number(k) || 5);
+      } catch (e) {
+        return { error: String(e?.message ?? e).replace(/^zeiban: /, ''), ...(e?.missingTariff ? { missingTariff: e.missingTariff } : {}) };
+      }
+    };
+    const out = readFileSync(0, 'utf8').split('\n').filter((line) => line.trim()).map((line) => JSON.stringify(one(line)));
+    // まとめて 1 回で書く（Bun 1.3 は、パイプへの console.log を続けると、まれに改行を落とす）
+    if (out.length) writeFileSync(1, `${out.join('\n')}\n`);
+  }
 }
