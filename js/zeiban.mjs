@@ -55,7 +55,7 @@ const bundleFiles = (dir) => (dir ? [`${dir}/zeiban.json`, `${dir}/zeiban.bin`] 
 export const PACK_URL = 'https://github.com/ikenokazuki/zeiban/releases/download/{release}/tariff-{name}.{ext}';
 
 // npm のパッケージを探す node_modules（この包みの中・隣・今のフォルダ。npm・pnpm・yarn・bun の置き方）。
-// require.resolve は使わない（Bun 1.3 は、実行ファイルの番のスレッドがあるときに、見つからない resolve で落ちる）
+// require.resolve は使わない（Bun 1.3.3 は、実行ファイルの番のスレッドがあるときに、見つからない resolve で落ちる。1.4.4 では直っている）
 async function nodeModules() {
   const path = await import('node:path');
   const here = path.dirname((await import('node:url')).fileURLToPath(import.meta.url));
