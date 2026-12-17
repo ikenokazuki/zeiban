@@ -2,6 +2,7 @@ name: ref-published
 
 # 参照データベースの下書きのリリース（<もとの版>-ref-<公報の号>。bulletin.yml が作る）を、人が画面で公開したとき:
 # 「Latest」の印をコードの版に戻し、README の取得の行をこの版に合わせて main に push し、外した判例の告示の issue を閉じる。
+# Hugging Face（ikeno-ada/zeiban）の zeiban-ref.sqlite も、この版のものに替える（ジョブ hf。環境 hf の secret HF_TOKEN）。
 # 公開のクリックが README の更新の承認を兼ねる（bulletins/ を bot が main にコミットしているのと同じ扱い）。
 on:
   release:
@@ -61,3 +62,32 @@ jobs:
         run: |
           gh issue create --title "参照データベース ${TAG}: 公開のあとの自動の処理が通らなかった" \
             --body "README の取得の行の書き換えか issue の整理が通らなかった。README の書き方が変わって、書き換える場所の数が合わなくなった場合は、人が README を直す: ${RUN_URL}"
+
+  hf:
+    if: contains(github.event.release.tag_name, '-ref-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: hf
+    permissions:
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: 公開した版の参照データベース
+        run: |
+          mkdir pub && cd pub
+          gh release download "$TAG" -p zeiban-ref.sqlite -p NOTICE.ref-pack.txt -p SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+      - name: Hugging Face の参照データベースを替える
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          python -m pip install huggingface_hub
+          python hts/hf_upload.py ref "$TAG" pub
