@@ -97,7 +97,7 @@ assets, contain the following third-party material.
   coefficients.
 
 From v0.8.0, the EU tariff pack (tariff-eu.json and tariff-eu.bin, distributed
-as release assets and in the zeiban-tariff-eu packages) and the archived EU
+as release assets, on Hugging Face and in the zeiban-tariff-eu packages) and the archived EU
 tables under releases/eu/ contain data from the UK Trade Tariff for Northern
 Ireland (the EU Combined Nomenclature and TARIC as applied in Northern
 Ireland), published by HM Revenue & Customs through the Trade Tariff API
