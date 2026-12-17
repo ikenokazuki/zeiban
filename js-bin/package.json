@@ -1,5 +1,5 @@
 {
-  "name": "zeiban-bin-PLATFORM-ARCH",
+  "name": "NAME",
   "version": "0.0.0",
   "description": "Native executable of zeiban for PLATFORM-ARCH (the zeiban npm package uses it when present)",
   "os": ["PLATFORM"],

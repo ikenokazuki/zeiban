@@ -2,7 +2,8 @@
 #   python hts/npm_pkgs.py <wheel のフォルダ> <リリースのファイルのフォルダ> <出す先>
 # 版は js/package.json の version（optionalDependencies の版も同じでないと止まる）。組むものは 3 種類で、npm pack で .tgz にする:
 #   zeiban:                  包み（js/）・コア（zeiban.json・zeiban.bin）・zeiban.wasm
-#   zeiban-bin-<os>-<cpu>:   wheel から取り出した実行ファイル（wheel のフォルダにある OS・CPU の分だけ）
+#   zeiban-bin-<os>-<cpu>:   wheel から取り出した実行ファイル（wheel のフォルダにある OS・CPU の分だけ）。Windows は zeiban-bin-windows-x64
+#                            （npm の os は win32 のまま。名前の win32 は npm のスパム検知に断られた）
 #   zeiban-tariff-<国>:      国の小包（リリースのファイルのフォルダにある tariff-<国>.json・.bin の分だけ）
 import json
 import shutil
@@ -21,11 +22,16 @@ WHEELS = {  # npm の OS-CPU → wheel の名前の終わり（musllinux は入�
 }
 
 
+def bin_name(t):
+    """npm の OS-CPU（WHEELS の鍵）→ 実行ファイルのパッケージの名前。"""
+    return 'zeiban-bin-' + t.replace('win32-', 'windows-')
+
+
 def main(wheels, rel, out):
     pkg = json.loads((R / 'js/package.json').read_text(encoding='utf-8'))
     v = pkg['version']
-    if set(pkg['optionalDependencies']) != {f'zeiban-bin-{t}' for t in WHEELS} or set(pkg['optionalDependencies'].values()) != {v}:
-        raise SystemExit(f'js/package.json の optionalDependencies が、zeiban-bin-<{"|".join(WHEELS)}> の {v} になっていない')
+    if set(pkg['optionalDependencies']) != {bin_name(t) for t in WHEELS} or set(pkg['optionalDependencies'].values()) != {v}:
+        raise SystemExit(f'js/package.json の optionalDependencies が、{sorted(bin_name(t) for t in WHEELS)} の {v} になっていない')
     out.mkdir(parents=True, exist_ok=True)
     src = out / 'src'
     shutil.rmtree(src, ignore_errors=True)
@@ -44,16 +50,16 @@ def main(wheels, rel, out):
             raise SystemExit(f'{t} の wheel が 2 つ以上: {[w.name for w in whl]}')
         os_, cpu = t.split('-')
         exe = 'zeiban.exe' if os_ == 'win32' else 'zeiban'
-        d = src / f'zeiban-bin-{t}'
+        d = src / bin_name(t)
         d.mkdir(parents=True)
         with zipfile.ZipFile(whl[0]) as z:
             (name,) = [n for n in z.namelist() if n.endswith(f'.data/scripts/{exe}')]
             (d / exe).write_bytes(z.read(name))
         (d / exe).chmod(0o755)
-        p = json.loads(tpl.replace('PLATFORM', os_).replace('ARCH', cpu))
+        p = json.loads(tpl.replace('NAME', bin_name(t)).replace('PLATFORM', os_).replace('ARCH', cpu))
         p['version'] = v
         (d / 'package.json').write_text(json.dumps(p, indent=2) + '\n', encoding='utf-8')
-        (d / 'README.md').write_text(readme.replace('PLATFORM', os_).replace('ARCH', cpu), encoding='utf-8')
+        (d / 'README.md').write_text(readme.replace('NAME', bin_name(t)).replace('PLATFORM', os_).replace('ARCH', cpu), encoding='utf-8')
         shutil.copy(R / 'LICENSE', d)
         pack(d)
     # 国の小包

@@ -1,6 +1,6 @@
 {
   "name": "zeiban",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "Small CPU-only model that predicts HS codes from a product text: 6 digits from the core, 8 and 10 digits from tariff packs (native executable, WebAssembly fallback, model included)",
   "type": "module",
   "main": "zeiban.mjs",
@@ -41,10 +41,10 @@
     "node": ">=18"
   },
   "optionalDependencies": {
-    "zeiban-bin-linux-x64": "0.8.0",
-    "zeiban-bin-linux-arm64": "0.8.0",
-    "zeiban-bin-darwin-x64": "0.8.0",
-    "zeiban-bin-darwin-arm64": "0.8.0",
-    "zeiban-bin-win32-x64": "0.8.0"
+    "zeiban-bin-linux-x64": "0.8.1",
+    "zeiban-bin-linux-arm64": "0.8.1",
+    "zeiban-bin-darwin-x64": "0.8.1",
+    "zeiban-bin-darwin-arm64": "0.8.1",
+    "zeiban-bin-windows-x64": "0.8.1"
   }
 }

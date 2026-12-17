@@ -290,7 +290,7 @@ jobs:
         shell: bash
         run: |
           V=$(node -p "require('./js/package.json').version")
-          P=$(node -p "process.platform + '-' + process.arch")
+          P=$(node -p "(process.platform === 'win32' ? 'windows' : process.platform) + '-' + process.arch")
           mkdir app && cd app && npm init -y > /dev/null
           # 登録先に繋がない: ほかの OS・CPU の zeiban-bin-* は取れずに飛ばされ、この機械の分は手元の .tgz から入る
           npm install --registry http://127.0.0.1:9 --fetch-retries=0 "../npm-dist/zeiban-$V.tgz" "../npm-dist/zeiban-bin-$P-$V.tgz" "../npm-dist/zeiban-tariff-us-$V.tgz" "../npm-dist/zeiban-tariff-eu-$V.tgz"

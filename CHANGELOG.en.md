@@ -10,6 +10,7 @@ This file is a shorter English version of the Japanese [CHANGELOG.md](CHANGELOG.
 
 | Version | Date | Main change | Bundle (`zeiban.bin`) |
 |---|---|---|---|
+| [npm 0.8.1](#npm-081) | 2026-12-18 | npm only: the Windows executable package is now `zeiban-bin-windows-x64` | Same as v0.8.0 |
 | [v0.8.0](#v080) | 2026-12-17 | Split into a core (up to 6 digits) and tariff packs (8 and 10 digits); EU CN/TARIC pack; 8-digit question; for Japanese input the core decides the 6 digits. English US answers unchanged | core `75.0 MB` + US `6.3 MB`, EU `5.8 MB` |
 | [v0.7.0](#v070) | 2026-12-15 | Japanese names up to 6 digits (as in Japan's Customs Tariff Act) in the response; weekly refetch of Japan's table. Answers and confidence unchanged | `81.2 MB` (section `label_ja` added; `2026HTSRev24`) |
 | [v0.6.2](#v062) | 2026-12-08 | The pip package, the npm package with the bundle inside, dedicated ARM64 kernels (NEON, about 3 times as fast). Answers and confidence unchanged | `80.2 MB` (same file as v0.6.1) |
@@ -29,6 +30,13 @@ Earlier bundles (`v0.1.0`–`v0.7.0`) remain in the releases. The `v0.8.0` binar
 - The response field `reader` is present (`"ja"`) only when a `v0.2.x` bundle answers with its Japanese second reader. Bundles from `v0.3.0` on never emit it.
 - The Python implementation (`py/zeiban.py`) also loads `v0.3.0` bundles (`8/8` agreement with the native binary) and `v0.2.x` bundles (`Zeiban('bundle', 'zeiban-encoder')`).
 - On Hugging Face, earlier versions are at revisions `v0.6.2`, `v0.6.1`, `v0.6.0`, `v0.5.1`, `v0.5.0`, `v0.4.0`, and `v0.2.1` (`v0.3.0` is on GitHub Releases only).
+
+## npm 0.8.1
+
+2026-12-18. A version of the npm `zeiban` only (PyPI, the GitHub release and the bundle stay at v0.8.0).
+
+- **The Windows executable package is now `zeiban-bin-windows-x64`.** npm refused to publish `zeiban-bin-win32-x64` ("Package name triggered spam detection"), so the npm `zeiban` 0.8.0 runs WebAssembly on Windows. From 0.8.1, Windows uses the native executable too (the OS given to npm is still `win32`).
+- The executable, WebAssembly and core are the same as v0.8.0. The executable packages (5) are 0.8.1 as well, to match `zeiban`. The packs (`zeiban-tariff-us`, `zeiban-tariff-eu`) 0.8.0 still work.
 
 ## v0.8.0
 

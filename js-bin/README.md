@@ -1,4 +1,4 @@
-# zeiban-bin-PLATFORM-ARCH
+# NAME
 
 The native executable of [zeiban](https://github.com/ikenokazuki/zeiban) for PLATFORM-ARCH.
 

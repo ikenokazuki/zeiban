@@ -116,7 +116,7 @@ for (const f of ['zeiban.mjs', 'zeiban-native.mjs', 'package.json']) fs.cpSync(p
 put(WASM, path.join(nm, 'zeiban', 'zeiban.wasm'));
 put(path.join(core, 'zeiban.bin'), path.join(nm, 'zeiban', 'zeiban.bin'));
 put(path.join(core, 'zeiban.json'), path.join(nm, 'zeiban', 'zeiban.json'));
-const binPkg = path.join(nm, `zeiban-bin-${process.platform}-${process.arch}`);
+const binPkg = path.join(nm, `zeiban-bin-${process.platform === 'win32' ? 'windows' : process.platform}-${process.arch}`);
 put(BIN, path.join(binPkg, process.platform === 'win32' ? 'zeiban.exe' : 'zeiban'));
 fs.writeFileSync(path.join(binPkg, 'package.json'), JSON.stringify({ name: path.basename(binPkg), version: '0.0.0' }));
 const packPkg = path.join(nm, `zeiban-tariff-${names[0]}`);

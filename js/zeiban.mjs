@@ -69,7 +69,9 @@ export async function findBin() {
   const { existsSync } = await import('node:fs');
   const { spawnSync } = await import('node:child_process');
   const exe = process.platform === 'win32' ? 'zeiban.exe' : 'zeiban';
-  const bin = process.env.ZEIBAN_BIN || (await nodeModules()).map((nm) => path.join(nm, `zeiban-bin-${process.platform}-${process.arch}`, exe)).find((f) => existsSync(f));
+  // Windows の包みは zeiban-bin-windows-x64（zeiban-bin-win32-x64 は npm のスパム検知に名前で断られた）
+  const os = process.platform === 'win32' ? 'windows' : process.platform;
+  const bin = process.env.ZEIBAN_BIN || (await nodeModules()).map((nm) => path.join(nm, `zeiban-bin-${os}-${process.arch}`, exe)).find((f) => existsSync(f));
   if (!bin) return null;
   // 引数なしで起こすと使い方を出してすぐ終わる。起動そのものの失敗（無い・形式が違う・権限）だけを見る
   return spawnSync(bin, [], { stdio: 'ignore', timeout: 10000 }).error ? null : bin;
