@@ -185,7 +185,8 @@ def pack_leaves(d, tariff):
 
 def check_pack(a):
     """split.py rebuild で作った改訂の小包の確かめ。もとのリリース（コアと小包）と比べる。上の 1〜5 に加えて:
-    コアのファイルがもとのリリースと同じ・6 桁の答えと確度が、もとの小包の答えと 1 文字も違わない（6 桁はコアが決める）。"""
+    コアのファイルがもとのリリースと同じ・目録が decode: hs6 の小包（6 桁はコアが決める。EU）では、6 桁の答えと確度が、もとの小包の答えと 1 文字も違わない。
+    decode の無い小包（米国。6 桁も葉の点で決める）は、版の葉の増減で 6 桁も動きうるので、この確かめはしない（1 位が保たれた割合は見る）。"""
     t = a.tariff
     cman0, man0, leaves0 = pack_leaves(a.base, t)
     cman, man, leaves = pack_leaves(a.new, t)
@@ -211,9 +212,10 @@ def check_pack(a):
     n_new, w_new = ask(native, a.new, reqs), ask(wasm, a.new, reqs)
     bad += [f'実行ファイル {x}' for x in sane(n_new, release, tree)] + [f'WASM {x}' for x in sane(w_new, release, tree)]
     keep = diff = agree = None
+    hs6 = man.get('decode') == 'hs6'
     if not bad:
         n_base = ask(native, a.base, reqs)
-        six = sum(x.get('sixDigit') != y.get('sixDigit') or x.get('sixDigitConfidence') != y.get('sixDigitConfidence') for x, y in zip(n_base, n_new))
+        six = sum(x.get('sixDigit') != y.get('sixDigit') or x.get('sixDigitConfidence') != y.get('sixDigitConfidence') for x, y in zip(n_base, n_new)) if hs6 else 0
         bad += [f'6 桁の答えか確度が、もとの小包と違う品: {six}'] if six else []
         keep, diff, b = compare(n_base, n_new, leaves == leaves0)
         agree = sum(x['codes'][0] == y['codes'][0] for x, y in zip(n_new, w_new)) / len(n_new)
@@ -226,7 +228,7 @@ def check_pack(a):
           f"**確かめ: {'通らなかった' if bad else '通った'}**", '',
           f"- 葉の数: {len(leaves0)} → {len(leaves)}（増えた {up.get('born_leaves', '—')}・消えた {up.get('gone_leaves', '—')}。公式の文から作ったベクトルの節 {up.get('zeroshot_nodes', '—')}・そのまま写した節 {up.get('copied_nodes', '—')}）",
           f"- コアの BMX の文書 {pk.get('docs_mapped', '—')} 件を、この小包の葉 {pk.get('leaves_with_docs', '—')} 個に付けた",
-          f"- 合成の品 {len(FIXTURES)} 件: 6 桁の答えと確度はもとの小包と同じ・実行ファイルと WASM の 1 位の一致 {fmt(agree, '.0%')}・もとの小包から 1 位が保たれた割合 {fmt(keep, '.0%')}・番号の並びが同じ品での点の差の最大 {fmt(diff, '.2e')}",
+          f"- 合成の品 {len(FIXTURES)} 件: {'6 桁の答えと確度はもとの小包と同じ・' if hs6 else ''}実行ファイルと WASM の 1 位の一致 {fmt(agree, '.0%')}・もとの小包から 1 位が保たれた割合 {fmt(keep, '.0%')}・番号の並びが同じ品での点の差の最大 {fmt(diff, '.2e')}",
           f"- コアはもとのリリースのまま（`zeiban.bin` sha256 `{cman['sha256']}`）",
           f"- `tariff-{t}.bin` {man['bytes']} B・sha256 `{man['sha256']}`", f"- `tariff-{t}.json` sha256 `{sha(a.new / f'tariff-{t}.json')}`"]
     md += ['', '## 通らなかった理由', ''] + [f'- {x}' for x in bad] if bad else []

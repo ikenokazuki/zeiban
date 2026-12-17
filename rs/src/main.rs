@@ -7,6 +7,7 @@
 //     目録の "decode": "hs6": 6 桁を 2・4・6 桁の段だけで決める。8・10 桁の段の点の和は、同じ 6 桁の葉の中だけで正規化する
 //       （葉の点 = 2・4・6 桁の対数確率の和 + log p(葉 | 6 桁)。6 桁ごとの確率の和は 2・4・6 桁の点だけで決まる）。
 //       1 位は、6 桁ごとの確率の和が最大の 6 桁の中で点が最大の葉。2 位以下は葉の点の順。
+//       コアの 6 桁の確度（目録の calib6）は、この読み方の木だけに使う。decode の無い木（米国の小包）は、6 桁も確度も前の 1 つの一式と同じ。
 // 使い方: zeiban <一式のフォルダ> [k | debug | bench | ids]
 //   標準入力に 1 行 1 件の JSON。2 通り:
 //     {"name": 品名, "material": 素材, "categories": 分類（文か、文の並び）, "description": 説明}（name のほかは無くてよい）
@@ -1172,7 +1173,7 @@ impl Model {
     // wide は、質問を作る広い候補（top を頭に含む、点の高い順の QN 葉）。leaf は、葉の点の全部
     // confirm は、自信のある段も飛ばさずに、上の段から順に聞く（呼び手が入力に "confirm": true を足したとき）
     // cpool は、確度の式の m2 を数える広い候補（calib2 の pool 件。calib2 の無い一式・prefix つきの呼び直しでは空）
-    // six は、コアの 6 桁の確度（最初の英語の応答で、コアに calib6 があるとき）。あれば 2・4・6 桁の段の確度はこれにし、8・10 桁の段は 6 桁の確度を超えないようにする
+    // six は、コアの 6 桁の確度（最初の英語の応答で、コアに calib6 があり、木が hs6 のとき）。あれば 2・4・6 桁の段の確度はこれにし、8・10 桁の段は 6 桁の確度を超えないようにする
     fn respond(&self, tr: &Tree, six: Option<[f64; 3]>, top: &[(f32, usize)], wide: &[(f32, usize)], cpool: &[(f32, usize)], leaf: &[f32], fixed: usize, skip: &[String], ja: bool, confirm: bool, guided: bool, attr_mode: AttrMode, asked_attrs: &[usize], o: &mut Value) {
         let Some(&(best, first)) = top.first() else { return };
         let w: Vec<f64> = top.iter().map(|x| ((x.0 as f64 - best as f64) / self.temp).exp()).collect();
@@ -1332,11 +1333,13 @@ impl Model {
                 }
 
                 // Stage 3: 6 桁が決まったあと（6 桁の質問を出さないとき）。候補は、決まった頭の桁（6 桁。8 桁を答えたあとは 8 桁）の下の葉の全部。
-                // その 6 桁の葉が shortlist を超えるなら、8 桁を先に聞く（8 桁の節が shortlist を超えるなら上位＋「どれでもない」）。そうでなければ葉を聞く（同じく上位＋「どれでもない」）
+                // その 6 桁の葉が shortlist を超え、8 桁の節が 2 つ以上あるなら、8 桁を先に聞く（8 桁の節が shortlist を超えるなら上位＋「どれでもない」）。そうでなければ葉を聞く（同じく上位＋「どれでもない」）
                 if !emitted && fixed < 5 {
                     let c1 = tr.code(first).as_bytes();
                     let under = |i: usize, d: usize| tr.leaves[i * 10..].starts_with(&c1[..d]);
-                    let ask8 = fixed < 4 && (0..tr.leaves.len() / 10).filter(|&i| under(i, 6)).count() > schema.shortlist;
+                    let six: Vec<usize> = (0..tr.leaves.len() / 10).filter(|&i| under(i, 6)).collect();
+                    // 8 桁の節が 1 つだけの 6 桁では、8 桁を聞いても選択肢が 1 つで質問が出ないので、葉を聞く
+                    let ask8 = fixed < 4 && six.len() > schema.shortlist && six.iter().any(|&i| tr.leaf_path[i * 5 + 3] != tr.leaf_path[six[0] * 5 + 3]);
                     let cands = pick(leaf, usize::MAX, |i| under(i, if fixed >= 4 { 8 } else { 6 }));
                     let cw: Vec<f64> = cands.iter().map(|x| ((x.0 as f64 - best as f64) / self.temp).exp()).collect();
                     let csum: f64 = cw.iter().sum();
@@ -1564,7 +1567,8 @@ fn answer(m: &mut Model, line: &str, k: usize, debug: bool) -> Result<String> {
         let wide = &top[..top.len().min(k.max(pool_size))]; // 質問は、広い候補から作る（件数は、calib2 の無い一式と同じ）
         let codes: Vec<&str> = head.iter().map(|&(_, i)| tr.code(i)).collect();
         let mut t = json!({ "codes": codes, "scores": head.iter().map(|x| x.0).collect::<Vec<_>>(), "htsRelease": tr.release });
-        m.respond(tr, c6, head, wide, &top[..top.len().min(cal)], &leaf, prefix.len() / 2, &skip, r.ja, v["confirm"].as_bool().unwrap_or(false), guided, attr_mode, &asked_attrs, &mut t);
+        // コアの 6 桁の確度は、6 桁をコアと同じ決め方（hs6）で選ぶ木だけに使う。葉の点で決める木（米国）は、前の一式と同じく木の係数のまま
+        m.respond(tr, c6.filter(|_| tr.hs6), head, wide, &top[..top.len().min(cal)], &leaf, prefix.len() / 2, &skip, r.ja, v["confirm"].as_bool().unwrap_or(false), guided, attr_mode, &asked_attrs, &mut t);
         if multi {
             outs.insert(tr.id.clone(), t);
         } else {
