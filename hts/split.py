@@ -115,7 +115,8 @@ def other_bias(pack: dict, n_fine: list[int], b8: float, b10: float) -> np.ndarr
 def pack_other(tree_dir: Path, core_dir: Path, us_dir: Path, us_tree: Path, new_tree: Path, tariff: str, like: Path | None = None, same_codes: bool = False) -> dict:
     """別の国の 1 つの一式から、コアに合わせた小包を作る。葉の道筋の 0〜2 列はコアの節の番号に付け替える（2・4・6 桁のコードで引く）。
     doc_leaf: コアの BMX の文書（コアのもとの一式の葉）ごとに、頭 6 桁が同じこの国の葉のうち、公式の文の語がいちばん重なる 1 つ（rev_update の b2 と同じ）。
-    like: 前の版の小包の目録。あれば、その Other の重み（nodeBias）と確度の係数（calib・calibPrefix・calib2）を引き継ぐ（改訂のたびに当てはめ直さない）。
+    like: 前の版の小包の目録。あれば、その読み方（decode）・Other の重み（nodeBias）・確度の係数（calib・calibPrefix・calib2）を引き継ぐ（改訂のたびに当てはめ直さない）。
+      読み方は国の小包のもの: もとの一式（join で戻したコアの国の一式）の decode は使わない。
     same_codes: コアを作ったときの国の改訂（番号の意味が同じ）。番号が新しい木にもある文書は、その葉に付ける（語の重なりで選ぶのは、消えた葉の分だけ）。
       全部の文書がそのままの葉に付くなら doc_leaf を置かない（split で作った小包と同じ形。join で組み直せる）。"""
     man, sec = load(tree_dir)
@@ -152,7 +153,7 @@ def pack_other(tree_dir: Path, core_dir: Path, us_dir: Path, us_tree: Path, new_
         pack['doc_leaf'] = doc_leaf
     if like:
         prev = json.loads(Path(like).read_text(encoding='utf-8'))
-        man = {**man, **{k: prev[k] for k in ('nodeBias', 'calib', 'calibPrefix', 'calib2') if k in prev}}
+        man = {**{k: v for k, v in man.items() if k != 'decode'}, **{k: prev[k] for k in ('decode', 'nodeBias', 'calib', 'calibPrefix', 'calib2') if k in prev}}
         if prev.get('nodeBias'):
             pack.pop('node.bias', None)
             b = other_bias(pack, nn[3:], prev['nodeBias']['other8'], prev['nodeBias']['other10'])
