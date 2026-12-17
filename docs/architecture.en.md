@@ -93,7 +93,8 @@ A single bundle from v0.7.x (a `zeiban.bin` whose manifest has no `treeId`) stil
 
 With `"questionMode": "guided"` (the default), up to three steps ask about the level in doubt: an attribute (such as material), then the 6 digits (up to 5 options, with `diffLabel` and `noneOfThese`), then the 8 and 10 digits once the 6 digits are settled.
 
-- Once the 6 digits are settled, if that subheading has more than 5 leaves and at least two 8-digit nodes, **the 8 digits are asked first**, then the 10 digits; otherwise the 10 digits are asked directly. v0.7.0 always asked the 10 digits directly (the answer fields are the same; only the questions differ).
+- The US pack (and earlier one-file bundles) asks the 10 digits directly once the 6 digits are settled, as in v0.7.0.
+- The EU pack (a tree decoded by 6 digits) asks **the 8 digits first** when the subheading has more than 5 leaves and at least two 8-digit nodes, then the 10 digits. The candidates are all leaves under the settled leading digits, with "none of these" when they do not fit. This form was tried for the US too, but within 3 questions it lowered 10-digit accuracy (0.720 → 0.681 on development items).
 - To answer, call again with the chosen option's `prefix` (or the `skip` of `noneOfThese`). The executable keeps no state between calls.
 - `"questionMode": "prefix"` (questions by digit level) still works.
 
@@ -105,9 +106,9 @@ With `"questionMode": "guided"` (the default), up to three steps ask about the l
 
 ## Why the 6 digits are decided differently per tariff
 
-- **The US keeps the v0.7.0 answers.** With the core calibration alone, the share of English product names that get a 6-digit confidence of 0.9 or more fell to about half of v0.7.0 (measured on development items). The core's 6-digit features leave out the 8- and 10-digit levels, which v0.7.0 drew on. So the US pack decides the 6 digits and their confidence the v0.7.0 way. On the development rows (4,365 rows: 1,791 in English and 2,574 in Japanese) and on follow-up calls, the US responses match the v0.7.0 release character for character, except for the question fields.
+- **The US keeps the v0.7.0 answers.** With the core calibration alone, the share of English product names that get a 6-digit confidence of 0.9 or more fell to about half of v0.7.0 (measured on development items). The core's 6-digit features leave out the 8- and 10-digit levels, which v0.7.0 drew on. So the US pack decides the 6 digits and their confidence the v0.7.0 way. On the English development rows (1,791) and on follow-up calls, the US responses match the v0.7.0 release character for character, questions included. Japanese input is the exception: there the core decides the 6 digits (see below).
 - **The EU leaves the 6 digits to the core.** The EU 8- and 10-digit nodes are not trained; summing leaf scores would let those untrained levels sway the choice of 6 digits. So the 6 digits come from the trained 2-, 4- and 6-digit levels only.
-- **Trade-offs**: for the same input, the US and the EU (and the no-pack answer) can give different 6 digits; on the development rows they differed for about 12% of items.
+- **Trade-offs**: for the same input, the US and the EU (and the no-pack answer) can give different 6 digits; on the English development rows they differed for `13.3%` (238 of 1,791) (for Japanese input every country uses the core's 6 digits, so they agree).
 - **Where each way does better** (6-digit top-1 on development items):
 
   | | Core (no pack, EU) | v0.7.0 way (US) |
@@ -166,9 +167,9 @@ Nothing was retrained: the EU schedule sits on top of the model trained on the U
 |---|---|---|
 | Files | one `zeiban.bin` (81.2 MB, US only) | core 75.0 MB + tariff packs (US 6.3 MB, EU 5.8 MB) |
 | Tariffs | US | US and EU (chosen per request with `tariff`; a list gives both) |
-| US answers | — | English: identical to v0.7.0 (except the question fields); Japanese input: the core decides the 6 digits |
+| US answers | — | English: identical to v0.7.0 (questions included); Japanese input: the core decides the 6 digits |
 | Plain `pip install zeiban` | US 10 digits | 6 digits (`zeiban[us]` for US 10 digits) |
-| Questions after the 6 digits are settled | 10 digits | 8 digits first when there are at least two 8-digit nodes |
+| Questions after the 6 digits are settled | 10 digits | Same for the US; for the EU, 8 digits first when there are at least two 8-digit nodes |
 | Rebuild on a revision | the whole bundle | that tariff's pack only |
 
 ## Where things are
