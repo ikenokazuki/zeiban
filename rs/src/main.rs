@@ -1339,9 +1339,33 @@ impl Model {
                     }
                 }
 
-                // Stage 3: 6 桁が決まったあと（6 桁の質問を出さないとき）。候補は、決まった頭の桁（6 桁。8 桁を答えたあとは 8 桁）の下の葉の全部。
+                // Stage 3（6 桁で決める読み方でない木。米国の小包・前の 1 つの一式）: v0.7.0 と同じ質問（上位 5 葉・どれでもないは無し）。8 桁を先に聞く形は、3 問までだと 10 桁の当たりが下がった（計画 143）
+                if !emitted && fixed < 5 && !tr.hs6 {
+                    let leaves5 = &pool[..pool.len().min(schema.shortlist)];
+                    if leaves5.len() > 1 {
+                        let seqs: Vec<Vec<&str>> = leaves5.iter().map(|&(_, lf)| (0..5).map(|t| self.label(tr, lf, t)).filter(|s| !s.is_empty()).collect()).collect();
+                        let diffs = diff_labels(&seqs);
+                        let options: Vec<Value> = leaves5
+                            .iter()
+                            .zip(&pw)
+                            .zip(&diffs)
+                            .map(|((&(_, lf), &q), diff)| json!({ "prefix": tr.code(lf), "label": self.label(tr, lf, 4), "diffLabel": diff, "code": tr.code(lf), "probabilityMass": q, "dutyRate": tr.duty_rate(lf) }))
+                            .collect();
+                        let c = conf.map_or(pw[0], |v| v[4]);
+                        qs.push(json!({
+                            "kind": "leaf10",
+                            "digits": 10,
+                            "prompt": "Which specific 10-digit item description matches?",
+                            "promptJa": "最も近い詳細な品目（10桁）はどれですか？",
+                            "ask": c < self.tau,
+                            "confidence": c,
+                            "options": options
+                        }));
+                    }
+                }
+                // Stage 3（hs6 の木。EU）: 6 桁が決まったあと（6 桁の質問を出さないとき）。候補は、決まった頭の桁（6 桁。8 桁を答えたあとは 8 桁）の下の葉の全部。
                 // その 6 桁の葉が shortlist を超え、8 桁の節が 2 つ以上あるなら、8 桁を先に聞く（8 桁の節が shortlist を超えるなら上位＋「どれでもない」）。そうでなければ葉を聞く（同じく上位＋「どれでもない」）
-                if !emitted && fixed < 5 {
+                if !emitted && fixed < 5 && tr.hs6 {
                     let c1 = tr.code(first).as_bytes();
                     let under = |i: usize, d: usize| tr.leaves[i * 10..].starts_with(&c1[..d]);
                     let six: Vec<usize> = (0..tr.leaves.len() / 10).filter(|&i| under(i, 6)).collect();
@@ -1376,7 +1400,8 @@ impl Model {
                         } else {
                             json!({ "kind": "leaf10", "digits": 10, "prompt": "Which specific 10-digit item description matches?", "promptJa": "最も近い詳細な品目（10桁）はどれですか？" })
                         };
-                        q["ask"] = json!(c < self.tau);
+                        // 8 桁の質問は、6 桁の質問と同じく 8 桁か 10 桁の確度が低いとき聞く（8 桁だけで決めると、10 桁が不確かでも止まる）
+                        q["ask"] = json!(if ask8 { conf.map_or(c < self.tau, |v| v[3] < self.tau || v[4] < self.tau) } else { c < self.tau });
                         q["confidence"] = json!(c);
                         q["options"] = json!(options);
                         // 選択肢のどれでもないとき用: この skip を付けて呼び直すと、いま出した分（と、前に外した分）を除いた次の候補が出る
