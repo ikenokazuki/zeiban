@@ -542,6 +542,8 @@ Measured on GitHub-hosted runners with the same 64 public inputs for every runti
 
 ## How it works
 
+How the files are split (a core up to 6 digits and one pack per tariff for the 8 and 10 digits), why the US and the EU decide the 6 digits differently, the runtimes and packages, and how revisions are rebuilt are described in [docs/architecture.en.md](docs/architecture.en.md). This section covers the reader and the scoring.
+
 ```
 product text (name, material, categories, description)
    │

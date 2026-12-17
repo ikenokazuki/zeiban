@@ -6,10 +6,11 @@
         r = z.classify({'name': 'Mens crew neck t-shirt', 'material': '100% cotton, knitted', 'tariff': 'us'})
         print(r['hsCode']['code'], r['sixDigitConfidence'], r['units'])
 
-The model data comes from the zeiban-bundle package, which is installed with this one: it decides the first
-6 digits (the HS subheading). The 8- and 10-digit codes of a country's tariff come from its pack, a package
+The model data comes from the zeiban-bundle package, which is installed with this one: on its own it answers
+up to 6 digits (the HS subheading). The 8- and 10-digit codes of a country's tariff come from its pack, a package
 you choose when installing (`pip install "zeiban[us]"`, `"zeiban[us,eu]"`). Without a pack the answer stops at
-6 digits. Packs are never downloaded unless you ask for it: `Zeiban(download=True)` (or ZEIBAN_DOWNLOAD=1)
+6 digits. With the US pack the 6 digits are decided as in zeiban 0.7 and can differ from the core's
+(docs/architecture.en.md in the repository). Packs are never downloaded unless you ask for it: `Zeiban(download=True)` (or ZEIBAN_DOWNLOAD=1)
 fetches a missing pack the first time a request names it, and `download_tariff()` fetches one up front.
 Pass a folder (`Zeiban('my-bundle')`) to use another bundle.
 

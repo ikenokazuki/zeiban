@@ -1,0 +1,184 @@
+# How zeiban is put together
+
+[日本語](architecture.md)
+
+This document describes the "core plus tariff packs" layout used from v0.8.0. There are two tariffs: the US (HTS) and the EU (CN and TARIC). The [last section](#differences-from-v07x) lists what changed from the single-bundle layout of v0.7.x. The reader model itself (the 24-layer encoder), its training and the data sources are covered in the README under [How it works](../README.en.md#how-it-works) and [Data](../README.en.md#data).
+
+## Overview
+
+```
+product text
+   │
+   ▼
+core (zeiban.bin, zeiban.json; 75.0 MB) ── shared by every tariff
+   reader (24 layers), tokenizers, lexical index (BMX),
+   vectors and names (English, Japanese) of the 2-, 4- and 6-digit nodes,
+   6-digit calibration (calib6)
+   │
+   ├─ no pack ─────────────→ answer up to 6 digits (HS subheading)
+   ├─ tariff-us (6.3 MB) ──→ 10-digit US HTS code
+   └─ tariff-eu (5.8 MB) ──→ 8-digit EU CN and 10-digit TARIC code
+```
+
+- The first 6 digits of a tariff schedule are the international HS, so the core holds them once. The 8- and 10-digit levels differ by country and live in one pack per tariff.
+- All of the computation is one Rust source file (`rs/src/main.rs`), built as a native executable and as WebAssembly. The pip and npm packages wrap these.
+- The input is text only. The base model, `google/embeddinggemma-2`, also reads images and audio (a 16-layer vision encoder and a 12-layer audio encoder), but zeiban retrains and uses only its 24 text layers; the vision and audio parts are not in the bundle.
+- A request picks the tariff with `"tariff"`. US answers are kept identical to v0.7.0 (see [Why the 6 digits are decided differently](#why-the-6-digits-are-decided-differently-per-tariff)).
+
+## Files
+
+### Core (`zeiban.bin`, `zeiban.json`)
+
+| Content | Sections | Approx. size |
+|---|---|---|
+| Reader (24 layers, mixed 2/4-bit; token embeddings; query projections) | `g.*` | 56 MB |
+| Tokenizers (the reader's BPE, the lexical pieces, NFKC tables) | `g.tok.*`, `tok.*`, `nfkc.*` | 4 MB |
+| Vectors of the 2-, 4- and 6-digit nodes (4-bit; 96, 1,228 and 5,612 nodes) | `node4`, `node4.n` | 0.9 MB |
+| Names of the 2-, 4- and 6-digit nodes (English, Japanese) | `label`, `label_ja` | 1.5 MB |
+| Lexical index (BMX; its documents are the 19,926 leaves of the US tree the model was trained on) | `bmx.*` | 12 MB |
+| 2/4/6-digit path of each document; 6-digit codes | `doc_path`, `code6` | 0.2 MB |
+
+Besides the section table, the manifest (`zeiban.json`) has:
+
+- `treeId`: a fingerprint of the core's tree (sha256 of the 6-digit node codes and each document's path). A pack is loaded only when its `coreTreeId` equals this, so a pack built for another core is refused at load time.
+- `calib6`: the 6-digit calibration (see [Confidence](#confidence)).
+- `tariffs`: for each pack, the release and the sha256 of its manifest, checked when a pack is downloaded. Written at release time by `hts/split.py pin`.
+
+### Tariff packs (`tariff-<name>.json`, `tariff-<name>.bin`)
+
+| Content | Section or manifest field |
+|---|---|
+| Vectors of the 8- and 10-digit nodes (4-bit) | `node4`, `node4.n` |
+| Names of the 8- and 10-digit nodes | `label` |
+| Leaves (10-digit codes) and each leaf's 5-level path (the 2/4/6-digit entries are core node numbers) | `leaves`, `leaf_path` |
+| Duty rates and units of quantity (where the schedule has them) | `duty`, `leaf_duty`, `units`, `leaf_units` |
+| Attribute table (for attribute questions) | `leaf_attr`, manifest `attrSchema` |
+| Calibration (the 8- and 10-digit levels; for the US also the 6 digits) | manifest `calib`, `calib2`, `calibPrefix` |
+| Decoding mode (EU only) | manifest `decode`: `"hs6"` |
+| Prior weight of "Other" nodes (EU only) | section `node.bias`, manifest `nodeBias` |
+| Mapping from index documents to this tariff's leaves (EU only) | `doc_leaf` |
+| Schedule version | manifest `htsRelease` (returned as `htsRelease`) |
+
+| | US `tariff-us` | EU `tariff-eu` |
+|---|---|---|
+| Source | USITC Harmonized Tariff Schedule | HMRC Trade Tariff API, Northern Ireland edition (the EU CN and TARIC as applied in Northern Ireland; Open Government Licence v3.0) |
+| Version (current bundle) | `2026HTSRev24` | `XI-20261216` (date fetched) |
+| 8-digit nodes, 10-digit leaves | 11,414; 19,926 | 9,791; 16,702 |
+| Size | 6.3 MB | 5.8 MB |
+| How the 6 digits are chosen | leaf scores (no `decode`; same as v0.7.0) | 2-, 4- and 6-digit levels only (`decode: hs6`) |
+| 8- and 10-digit node vectors | trained | not trained (see [The EU 8- and 10-digit levels](#the-eu-8--and-10-digit-levels)) |
+| Duty rates, units | yes | no (`dutyRate` fields are empty strings, `units` is an empty list) |
+
+A single bundle from v0.7.x (a `zeiban.bin` whose manifest has no `treeId`) still loads as before; no packs are looked for then.
+
+## From text to answer
+
+1. **Build the text.** The input fields become `title: name | material: material | category: categories | description: description`.
+2. **Lexical match (core).** After NFKC and lower-casing, the text is split into terms and the BMX index returns the top 64 documents with scores. The documents are US leaves, so for the US they score leaves directly; for the EU, `doc_leaf` maps them onto EU leaves.
+3. **Semantic path (core).** The text is split into at most 256 BPE tokens, read by the 24-layer reader and turned into five query vectors, one per level (2, 4, 6, 8 and 10 digits).
+4. **Level scores.** `s_t = scale_t × cos(q_t, e_t) + λ_t × BMX_t`. The 2/4/6-digit nodes `e_t` come from the core, the 8/10-digit nodes from the pack. For the EU, the prior weight (`node.bias`) is added to the 8- and 10-digit "Other" nodes.
+5. **Pick the answer.** Each level's scores go through a log softmax and are summed along each leaf's path.
+   - **No pack**: the 6-digit candidates are ranked by the sum of the 2/4/6-digit levels; the answer has 6 digits.
+   - **US** (no `decode`): the leaf with the highest 5-level sum is first, and `sixDigit` is its first 6 digits. This is the v0.7.0 computation.
+   - **EU** (`decode: hs6`): the 6 digits are chosen from the 2/4/6-digit levels alone, giving the same 6 digits as the no-pack answer. The 8/10-digit sums are normalized among the leaves of the same 6-digit code, and the best leaf within the chosen 6 digits is first.
+6. **Add confidence, questions and duty rates**, and respond.
+
+### Confidence
+
+- **Core calibration (`calib6`)**: from the top 6-digit candidates, a logistic regression per level (2, 4, 6 digits) gives the probability that the first answer is right up to that level. Its features are the share of probability held by candidates in the same node as the first answer, among the top 5 and the top 50, plus the first answer's score. It is used for no-pack answers and for EU answers (on the first call). EU confidence at 8 and 10 digits comes from the pack's calibration and is capped at the 6-digit confidence.
+- **US**: the pack's calibration (`calib`, `calib2`, `calibPrefix`) gives both the 6- and 10-digit confidence, as in v0.7.0.
+- On a follow-up call with `prefix`, the levels already answered have confidence 1.
+
+### Questions
+
+With `"questionMode": "guided"` (the default), up to three steps ask about the level in doubt: an attribute (such as material), then the 6 digits (up to 5 options, with `diffLabel` and `noneOfThese`), then the 8 and 10 digits once the 6 digits are settled.
+
+- Once the 6 digits are settled, if that subheading has more than 5 leaves and at least two 8-digit nodes, **the 8 digits are asked first**, then the 10 digits; otherwise the 10 digits are asked directly. v0.7.0 always asked the 10 digits directly (the answer fields are the same; only the questions differ).
+- To answer, call again with the chosen option's `prefix` (or the `skip` of `noneOfThese`). The executable keeps no state between calls.
+- `"questionMode": "prefix"` (questions by digit level) still works.
+
+### Response shape
+
+- One tariff named (or only one pack installed): the v0.7.0 fields plus `tariff`, the tariff's name.
+- Several tariffs named (`"tariff": ["us", "eu"]`): `tariffs` holds one answer per tariff, and the top-level `sixDigit` and `sixDigitConfidence` are the core's answer. **The `sixDigit` inside the US answer can differ from it**, because the US decides its 6 digits from leaf scores.
+- No `tariff` in the request: the one installed pack if there is exactly one, 6 digits if there is none, and an error asking to pick one if there are several.
+
+## Why the 6 digits are decided differently per tariff
+
+- **The US keeps the v0.7.0 answers.** With the core calibration alone, the share of English product names that get a 6-digit confidence of 0.9 or more fell to about half of v0.7.0 (measured on development items). The core's 6-digit features leave out the 8- and 10-digit levels, which v0.7.0 drew on. So the US pack decides the 6 digits and their confidence the v0.7.0 way. On the development rows (4,365 rows: 1,791 in English and 2,574 in Japanese) and on follow-up calls, the US responses match the v0.7.0 release character for character, except for the question fields.
+- **The EU leaves the 6 digits to the core.** The EU 8- and 10-digit nodes are not trained; summing leaf scores would let those untrained levels sway the choice of 6 digits. So the 6 digits come from the trained 2-, 4- and 6-digit levels only.
+- **Trade-offs**: for the same input, the US and the EU (and the no-pack answer) can give different 6 digits; on the development rows they differed for about 12% of items.
+- **Where each way does better** (6-digit top-1 on development items):
+
+  | | Core (no pack, EU) | v0.7.0 way (US) |
+  |---|---|---|
+  | English e-commerce titles (344 items) | 0.590 | 0.599 |
+  | US rulings (1,447 rows) | 0.602 | 0.609 |
+  | Japanese customs items, in Japanese (858 items × 3 formats) | 0.796 | 0.756 |
+  | UK rulings (283 held-out) | 0.700 | 0.678 |
+
+  On English US items the v0.7.0 way is slightly better and gives more confidence of 0.9 or more; on Japanese text and UK rulings the core is better. Deciding the 6 digits the v0.7.0 way for every tariff was measured and not adopted, because it lowered Japanese and the EU 8 and 10 digits.
+
+## The EU 8- and 10-digit levels
+
+Nothing was retrained: the EU schedule sits on top of the model trained on the US one.
+
+1. **Fetch the schedule** (`hts/eu_tree.py`): chapter by chapter from the Northern Ireland edition of the Trade Tariff API (chapters 1 to 97; there is no chapter 77). Only rows with product-line suffix 80 carry a code; declarable rows become 10-digit leaves, the others become 8-, 6- or 4-digit nodes with the trailing zeros dropped. The first 8 digits of the leaves can be checked against the EU Publications Office's CN list (`check-cn`). The EU TARIC website and EBTI are not used: their robots.txt disallows automated access.
+2. **The 2/4/6-digit levels are the core's.** If an EU leaf's first 6 digits are not in the core, the pack cannot be built (a stop for a different HS edition).
+3. **8- and 10-digit node vectors**: nothing is inherited by code (the same number can mean different goods in the US and the EU). Each node gets the mean of the US nodes of the same level under the same 6 digits (`hts/rev_update.py --strategy parent --fresh-levels 8,10`). **So all EU nodes under one 6-digit code share one vector, and the semantic path cannot tell them apart.**
+4. **Ranking within a 6-digit code** comes from:
+   - Lexical match: each document of the core's index (a US leaf) is mapped to the EU leaf under the same 6 digits whose official text shares the most terms with it (`doc_leaf`, `--bmx-hs6 b2`). The 19,926 documents land on 7,113 of the 16,702 EU leaves; leaves with no document get no lexical score.
+   - Prior weight of "Other": `6.0` at 8 digits and `3.5` at 10 digits (`nodeBias`), so that without evidence the answer leans to the residual line.
+   - Questions about the 8 and 10 digits. **Treat the first EU 8- and 10-digit answer as something to confirm with the questions.**
+5. **Calibration** of the 8- and 10-digit levels was refitted for the EU.
+
+## Runtimes and packages
+
+| Runtime | What it is | Where packs come from |
+|---|---|---|
+| Executable (`zeiban <folder>`) | built from `rs/src/main.rs`; AVX2 on x86-64, NEON on ARM64, plain Rust elsewhere | `tariff-<name>.json` in the core folder and in the folders of `ZEIBAN_TARIFFS` (a path list) |
+| WebAssembly (`zeiban.wasm`) | the same source, one thread | the caller passes packs with `zb_load_tariff`; `zb_classify` returns 2 when the requested pack is not loaded yet |
+| Python reference (`py/zeiban.py`) | torch and numpy, for cross-checking | single bundles only (`hts/split.py join` turns a core and its pack back into one) |
+
+| Package | Contents |
+|---|---|
+| pip `zeiban` | the executable and a thin wrapper; `zeiban-bundle` (the core) comes with it. **A plain `pip install zeiban` answers up to 6 digits** |
+| pip `zeiban[us]`, `zeiban[eu]`, `zeiban[us,eu]` | the extras add `zeiban-tariff-us` and `zeiban-tariff-eu`; their files go into the `zeiban_tariffs` folder, where the wrapper looks |
+| npm `zeiban` | the wrapper, the core and `zeiban.wasm`; uses the native executable for the OS and CPU (`zeiban-bin-<os>-<cpu>`, an optional dependency) when present, WebAssembly otherwise |
+| npm `zeiban-tariff-us`, `zeiban-tariff-eu` | the tariff packs; install next to `zeiban` (`npm install zeiban zeiban-tariff-eu`) |
+
+- **Packs are downloaded only when asked.** Python: `Zeiban(download=True)` (or `ZEIBAN_DOWNLOAD=1`) or `download_tariff()`; npm: `open(dir, wasm, { download: true })`. Only then is a missing pack fetched from the GitHub release, checked against the sha256 in the core's `tariffs`, and kept in `ZEIBAN_CACHE` (default `~/.cache/zeiban`).
+
+## Following revisions
+
+| | US | EU |
+|---|---|---|
+| Watch (`.github/workflows/watch.yml`) | job `watch`, daily: saves new USITC versions to `releases/` and `diffs/` | job `eu-watch`, every Monday and on 2 January (yearly CN changes take effect on 1 January): saves `releases/eu/XI-<date>.json.gz` and `diffs/eu/` only when product lines changed |
+| Rebuild (job `rebuild`) | `hts/split.py rebuild`: turns the pack back into a single bundle (`join`), moves it to the new tree with `rev_update.py update --strategy blend`, and splits it again; nodes and leaves with the same code keep their vectors | the same flow with `--strategy parent --fresh-levels 8,10 --bmx-hs6 b2` (nothing inherited by code) |
+| Checks (`hts/rev_verify.py pack`) | the core is unchanged, the leaves equal the new tree, the executable and WebAssembly agree, and more; because added or removed leaves can move the 6 digits, it reports how many first answers are kept | all of that, plus the 6-digit answers and confidence must match the previous pack exactly (the core decides them) |
+
+- **The core does not change.** A revision rebuilds only that tariff's pack (`tariff-<name>.json`, `.bin`). If the checks pass, it goes to a draft release (`<base version>-hts-<schedule version>`), and a person decides whether to publish it. On publishing, `.github/workflows/wheels.yml` puts `zeiban-tariff-<name>` `<base version>.post<n>` on PyPI and `<base version>-hts.<n>` on npm pending approval (published once the owner approves it on npm).
+
+## Differences from v0.7.x
+
+| | v0.7.x | from v0.8.0 |
+|---|---|---|
+| Files | one `zeiban.bin` (81.2 MB, US only) | core 75.0 MB + tariff packs (US 6.3 MB, EU 5.8 MB) |
+| Tariffs | US | US and EU (chosen per request with `tariff`; a list gives both) |
+| US answers | — | identical to v0.7.0 (except the question fields) |
+| Plain `pip install zeiban` | US 10 digits | 6 digits (`zeiban[us]` for US 10 digits) |
+| Questions after the 6 digits are settled | 10 digits | 8 digits first when there are at least two 8-digit nodes |
+| Rebuild on a revision | the whole bundle | that tariff's pack only |
+
+## Where things are
+
+| Path | Role |
+|---|---|
+| `rs/src/main.rs` | loading (core and packs, `treeId` check), scoring, 6-digit decoding, confidence, questions, responses, the WebAssembly interface |
+| `hts/split.py` | splits a single bundle into a core and a pack (`split`), joins them back (`join`), builds another tariff's pack (`pack`), rebuilds a pack for a revision (`rebuild`), writes the download sha256 (`pin`) |
+| `hts/eu_tree.py` | fetches the EU schedule and builds its tree, the CN cross-check, the EU watch |
+| `hts/rev_update.py` | moves a bundle to a new tree without retraining (node vectors, index, names, duty rates) |
+| `hts/rev_verify.py` | checks rebuilt bundles and packs |
+| `python/`, `python-bundle/`, `python-tariff/` | pip `zeiban`, `zeiban-bundle`, `zeiban-tariff-<name>` |
+| `js/`, `js-bin/`, `js-tariff/` | npm `zeiban`, `zeiban-bin-<os>-<cpu>`, `zeiban-tariff-<name>` |
+| `.github/workflows/watch.yml`, `wheels.yml` | watching and rebuilding; building and publishing the packages |

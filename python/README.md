@@ -1,13 +1,21 @@
 # zeiban
 
-Predicts the 10-digit US HTS code for a product text. It runs on the CPU on your own machine: no GPU, no API calls, and the product text is not sent anywhere.
+Predicts HS codes for a product text: the 6-digit HS code, and with a tariff pack the 8- and 10-digit codes of that tariff (the US HTS, or the EU CN and TARIC). It runs on the CPU on your own machine: no GPU, no API calls, and the product text is not sent anywhere.
 
-This package installs the native [zeiban](https://github.com/ikenokazuki/zeiban) binary and a small Python wrapper around it. The model data (80 MB) comes with it as the `zeiban-bundle` package. Nothing else is needed: no PyTorch, no NumPy.
+This package installs the native [zeiban](https://github.com/ikenokazuki/zeiban) binary and a small Python wrapper around it. The model data (75 MB) comes with it as the `zeiban-bundle` package. Nothing else is needed: no PyTorch, no NumPy.
 
 ## Install
 
 ```sh
 pip install zeiban
+```
+
+This gives the 6-digit code. For the 8- and 10-digit codes, add the tariff packs you need through the extras (each a few MB):
+
+```sh
+pip install "zeiban[us]"       # US HTS
+pip install "zeiban[eu]"       # EU CN (8 digits) and TARIC (10 digits)
+pip install "zeiban[us,eu]"    # both
 ```
 
 ## Use
@@ -16,18 +24,22 @@ pip install zeiban
 from zeiban import Zeiban
 
 with Zeiban() as z:
-    r = z.classify({'name': 'Mens crew neck t-shirt', 'material': '100% cotton, knitted'})
+    r = z.classify({'name': 'Mens crew neck t-shirt', 'material': '100% cotton, knitted', 'tariff': 'us'})
     print(r['hsCode']['code'], r['sixDigitConfidence'], r['units'])   # 6109100012 ... ['doz.', 'kg']
 ```
 
-To use another bundle (for example one built for a newer HTS revision), pass its folder: `Zeiban('my-bundle')`.
+- `tariff` picks the tariff: `'us'` or `'eu'`. A list (`['us', 'eu']`) answers for several at once: the response then has `tariffs: {'us': {...}, 'eu': {...}}` with the shared `sixDigit` (the core's answer; the `sixDigit` inside `us` can differ, because the US pack ranks whole codes as zeiban 0.7 did). Without `tariff`, the one installed pack is used; with no pack the answer stops at 6 digits; with two or more packs, `tariff` is required.
+- A request for a tariff whose pack is not installed raises `MissingTariff` (a `ValueError`; `.tariff` is its name). Packs are looked up in the installed `zeiban-tariff-*` packages, next to the model data, in the folders listed in `ZEIBAN_TARIFFS`, and in the cache below.
+- Nothing is downloaded unless you ask for it: with `Zeiban(download=True)` (or `ZEIBAN_DOWNLOAD=1`) a missing pack is fetched from the GitHub release the first time a request names it, and `zeiban.download_tariff('eu')` fetches one up front. The download is checked against the SHA-256 recorded in the model data and kept in `ZEIBAN_CACHE` (default: the user cache folder).
+- To use another bundle (for example one built for a newer HTS revision), pass its folder: `Zeiban('my-bundle')`.
+- How the core and the packs fit together: [docs/architecture.en.md](https://github.com/ikenokazuki/zeiban/blob/main/docs/architecture.en.md).
 
 `Zeiban` starts the binary once (about 20 ms) and keeps it running; each `classify` call sends one request. A request the model rejects (no `name`, a `prefix` of the wrong length) raises `ValueError`, and the next call still works.
 
 From the command line, one JSON object per line in, one per line out:
 
 ```sh
-echo '{"name": "Womens tote bag"}' | python -m zeiban
+echo '{"name": "Womens tote bag", "tariff": "eu"}' | python -m zeiban
 ```
 
 The `zeiban` executable itself is installed too; it takes the bundle folder as its argument (`zeiban <bundle folder>`).
@@ -40,4 +52,4 @@ The `zeiban` executable itself is installed too; it takes the bundle folder as i
 
 ## License
 
-The code is Apache-2.0. The bundle contains data from the US tariff schedule and third-party model weights that carry their own terms; see [NOTICE](https://github.com/ikenokazuki/zeiban/blob/main/NOTICE).
+The code is Apache-2.0. The bundle and the tariff packs contain data from the tariff schedules (the EU pack: data from the UK Trade Tariff for Northern Ireland, under the Open Government Licence v3.0) and third-party model weights that carry their own terms; see [NOTICE](https://github.com/ikenokazuki/zeiban/blob/main/NOTICE).
