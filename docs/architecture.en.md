@@ -23,7 +23,7 @@ core (zeiban.bin, zeiban.json; 75.0 MB) ── shared by every tariff
 - The first 6 digits of a tariff schedule are the international HS, so the core holds them once. The 8- and 10-digit levels differ by country and live in one pack per tariff.
 - All of the computation is one Rust source file (`rs/src/main.rs`), built as a native executable and as WebAssembly. The pip and npm packages wrap these.
 - The input is text only. The base model, `google/embeddinggemma-2`, also reads images and audio (a 16-layer vision encoder and a 12-layer audio encoder), but zeiban retrains and uses only its 24 text layers; the vision and audio parts are not in the bundle.
-- A request picks the tariff with `"tariff"`. US answers are kept identical to v0.7.0 (see [Why the 6 digits are decided differently](#why-the-6-digits-are-decided-differently-per-tariff)).
+- A request picks the tariff with `"tariff"`. US answers to English input are kept identical to v0.7.0, and for Japanese input the core decides the 6 digits (see [Why the 6 digits are decided differently](#why-the-6-digits-are-decided-differently-per-tariff)).
 
 ## Files
 
@@ -79,14 +79,14 @@ A single bundle from v0.7.x (a `zeiban.bin` whose manifest has no `treeId`) stil
 4. **Level scores.** `s_t = scale_t × cos(q_t, e_t) + λ_t × BMX_t`. The 2/4/6-digit nodes `e_t` come from the core, the 8/10-digit nodes from the pack. For the EU, the prior weight (`node.bias`) is added to the 8- and 10-digit "Other" nodes.
 5. **Pick the answer.** Each level's scores go through a log softmax and are summed along each leaf's path.
    - **No pack**: the 6-digit candidates are ranked by the sum of the 2/4/6-digit levels; the answer has 6 digits.
-   - **US** (no `decode`): the leaf with the highest 5-level sum is first, and `sixDigit` is its first 6 digits. This is the v0.7.0 computation.
+   - **US** (no `decode`): the leaf with the highest 5-level sum is first, and `sixDigit` is its first 6 digits. This is the v0.7.0 computation. For **Japanese input** (kana and kanji make up at least 20% of the characters), the US uses the EU way (`hs6`) instead.
    - **EU** (`decode: hs6`): the 6 digits are chosen from the 2/4/6-digit levels alone, giving the same 6 digits as the no-pack answer. The 8/10-digit sums are normalized among the leaves of the same 6-digit code, and the best leaf within the chosen 6 digits is first.
 6. **Add confidence, questions and duty rates**, and respond.
 
 ### Confidence
 
 - **Core calibration (`calib6`)**: from the top 6-digit candidates, a logistic regression per level (2, 4, 6 digits) gives the probability that the first answer is right up to that level. Its features are the share of probability held by candidates in the same node as the first answer, among the top 5 and the top 50, plus the first answer's score. It is used for no-pack answers and for EU answers (on the first call). EU confidence at 8 and 10 digits comes from the pack's calibration and is capped at the 6-digit confidence.
-- **US**: the pack's calibration (`calib`, `calib2`, `calibPrefix`) gives both the 6- and 10-digit confidence, as in v0.7.0.
+- **US**: the pack's calibration (`calib`, `calib2`, `calibPrefix`) gives both the 6- and 10-digit confidence, as in v0.7.0. For Japanese input it uses the core calibration, as the EU does.
 - On a follow-up call with `prefix`, the levels already answered have confidence 1.
 
 ### Questions
@@ -100,7 +100,7 @@ With `"questionMode": "guided"` (the default), up to three steps ask about the l
 ### Response shape
 
 - One tariff named (or only one pack installed): the v0.7.0 fields plus `tariff`, the tariff's name.
-- Several tariffs named (`"tariff": ["us", "eu"]`): `tariffs` holds one answer per tariff, and the top-level `sixDigit` and `sixDigitConfidence` are the core's answer. **The `sixDigit` inside the US answer can differ from it**, because the US decides its 6 digits from leaf scores.
+- Several tariffs named (`"tariff": ["us", "eu"]`): `tariffs` holds one answer per tariff, and the top-level `sixDigit` and `sixDigitConfidence` are the core's answer. **For English input, the `sixDigit` inside the US answer can differ from it**, because the US decides its 6 digits from leaf scores; for Japanese input they are the same.
 - No `tariff` in the request: the one installed pack if there is exactly one, 6 digits if there is none, and an error asking to pick one if there are several.
 
 ## Why the 6 digits are decided differently per tariff
@@ -118,6 +118,7 @@ With `"questionMode": "guided"` (the default), up to three steps ask about the l
   | UK rulings (283 held-out) | 0.700 | 0.678 |
 
   On English US items the v0.7.0 way is slightly better and gives more confidence of 0.9 or more; on Japanese text and UK rulings the core is better. Deciding the 6 digits the v0.7.0 way for every tariff was measured and not adopted, because it lowered Japanese and the EU 8 and 10 digits.
+- **For Japanese input the core decides, also for the US.** As the table shows, the core does better on Japanese, so input whose characters are at least 20% kana and kanji gets the core's 6 digits and confidence with the US pack too (on the development rows, the kana and kanji share is at most 0.034 in English rows and at least 0.477 in Japanese rows). Chinese text also falls in this share (its accuracy has not been measured).
 
 ## The EU 8- and 10-digit levels
 
@@ -165,7 +166,7 @@ Nothing was retrained: the EU schedule sits on top of the model trained on the U
 |---|---|---|
 | Files | one `zeiban.bin` (81.2 MB, US only) | core 75.0 MB + tariff packs (US 6.3 MB, EU 5.8 MB) |
 | Tariffs | US | US and EU (chosen per request with `tariff`; a list gives both) |
-| US answers | — | identical to v0.7.0 (except the question fields) |
+| US answers | — | English: identical to v0.7.0 (except the question fields); Japanese input: the core decides the 6 digits |
 | Plain `pip install zeiban` | US 10 digits | 6 digits (`zeiban[us]` for US 10 digits) |
 | Questions after the 6 digits are settled | 10 digits | 8 digits first when there are at least two 8-digit nodes |
 | Rebuild on a revision | the whole bundle | that tariff's pack only |

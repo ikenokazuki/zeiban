@@ -8,6 +8,7 @@
 //       （葉の点 = 2・4・6 桁の対数確率の和 + log p(葉 | 6 桁)。6 桁ごとの確率の和は 2・4・6 桁の点だけで決まる）。
 //       1 位は、6 桁ごとの確率の和が最大の 6 桁の中で点が最大の葉。2 位以下は葉の点の順。
 //       コアの 6 桁の確度（目録の calib6）は、この読み方の木だけに使う。decode の無い木（米国の小包）は、6 桁も確度も前の 1 つの一式と同じ。
+//       ただし分けた形の一式では、日本語の入力（かな・漢字が文字の JA6_SHARE 以上）は、decode の無い木でもこの読み方とコアの確度にする。
 // 使い方: zeiban <一式のフォルダ> [k | debug | bench | ids]
 //   標準入力に 1 行 1 件の JSON。2 通り:
 //     {"name": 品名, "material": 素材, "categories": 分類（文か、文の並び）, "description": 説明}（name のほかは無くてよい）
@@ -504,6 +505,11 @@ fn is_ja(s: &str, share: f64) -> bool {
     n > 0 && ja as f64 >= share * n as f64
 }
 
+// 日本語の入力とみなす、かな・漢字の割合（空白を除いた文字のうち）。分けた形の一式では、日本語の入力は、どの木でも 6 桁をコアの決め方（hs6・calib6）にする。
+// 開発用の行で、日本語の入力はコアの決め方の方が 6 桁の 1 位で 0.04 高かった（英語の米国の品は、葉の点の決め方の方が 0.01 弱高い）。
+// 開発用の行のかな・漢字の割合は、英語の行で最大 0.034、日本語の行で最小 0.477。中国語の文も、この割合に入る（測っていない）。
+const JA6_SHARE: f64 = 0.2;
+
 // 質問を作る候補の葉の数。応答に出す上位 k 件（既定 5）とは別に、点の高い順にこの数まで見て、頭の桁が分かれる最初の段を質問にする。
 // 5 件だけから作ると、正解の枝が選択肢に出ないことが多い（新しい判例の文で、質問 3 回までの 10 桁は 5 件 0.70・30 件 0.79）
 const QN: usize = 30;
@@ -947,7 +953,8 @@ impl Model {
     }
 
     // 国ごとの点: 8・10 桁の段の点 → 葉の点 → 上位の葉（点の高い順に max(k, pool_size) 件）と、葉の点の全部
-    fn score(&self, r: &Read, tr: &Tree, k: usize, prefix: &[u8], skip: &[String], filters: &[(usize, Vec<u32>)], attr_mode: AttrMode, pool_size: usize) -> (Vec<(f32, usize)>, Vec<f32>) {
+    // hs6 は、この要求で 6 桁を 2・4・6 桁の段だけで決めるか（木の decode が hs6、または分けた形の一式への日本語の入力）
+    fn score(&self, r: &Read, tr: &Tree, hs6: bool, k: usize, prefix: &[u8], skip: &[String], filters: &[(usize, Vec<u32>)], attr_mode: AttrMode, pool_size: usize) -> (Vec<(f32, usize)>, Vec<f32>) {
         let fine = tr.n_fine[0] + tr.n_fine[1];
         let (mut f, mut bm) = (vec![0f32; fine], vec![0f32; fine]);
         let mut at = 0;
@@ -970,13 +977,13 @@ impl Model {
             }
             let bias = if tr.node_bias.is_empty() { &[][..] } else { &tr.node_bias[at..at + n] };
             // hs6 では 8・10 桁の段は生の点のまま（下で、同じ 6 桁の葉の中で正規化する）
-            level_scores(&mut f[at..at + n], &tr.node_s[at..at + n], &bm[at..at + n], bias, r.scale[t], r.lam[t], !tr.hs6);
+            level_scores(&mut f[at..at + n], &tr.node_s[at..at + n], &bm[at..at + n], bias, r.scale[t], r.lam[t], !hs6);
             at += n;
         }
         let offs = [0, self.n_nodes[0], self.n_nodes[0] + self.n_nodes[1]];
         let c = |p: &[u16]| (0..3).fold(0f32, |a, t| a + r.s[offs[t] + p[t] as usize]);
         // 葉の点 = 道の節の対数確率の和。prefix があれば、その頭の桁の葉だけ（質問に答えたあとの呼び直し）
-        let mut leaf: Vec<f32> = if tr.hs6 {
+        let mut leaf: Vec<f32> = if hs6 {
             // 葉の点 = 2・4・6 桁の対数確率の和 + log p(葉 | 6 桁)。p(葉 | 6 桁) は、8・10 桁の段の生の点の和 g の、同じ 6 桁の葉の中での softmax
             let g: Vec<f32> = tr.leaf_path.chunks_exact(5).map(|p| f[p[3] as usize] + f[tr.n_fine[0] + p[4] as usize]).collect();
             let (gmx, gsum) = group_lse(&g, tr.leaf_path, self.n_nodes[2]);
@@ -1006,7 +1013,7 @@ impl Model {
             apply_leaf_attr_filters(&mut leaf, tr.leaf_attr, schema, self.temp, filters, attr_mode);
         }
         let mut top = pick(&leaf, k.max(pool_size), |_| true); // 質問を作るために、応答に出す k 件より広く取る（応答の欄は、呼び手の側で頭の k 件だけを使う）
-        if tr.hs6 && !top.is_empty() {
+        if hs6 && !top.is_empty() {
             // 1 位は、6 桁ごとの確率の和（葉の点の LSE。絞り・外し・属性の重みのあとの点）が最大の 6 桁の中で、点が最大の葉（同点は番号の小さい方）
             let (mx, sm) = group_lse(&leaf, tr.leaf_path, self.n_nodes[2]);
             let mass = |h: usize| mx[h] as f64 + sm[h].ln();
@@ -1173,7 +1180,7 @@ impl Model {
     // wide は、質問を作る広い候補（top を頭に含む、点の高い順の QN 葉）。leaf は、葉の点の全部
     // confirm は、自信のある段も飛ばさずに、上の段から順に聞く（呼び手が入力に "confirm": true を足したとき）
     // cpool は、確度の式の m2 を数える広い候補（calib2 の pool 件。calib2 の無い一式・prefix つきの呼び直しでは空）
-    // six は、コアの 6 桁の確度（最初の英語の応答で、コアに calib6 があり、木が hs6 のとき）。あれば 2・4・6 桁の段の確度はこれにし、8・10 桁の段は 6 桁の確度を超えないようにする
+    // six は、コアの 6 桁の確度（最初の英語の応答で、コアに calib6 があり、この要求の 6 桁を hs6 で決めるとき）。あれば 2・4・6 桁の段の確度はこれにし、8・10 桁の段は 6 桁の確度を超えないようにする
     fn respond(&self, tr: &Tree, six: Option<[f64; 3]>, top: &[(f32, usize)], wide: &[(f32, usize)], cpool: &[(f32, usize)], leaf: &[f32], fixed: usize, skip: &[String], ja: bool, confirm: bool, guided: bool, attr_mode: AttrMode, asked_attrs: &[usize], o: &mut Value) {
         let Some(&(best, first)) = top.first() else { return };
         let w: Vec<f64> = top.iter().map(|x| ((x.0 as f64 - best as f64) / self.temp).exp()).collect();
@@ -1552,6 +1559,8 @@ fn answer(m: &mut Model, line: &str, k: usize, debug: bool) -> Result<String> {
     let cand = m.six(&r, prefix.as_bytes(), &skip);
     // shortcut: 6 桁の確度の係数は、最初の英語の応答だけ（日本語の層・prefix つきの呼び直しは、国の木の係数のまま）
     let c6 = if prefix.is_empty() && !r.ja { m.six_conf(&cand) } else { None };
+    // 分けた形の一式への日本語の入力は、どの木でも 6 桁をコアの決め方にする（JA6_SHARE）。前の 1 つの一式は、前の版と同じ
+    let ja6 = !m.core_id.is_empty() && is_ja(&lex, JA6_SHARE);
     let mut outs = serde_json::Map::new();
     let mut o = json!({});
     if tis.is_empty() {
@@ -1562,13 +1571,14 @@ fn answer(m: &mut Model, line: &str, k: usize, debug: bool) -> Result<String> {
         let (guided, asked_attrs, attr_filters) = attr_req(&v, tr)?;
         let pool_size = if guided { tr.attr_schema.as_ref().map_or(QN, |s| s.pool_size.max(QN)) } else { QN };
         let cal = if prefix.is_empty() { tr.calib2.or(m.calib2).map_or(0, |c| c.0) } else { 0 }; // 確度の式が広い候補を使う一式では、その数まで取る
-        let (top, leaf) = m.score(&r, tr, k, prefix.as_bytes(), &skip, &attr_filters, attr_mode, pool_size.max(cal));
+        let hs6 = tr.hs6 || ja6;
+        let (top, leaf) = m.score(&r, tr, hs6, k, prefix.as_bytes(), &skip, &attr_filters, attr_mode, pool_size.max(cal));
         let head = &top[..k.min(top.len())]; // 応答に出すのは上位 k 件
         let wide = &top[..top.len().min(k.max(pool_size))]; // 質問は、広い候補から作る（件数は、calib2 の無い一式と同じ）
         let codes: Vec<&str> = head.iter().map(|&(_, i)| tr.code(i)).collect();
         let mut t = json!({ "codes": codes, "scores": head.iter().map(|x| x.0).collect::<Vec<_>>(), "htsRelease": tr.release });
-        // コアの 6 桁の確度は、6 桁をコアと同じ決め方（hs6）で選ぶ木だけに使う。葉の点で決める木（米国）は、前の一式と同じく木の係数のまま
-        m.respond(tr, c6.filter(|_| tr.hs6), head, wide, &top[..top.len().min(cal)], &leaf, prefix.len() / 2, &skip, r.ja, v["confirm"].as_bool().unwrap_or(false), guided, attr_mode, &asked_attrs, &mut t);
+        // コアの 6 桁の確度は、6 桁をコアと同じ決め方（hs6）で選ぶときだけに使う。葉の点で決める木（米国の英語の入力）は、前の一式と同じく木の係数のまま
+        m.respond(tr, c6.filter(|_| hs6), head, wide, &top[..top.len().min(cal)], &leaf, prefix.len() / 2, &skip, r.ja, v["confirm"].as_bool().unwrap_or(false), guided, attr_mode, &asked_attrs, &mut t);
         if multi {
             outs.insert(tr.id.clone(), t);
         } else {
@@ -1764,7 +1774,8 @@ fn run() -> Result<()> {
         for (text, lex) in &reqs {
             let t = Instant::now();
             let r = m.read(text, lex);
-            m.score(&r, &m.trees[ti], k, b"", &[], &[], AttrMode::WSoft, QN);
+            let tr = &m.trees[ti];
+            m.score(&r, tr, tr.hs6 || (!m.core_id.is_empty() && is_ja(lex, JA6_SHARE)), k, b"", &[], &[], AttrMode::WSoft, QN);
             items.push((r.ids.len(), t.elapsed().as_micros() as u64));
         }
         writeln!(out, "{}", json!({ "load_ms": load_ms, "rss_load_kb": st_load[..3], "rss_end_kb": status()[..3], "threads": st_load[3], "path": enc::path(), "items": items }))?;
@@ -1797,6 +1808,16 @@ mod tests {
                 AttrDef { name: "role".into(), shift: 4, mask: 3, unspec: 2, prompt: "role".into(), prompt_ja: "role".into(), values: role_vals },
             ],
         }
+    }
+
+    #[test]
+    fn test_ja6_share() {
+        // 日本語の入力（かな・漢字が 2 割以上）だけを、6 桁をコアの決め方にする。ラテン文字のブランド名・型番が混ざっても日本語
+        assert!(is_ja("綿 Tシャツ メンズ", JA6_SHARE));
+        assert!(is_ja("SONY ワイヤレスイヤホン WF-1000XM5 ブラック", JA6_SHARE));
+        assert!(!is_ja("Mens crew neck t-shirt 100% cotton", JA6_SHARE));
+        assert!(!is_ja("Apple iPhone 15 Pro Max case clear 6.7 inch 透明", JA6_SHARE));
+        assert!(!is_ja("", JA6_SHARE));
     }
 
     #[test]
