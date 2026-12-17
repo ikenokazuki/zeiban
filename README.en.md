@@ -75,7 +75,7 @@ To build it yourself or place the files by hand, there are two ways to run it. I
 
 - **Native Rust binary** (steps 1–3 below): fast and small. Build it with Rust, or take `zeiban-linux-x86_64` from [Releases](https://github.com/ikenokazuki/zeiban/releases/tag/v0.8.0).
 - **WebAssembly** ([below](#webassembly)): nothing to build; runs inside a JavaScript runtime without a separate process.
-- The Python reference implementation (`py/zeiban.py`, the same computation in torch and numpy) reads only the earlier one-file bundles (up to `v0.7.0`; [below](#python)).
+- The Python reference implementation (`py/zeiban.py`, the same computation in torch and numpy) also reads both the core with its packs and the earlier one-file bundles ([below](#python)).
 
 ### 1. Build the binary
 
@@ -349,17 +349,17 @@ console.log(r.hsCode.code, r.sixDigit, r.dutyRate.general);   // 4202921500 4202
 
 ### Python
 
-`py/zeiban.py` is a reference implementation that reads the earlier one-file bundles (up to `v0.7.0`), separate from the pip package `zeiban` (which ships the native binary: see the top of [Usage](#usage)). It does not read the `v0.8.0` core and packs; `python3 hts/split.py join <folder> us <out-folder>` turns the core and the US pack back into one bundle (the answers then have the `v0.7.0` form, without the 6-digit switch for Japanese input). It runs the 24-layer reader in torch (FP32) and the rest (lexical scores, tree scoring, confidence, questions) in numpy. Place `tokenizer.json` and `bmx-tokenizer.json` next to the bundle.
+`py/zeiban.py` is a reference implementation, separate from the pip package `zeiban` (which ships the native binary: see the top of [Usage](#usage)). Like the native binary, it reads both the core with its country packs (`v0.8.0`) and the earlier one-file bundles (up to `v0.7.0`). It looks for packs in the core's folder and in the folders of `ZEIBAN_TARIFFS` (a path list); it does not download a missing pack (`MissingTariff`). The request's `tariff` works as with the native binary. It runs the 24-layer reader in torch (FP32) and the rest (lexical scores, tree scoring, confidence, questions) in numpy. Place `tokenizer.json` and `bmx-tokenizer.json` next to the core.
 
 ```sh
 pip install numpy torch tokenizers
 
-# in the repository root: the v0.7.0 bundle (zeiban.bin, zeiban.json) and the tokenizer definitions in one folder
-mkdir -p bundle070 && cd bundle070
-for f in zeiban.bin zeiban.json tokenizer.json bmx-tokenizer.json; do curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.7.0/$f; done
+# in the repository root: the v0.8.0 core (zeiban.bin, zeiban.json), the US pack and the tokenizer definitions in one folder
+mkdir -p bundle && cd bundle
+for f in zeiban.bin zeiban.json tariff-us.json tariff-us.bin tokenizer.json bmx-tokenizer.json; do curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.8.0/$f; done
 cd ..
 
-echo '{"name": "Womens tote bag"}' | python3 py/zeiban.py bundle070
+echo '{"name": "Womens tote bag"}' | python3 py/zeiban.py bundle
 ```
 
 ```python
@@ -367,17 +367,17 @@ import sys
 sys.path.insert(0, 'py')
 from zeiban import Zeiban
 
-z = Zeiban('bundle070')
+z = Zeiban('bundle')
 r = z.classify({'name': 'Womens tote bag', 'material': 'cotton canvas'})
 print(r['hsCode']['code'], r['sixDigit'], r['dutyRate']['general'])   # 4202921500 420292 6.3%
 ```
 
-- Matches the native binary run with `ZEIBAN_FP32=1` on `16/16` items (max score difference `5.9e-5` across first and follow-up calls). The default `AVX2 int8` (`K=64`) path matches on `15/16` top answers and `16/16` questions (scores differ by up to `0.31` from dynamic `int8` rounding). Bundles of earlier versions can be loaded too ([CHANGELOG.en.md](CHANGELOG.en.md#using-earlier-bundles)).
+- Matches the native binary run with `ZEIBAN_FP32=1` on 200 requests built from 15 development rows (10 English, 5 Japanese): US, EU, both, core only, and the `v0.7.0` bundle, including follow-up calls after answers, leading-digit prefixes and invalid requests. Every field, text and question is the same (max score difference `8.2e-5`). The default `AVX2 int8` (`K=64`) path matches on `15/16` top answers and `16/16` questions (scores differ by up to `0.31` from dynamic `int8` rounding; measured with the `v0.7.0` bundle, whose English US responses are unchanged). Bundles of earlier versions can be loaded too ([CHANGELOG.en.md](CHANGELOG.en.md#using-earlier-bundles)).
 - Checked with Python 3.11, torch 2.9 (CPU), numpy 2.4, tokenizers 0.22.
 
 ### Hugging Face
 
-The `v0.7.0` one-file bundle, the tokenizer definitions, and `zeiban.py` are also hosted in one folder at <https://huggingface.co/ikeno-ada/zeiban>. The `v0.8.0` core and packs are not on Hugging Face (they ship through GitHub Releases and the pip and npm packages):
+The `v0.8.0` core, the US and EU packs, the tokenizer definitions, and `zeiban.py` are also hosted in one folder at <https://huggingface.co/ikeno-ada/zeiban>. With two packs in the folder, pick one with `tariff` in the request (without it, the request is refused):
 
 ```python
 import sys
@@ -388,11 +388,11 @@ sys.path.insert(0, d)
 from zeiban import Zeiban
 
 z = Zeiban(d)
-r = z.classify({'name': 'Womens tote bag', 'material': 'cotton canvas'})
+r = z.classify({'name': 'Womens tote bag', 'material': 'cotton canvas', 'tariff': 'us'})
 print(r['hsCode']['code'], r['sixDigit'], r['dutyRate']['general'])   # 4202921500 420292 6.3%
 ```
 
-The content is the same as GitHub release `v0.7.0` (same sha256 for `zeiban.bin` and `zeiban.json`). The current binary reads its `zeiban.bin` and `zeiban.json` as they are (responses, questions included, as in `v0.7.0`). Earlier versions are at revisions `v0.6.2`, `v0.6.1`, `v0.6.0`, `v0.5.1`, `v0.5.0`, `v0.4.0`, and `v0.2.1` (`v0.3.0` is on GitHub Releases only).
+The content is the same as GitHub release `v0.8.0` (same sha256 for the core and the packs). The native binary takes this folder as it is. Earlier versions are at revisions `v0.7.0`, `v0.6.2`, `v0.6.1`, `v0.6.0`, `v0.5.1`, `v0.5.0`, `v0.4.0`, and `v0.2.1` (one-file bundles up to `v0.7.0`; `v0.3.0` is on GitHub Releases only).
 
 ## Accuracy
 
@@ -644,7 +644,7 @@ top 5 codes → calibrated confidence, question, duty rates
 ```
 
 - **Reader**: all 24 text layers of [`google/embeddinggemma-2`](https://huggingface.co/google/embeddinggemma-2) (Apache-2.0, width 512, 4 heads, full attention at layers `5, 11, 17, 23`, local attention elsewhere, per-layer embeddings `PLE`), distilled from an unquantized 24-layer teacher (`12,000` steps) using 21,000 total steps of QAT: pure 2-bit across all 24 layers stalled on e-commerce/title-only inputs, so layers `0, 1, 2, 23` (where perturbation sensitivity concentrates) are kept at 4-bit and layers `3–22` at 2-bit (`k128_v1` layout).
-- **Dynamic `int8` (`K=64`) kernels**: on x86-64 AVX2, weights and activations are multiplied in `int8` blocks (`vpmaddubsw`), matching `ZEIBAN_FP32=1` / Python within `~0.2–0.3` log-score units (`15/16` top-1 agreement; `ZEIBAN_FP32=1` matches Python `16/16` within `5.9e-5`).
+- **Dynamic `int8` (`K=64`) kernels**: on x86-64 AVX2, weights and activations are multiplied in `int8` blocks (`vpmaddubsw`), matching `ZEIBAN_FP32=1` / Python within `~0.2–0.3` log-score units (`15/16` top-1 agreement; `ZEIBAN_FP32=1` matches Python on all 200 comparison requests within `8.2e-5`).
 - **Reduced vocabulary & node vectors**: 49,106 of 262,144 tokens (no unknowns; unused tokens split shorter), 38,276 pre-computed 4-bit node vectors, BMX lexical index (arXiv:2408.06643), and `bundle + ec10` training rows. See the [Japanese README](README.md#モデルの作り) for complete training details.
 
 ## Data

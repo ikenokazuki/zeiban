@@ -1,23 +1,27 @@
 #!/usr/bin/env python3
-"""zeiban の Python の実装。Rust の実行ファイル（rs/）と同じ入力・同じ応答を返す。
+"""zeiban の Python の実装。Rust の実行ファイル（rs/）と同じ入力・同じ応答を返す（点は、Rust の FP32 の計算と小数の下の桁で違うことがある）。
 
-一式（zeiban.bin・zeiban.json）から、語の一致の索引・節のベクトル・木・税率・確度の係数を読む。
-3 層のエンコーダは、transformers で読む（リリースの zeiban-encoder。ふつうの 3 層の ModernBERT。config.json・model.safetensors・tokenizer.json）。
-エンコーダの重みは、一式と同じ値（int8 に丸めた値を fp32 で持ったもの）なので、答えは Rust の実行ファイルと同じになる。
+一式は 2 つの形を読む:
+  分けた形（v0.8.0 から）: コア（zeiban.bin・zeiban.json。6 桁まで）と、国の小包（tariff-<国>.json・.bin。8・10 桁）。
+    小包は、コアのフォルダと環境変数 ZEIBAN_TARIFFS（OS のパスの並び）から探す。要求の "tariff" で国を選ぶ（"us"・"eu"、または並び）。
+    tariff が無い要求は、小包が 1 つならそれ、無ければ 6 桁だけの答え、2 つ以上ならエラー。
+  前の 1 つの一式（v0.7.0 まで）: そのまま読む（小包は探さない。答えは前の版と同じ）。
+読み手は一式の中にある（24 層・6 層の読み手）。3 層の読み手の古い一式（v0.2.x）だけ、エンコーダのフォルダ（transformers で読む zeiban-encoder）が要る。
 
 使い方:
-  echo '{"name": "Mens crew neck t-shirt"}' | python3 py/zeiban.py bundle zeiban-encoder
+  echo '{"name": "Mens crew neck t-shirt", "tariff": "us"}' | python3 py/zeiban.py <一式のフォルダ>
 
 コードから:
   from zeiban import Zeiban
-  z = Zeiban('bundle', 'zeiban-encoder')
-  print(z.classify({'name': 'Mens crew neck t-shirt', 'material': '100% cotton, knitted'})['hsCode'])
+  z = Zeiban('bundle')
+  print(z.classify({'name': 'Mens crew neck t-shirt', 'material': '100% cotton, knitted', 'tariff': 'us'})['hsCode'])
 
-要るもの: numpy・torch・transformers（tokenizers は transformers と一緒に入る）。
+要るもの: numpy・torch・tokenizers（3 層の読み手の古い一式では transformers も）。
 """
 import argparse
 import json
 import math
+import os
 import sys
 import unicodedata
 from pathlib import Path
@@ -279,30 +283,154 @@ def pick_best_ig(pool_idxs, pw, leaf_attr, schema, asked, attr_mode='wsoft'):
     return best
 
 
+JA6_SHARE = 0.2      # 分けた形の一式では、かな・漢字がこの割合以上の入力は、どの木でも 6 桁をコアの決め方（hs6・calib6）にする（rs/src/main.rs の JA6_SHARE と同じ）
+
+
+class MissingTariff(Exception):
+    """要求された国の小包が無い（応答は {"error", "missingTariff": 国}。呼び手が取って置けば、次の要求で読む）。"""
+
+    def __init__(self, tid):
+        super().__init__(f'国 {tid} の小包（tariff-{tid}.json・.bin）が無い')
+        self.id = tid
+
+
+def open_bundle(folder, stem):
+    """目録 <stem>.json と中身（目録の file）→ (目録, 区画を読む関数)。区画は写さずに読む（np.memmap）。"""
+    man = json.loads((Path(folder) / f'{stem}.json').read_text(encoding='utf-8'))
+    raw = np.memmap(Path(folder) / man['file'], mode='r')
+    if raw.size != man['bytes']:
+        raise ValueError('一式の大きさが目録と合わない')
+
+    def sec(name):
+        s = man['sections'][name]
+        return np.frombuffer(raw, s['dtype'], int(np.prod(s['shape'])), s['offset']).reshape(s['shape'])
+    return man, sec
+
+
+def lines_of(man, sec, name):
+    """改行で区切った文の区画 → 文の並び。区画の無い一式では空の並び。"""
+    return bytes(sec(name)).decode('utf-8').split('\n') if name in man['sections'] else []
+
+
+def group_lse(x, h, n6):
+    """葉ごとの値 x（float32）を、6 桁の節 h ごとにまとめた (最大, Σ exp(x − 最大))。-inf の葉は数えない（Rust の group_lse と同じ足し方の順）。"""
+    mx = np.full(n6, -np.inf, np.float32)
+    np.maximum.at(mx, h, x)
+    sm = np.zeros(n6)
+    ok = x > -np.inf
+    np.add.at(sm, h[ok], np.exp((x[ok] - mx[h[ok]]).astype(np.float64)))
+    return mx, sm
+
+
+def pick(leaf, n, keep=None):
+    """葉の点（-inf は対象の外）から、keep の葉の上位 n 件の番号（点の高い順、同じ点は番号の小さい順）。"""
+    ok = leaf > -np.inf
+    idx = np.flatnonzero(ok if keep is None else ok & keep)
+    return idx[np.lexsort((idx, -leaf[idx]))[:n]]
+
+
+def level_conf(c, m, m2, best, fixed):
+    """段 t の確度 = σ(a + b·logit(m) + c·1 位の点 + d·答えた段の数 [+ e·logit(m2)])。上の桁は下の桁より低くしない。答えた段は 1。"""
+    lg = lambda x: (lambda x: math.log(x) - math.log1p(-x))(min(max(float(x), 1e-3), 1 - 1e-3))
+    v = [0.0] * LEVELS
+    for t in reversed(range(LEVELS)):
+        z = c[t][0] + c[t][1] * lg(m[t]) + c[t][2] * best + c[t][3] * fixed
+        if m2 is not None:
+            z += c[t][4] * lg(m2[t])
+        x = 1 / (1 + math.exp(-z))
+        v[t] = x if t == LEVELS - 1 else max(x, v[t + 1])
+    v[:fixed] = [1.0] * fixed
+    return v
+
+
+class Tree:
+    """国ごとの木: 8・10 桁の節と葉。前の 1 つの一式では、その一式の後ろの分（skip = 2・4・6 桁の節の数）。分けた形では、小包 tariff-<国>.json・.bin。"""
+
+    def __init__(self, man, sec, core, skip=0):
+        has = lambda k: k in man['sections']
+        if skip:
+            self.n_fine = [int(man['n_nodes'][3]), int(man['n_nodes'][4])]
+        else:
+            nf = man.get('n_fine')
+            if not (isinstance(nf, list) and len(nf) == 2):
+                raise ValueError('目録の n_fine は 2 つ')
+            self.n_fine = [int(nf[0]), int(nf[1])]
+            if not core.core_id or man.get('coreTreeId') != core.core_id:
+                raise ValueError(f"小包 {man.get('tariff', '?')} は、このコアの木（treeId）に合わない")
+        fine = sum(self.n_fine)
+        self.id = man.get('tariff') or 'us'                                           # 前の 1 つの一式は、目録に tariff が無ければ米国
+        self.release = man.get('htsRelease') or ''
+        self.node = unpack4(sec('node4')[skip:]).astype(np.float32) if core.g6 else sec('node')[skip:].astype(np.float32)
+        self.node_s = sec('node4.n' if core.g6 else 'node.s')[skip:]
+        self.node_bias = sec('node.bias')[skip:] if has('node.bias') else None
+        dec = man.get('decode')
+        if dec not in (None, 'hs6'):
+            raise ValueError(f'目録の decode が不明: {dec}')
+        self.hs6 = dec == 'hs6'
+        self.leaf_path = sec('leaf_path').astype(np.int64).reshape(-1, LEVELS)
+        self.codes = np.array([bytes(r).decode('ascii') for r in sec('leaves').reshape(-1, 10)])
+        self.labels = lines_of(man, sec, 'label')[skip:]
+        self.duty = [dict(zip(('general', 'special', 'other'), (line.split('\t') + ['', '', ''])[:3])) for line in lines_of(man, sec, 'duty')]
+        self.leaf_duty = sec('leaf_duty') if has('leaf_duty') else None
+        self.units = [[u for u in line.split('\t') if u] for line in lines_of(man, sec, 'units')] if has('units') else None
+        self.leaf_units = sec('leaf_units') if has('leaf_units') else None
+        self.attr_schema = man.get('attrSchema')
+        self.leaf_attr = sec('leaf_attr').astype(np.uint32) if has('leaf_attr') else None
+        self.doc_leaf = sec('doc_leaf').astype(np.int64) if has('doc_leaf') else None   # コアの BMX の文書 → この木の葉（NONE は無し）。無ければ文書 = 葉
+        pack = not skip
+        self.calib = [man['calib'], man['calibPrefix']] if pack and man.get('calib') else None
+        self.calib2 = man.get('calib2') if pack else None
+        n = len(self.codes)
+        if len(self.node) != fine or len(self.node_s) != fine or len(self.leaf_path) != n or n != self.n_fine[1]:
+            raise ValueError('節・葉の数が目録と合わない')
+        if (self.leaf_path[:, :3] >= np.array(core.n_nodes)).any() or (self.leaf_path[:, 3] >= self.n_fine[0]).any() or (self.leaf_path[:, 4] >= self.n_fine[1]).any():
+            raise ValueError('葉の道筋が節の数を超える（小包とコアが合わない）')
+        if self.node_bias is not None and len(self.node_bias) != fine:
+            raise ValueError('node.bias の数が節の数と合わない')
+        if self.doc_leaf is not None and (len(self.doc_leaf) != core.n_docs or ((self.doc_leaf != NONE) & (self.doc_leaf >= n)).any()):
+            raise ValueError('doc_leaf の数がコアの BMX の文書の数と合わない')
+        if (self.leaf_attr is None) != (self.attr_schema is None):
+            raise ValueError('leaf_attr 区画と attrSchema の片方だけが在る')
+        if self.leaf_attr is not None and len(self.leaf_attr) != n:
+            raise ValueError('leaf_attr の数が葉の数と合わない')
+        if self.labels and len(self.labels) != fine:
+            raise ValueError('公式の文の数が節の数と合わない')
+
+    def duty_rate(self, leaf):
+        """葉の税率の欄（関税表の基本の税率。第 99 類の追加の関税・脚注は入らない）。税率の区画の無い一式では None。"""
+        return self.duty[self.leaf_duty[leaf]] if self.duty and self.leaf_duty is not None else None
+
+    def units_of(self, leaf):
+        """葉の数量の単位（関税表の「Unit of Quantity」の欄）。単位の区画の無い一式では None。"""
+        return list(self.units[self.leaf_units[leaf]]) if self.units is not None and self.leaf_units is not None else None
+
+
 class Zeiban:
     def __init__(self, bundle, encoder=None):
-        """bundle: zeiban.bin と zeiban.json のあるフォルダ。encoder: transformers で読むエンコーダのフォルダ
-        （日本語の入力を読む 2 つ目の層のある一式では、その中の ja/ に 2 つ目のエンコーダが要る）。"""
+        """bundle: zeiban.bin と zeiban.json のあるフォルダ。分けた形の一式（コア）では、国の小包 tariff-<国>.json・.bin を、
+        このフォルダと環境変数 ZEIBAN_TARIFFS（OS のパスの並び）から探す。前の 1 つの一式（v0.7.0 まで）は、そのまま読む（小包は探さない）。
+        encoder: transformers で読むエンコーダのフォルダ（3 層の読み手の古い一式だけ。日本語の 2 つ目の層のある一式では、その中の ja/ も要る）。"""
         import torch
         from tokenizers import Tokenizer
-        bundle = Path(bundle)
-        man = self.man = json.loads((bundle / 'zeiban.json').read_text(encoding='utf-8'))
-        raw = np.memmap(bundle / man['file'], mode='r')
-        if raw.size != man['bytes']:
-            raise ValueError('一式の大きさが目録と合わない')
-
-        def sec(name):
-            s = man['sections'][name]
-            return np.frombuffer(raw, s['dtype'], int(np.prod(s['shape'])), s['offset']).reshape(s['shape'])
-
-        self.n_nodes = man['n_nodes']
-        self.offs = np.concatenate([[0], np.cumsum(self.n_nodes)])
+        self.dir = bundle = Path(bundle)
+        man, sec = open_bundle(bundle, 'zeiban')
+        self.man = man
+        n_all = man['n_nodes']
+        if len(n_all) not in (3, 5):
+            raise ValueError('目録の n_nodes は 5 段か 3 段')
+        mono = len(n_all) == 5                                                        # 5 段なら前の 1 つの一式（コアと木 1 つ）、3 段なら分けた形のコア（木は小包）
+        self.n_nodes = [int(x) for x in n_all[:3]]
+        base = sum(self.n_nodes)
+        self.offs = [0, self.n_nodes[0], self.n_nodes[0] + self.n_nodes[1]]
         g6 = man.get('enc') if (man.get('enc') or {}).get('kind') in ('g6', 'g24m') else None   # g6 / g24m の読み手の一式（読み手は 1 つ。エンコーダのフォルダは要らない）
         if not g6 and encoder is None:
             raise ValueError('この一式には、エンコーダのフォルダが要る')
         encoder = None if g6 else Path(encoder)
-        # 節のベクトル: 番号のまま fp32 で持つ（約 39 MB）。node_s は、番号に掛けて長さ 1 のベクトルとの内積にする数
-        self.node, self.node_s = (unpack4(sec('node4')).astype(np.float32), sec('node4.n')) if g6 else (sec('node').astype(np.float32), sec('node.s'))
+        self.g6 = g6
+        # 2・4・6 桁の節のベクトル: 番号のまま fp32 で持つ。node_s は、番号に掛けて長さ 1 のベクトルとの内積にする数
+        self.node = unpack4(sec('node4')[:base]).astype(np.float32) if g6 else sec('node')[:base].astype(np.float32)
+        self.node_s = sec('node4.n' if g6 else 'node.s')[:base]
+        self.node_bias = sec('node.bias')[:base] if 'node.bias' in man['sections'] else None
         torch.set_num_threads(2)                                                      # 小さいモデルなので、スレッドを増やすと待ち合わせでかえって遅くなる
 
         def reader(pre, folder, calib, calib_prefix):
@@ -316,40 +444,47 @@ class Zeiban:
                 with torch.no_grad():
                     return model(input_ids=torch.tensor([ids])).last_hidden_state[0, 0].numpy().astype(np.float64)
             return {'q_w': w.transpose(0, 2, 1).reshape(-1, D).astype(np.float32) * sec(pre + 'q_proj.s')[:, None], 'q_b': sec(pre + 'q_proj.b'), 'scale': sec(pre + 'scale'), 'lam': sec(pre + 'lam'),
-                    'state': state, 'calib': calib, 'calibPrefix': calib_prefix}
+                    'state': state, 'calib': [calib, calib_prefix] if calib else None}
 
         if g6:
             self.base = {'q_w': unpack4_lin(sec('g.q_proj')).astype(np.float32) * sec('g.q_proj.s')[:, None], 'q_b': sec('g.q_proj.b'), 'scale': sec('g.scale'), 'lam': sec('g.lam'),
-                         'state': g6_state(sec, g6), 'calib': man.get('calib'), 'calibPrefix': man.get('calibPrefix')}
+                         'state': g6_state(sec, g6), 'calib': None}
             self.gtk, self.gid = Tokenizer.from_file(str(bundle / g6['tokenizer'])), sec('g.tok.id').astype(np.int64)      # 読み手の語の区切り（絞った語彙。番号はもとのまま）と、もとの番号 → 語の表の行
             self.gtk.no_padding()
             self.gtk.enable_truncation(max_length=man['q_len'])
         else:
-            self.base = reader('', encoder, man.get('calib'), man.get('calibPrefix'))
-        self.g6 = g6
+            self.base = reader('', encoder, None, None)
         self.ja, self.ja_share = None, None                                           # 日本語の入力を読む 2 つ目の層（目録の route.ja。無い一式では、全部の入力をもとの層で読む）
         route = (man.get('route') or {}).get('ja')
         if route:
             if not (encoder / 'ja' / 'config.json').exists():
                 raise ValueError(f'この一式には日本語用の 2 つ目の層がある。エンコーダのフォルダに ja/ が要る: {encoder / "ja"}')
             self.ja, self.ja_share = reader(route['prefix'], encoder / 'ja', route.get('calib'), route.get('calibPrefix')), route['share']
-        self.leaf_path = sec('leaf_path').astype(np.int64)
-        self.codes = np.array([bytes(r).decode('ascii') for r in sec('leaves')])
-        self.labels = bytes(sec('label')).decode('utf-8').split('\n')
+        self.calib = [man['calib'], man['calibPrefix']] if man.get('calib') else None   # 確度の係数（[0] は最初の応答、[1] は prefix つきの呼び直し）。無ければ、合わせ込みをしない
+        self.calib2 = man.get('calib2')
+        self.calib6 = man.get('calib6')                                               # 6 桁の確度の係数（分けた形のコア）。最初の英語の応答で、6 桁を hs6 で決めるときだけに使う
+        self.core_id = '' if mono else man['treeId']
+        # BMX の文書ごとの 2・4・6 桁の節の番号。前の 1 つの一式では、葉の道筋（文書 = 葉）
+        self.doc_path = (sec('leaf_path').reshape(-1, LEVELS)[:, :3] if mono else sec('doc_path').reshape(-1, 3)).astype(np.int64)
+        self.labels = lines_of(man, sec, 'label')[:base]
         self.labels_ja = read_labels_ja(man, sec, self.n_nodes)
-        self.duty = [dict(zip(('general', 'special', 'other'), (line.split('\t') + ['', '', ''])[:3])) for line in bytes(sec('duty')).decode('utf-8').split('\n')]
-        self.leaf_duty = sec('leaf_duty')
-        # 数量の単位（関税表の「Unit of Quantity」の欄。公式の文字のまま）。単位の区画の無い一式では None
-        self.units = [[u for u in line.split('\t') if u] for line in bytes(sec('units')).decode('utf-8').split('\n')] if 'units' in man['sections'] else None
-        self.leaf_units = sec('leaf_units') if self.units is not None else None
-        self.attr_schema = man.get('attrSchema')
-        self.leaf_attr = sec('leaf_attr').astype(np.uint32) if 'leaf_attr' in man['sections'] else None
-        if (self.leaf_attr is None) != (self.attr_schema is None):
-            raise ValueError('leaf_attr 区画と attrSchema の片方だけが在る')
-        if self.leaf_attr is not None and len(self.leaf_attr) != self.n_nodes[4]:
-            raise ValueError('leaf_attr の数が葉の数と合わない')
+        self.hs6_up = np.full((self.n_nodes[2], 2), -1, np.int64)                      # 6 桁の節 → その 2・4 桁の節の番号
+        self.hs6_up[self.doc_path[:, 2]] = self.doc_path[:, :2]
+        if 'code6' in man['sections']:
+            self.code6 = np.array([bytes(r).decode('ascii') for r in sec('code6').reshape(-1, 6)])
+        elif mono:                                                                    # 前の 1 つの一式: 文書 = 葉なので、葉のコードの頭 6 桁
+            c = np.empty(self.n_nodes[2], object)
+            c[self.doc_path[:, 2]] = [bytes(r[:6]).decode('ascii') for r in sec('leaves').reshape(-1, 10)]
+            self.code6 = c.astype(str)
+        else:
+            raise ValueError('コアに code6 区画が無い')
+        if len(self.code6) != self.n_nodes[2] or (self.hs6_up < 0).any():
+            raise ValueError('6 桁の節のコード・道筋が合わない（文書の無い 6 桁の節がある）')
         self.term = sec('tok.term')
         self.ptr, self.doc, self.dlen = sec('bmx.ptr').astype(np.int64), sec('bmx.doc').astype(np.int64), sec('bmx.len').astype(np.float64)
+        self.n_docs = len(self.dlen)
+        if len(self.doc_path) != self.n_docs:
+            raise ValueError('段の目盛り・BMX の文書の数が目録と合わない')
         self.tf = sec('bmx.tf').astype(np.float64)                                    # 回数。0 は bmx.big（位置, 回数）にある
         big = sec('bmx.big')
         self.tf[big[:, 0]] = big[:, 1]
@@ -358,16 +493,57 @@ class Zeiban:
         self.tk = Tokenizer.from_file(str(bundle / g6['bmx_tokenizer'] if g6 else encoder / 'tokenizer.json'))      # 語の一致（BMX）の語の区切り
         self.tk.no_padding()
         self.tk.no_truncation()
+        self.trees = [Tree(man, sec, self, skip=base)] if mono else []                # 分けた形では、要求で初めて名前が出たときに小包を読む
 
+    # 国の木 ------------------------------------------------------------------------------------------------
+    def pack_dirs(self):
+        """小包を探すフォルダ: コアのフォルダと、環境変数 ZEIBAN_TARIFFS（OS のパスの並び）。前の 1 つの一式では探さない。"""
+        if not self.core_id:
+            return []
+        return [self.dir] + [Path(d) for d in os.environ.get('ZEIBAN_TARIFFS', '').split(os.pathsep) if d]
+
+    def installed(self):
+        """使える国（読んだ木と、探すフォルダにある小包）。名前の順。"""
+        ids = {t.id for t in self.trees}
+        for d in self.pack_dirs():
+            ids.update(f.name[len('tariff-'):-len('.json')] for f in d.glob('tariff-*.json'))
+        return sorted(ids)
+
+    def tree(self, tid):
+        """国の木。まだ読んでいない小包は、探すフォルダの tariff-<国>.json・.bin から読む。無ければ MissingTariff。"""
+        for t in self.trees:
+            if t.id == tid:
+                return t
+        if not (1 <= len(tid) <= 16 and all(c.isascii() and (c.islower() or c.isdigit()) for c in tid)):
+            raise ValueError(f'tariff の名前が不正: {tid}')
+        for d in self.pack_dirs():
+            if (d / f'tariff-{tid}.json').is_file():
+                t = Tree(*open_bundle(d, f'tariff-{tid}'), self)
+                if t.id != tid:
+                    raise ValueError(f'小包 tariff-{tid} の目録の tariff が {t.id}')
+                self.trees.append(t)
+                return t
+        raise MissingTariff(tid)
+
+    def default_tree(self):
+        """tariff の無い要求の木: 前の 1 つの一式ではその木。分けた形では、小包が 1 つならそれ、無ければ None（6 桁だけの答え）、2 つ以上ならエラー。"""
+        if not self.core_id:
+            return self.trees[0]
+        ids = self.installed()
+        if len(ids) > 1:
+            raise ValueError(f"国の小包が 2 つ以上ある（{'・'.join(ids)}）。tariff で選ぶ")
+        return self.tree(ids[0]) if ids else None
+
+    # 読む・点を付ける -------------------------------------------------------------------------------------
     def bmx_top(self, lex):
-        """語の一致の点（BMX）の上位の葉 → (葉の番号, 点)。点の高い順、同じ点は番号の小さい順。"""
+        """語の一致の点（BMX）の上位の文書 → (文書の番号, 点)。点の高い順、同じ点は番号の小さい順。"""
         terms = list(dict.fromkeys(int(t) for t in self.term[self.tk.encode(lex_norm(lex), add_special_tokens=False).ids] if t != NONE))
         if not terms:
             return np.zeros(0, np.int64), np.zeros(0, np.float32)
         ent = self.ent[terms]
         e = ent / ent.max() if ent.max() > 0 else np.zeros(len(terms))
         m, ebar, a = len(terms), e.mean(), self.alpha
-        acc = np.zeros((3, self.n_nodes[4]))
+        acc = np.zeros((3, self.n_docs))
         for w, ew in zip(terms, e):
             d, f = self.doc[self.ptr[w]:self.ptr[w + 1]], self.tf[self.ptr[w]:self.ptr[w + 1]]
             acc[0, d] += self.idf[w] * f * (a + 1) / (f + a * self.dlen[d] / self.avgdl + a * ebar)
@@ -378,9 +554,8 @@ class Zeiban:
         o = np.lexsort((hit, -s))[:self.man['k']]
         return hit[o], (s[o] / (m * self.norm1)).astype(np.float32)
 
-    def predict(self, text, lex, k=5, prefix='', full=False, attr_filters=(), attr_mode='wsoft', skip=()):
-        """→ 上位 k 件の (葉の番号, 葉の点, 読んだ層)。full なら、4 つ目に (葉の点の全部, prefix の中の葉の番号) を足す（質問の候補を、枝の中から取り直すのに使う）。葉の点 = 5 段の log softmax(scale × cos + λ × BMX) を、道筋に沿って足したもの。
-        日本語の入力（is_ja）は、2 つ目の層のある一式では、その層で読む。"""
+    def read(self, text, lex):
+        """文を読む（国によらない分）→ 問いのベクトル・BMX の上位・読んだ層・2・4・6 桁の段の対数確率。日本語の入力（is_ja）は、2 つ目の層のある一式では、その層で読む。"""
         r = self.ja if self.ja is not None and is_ja(lex, self.ja_share) else self.base
         if self.g6:                                                                   # 文の頭に決まった文を付け、前後に印を付けて、q_len までに切る。もとの番号 → 語の表の行
             raw = np.asarray(self.gtk.encode(self.g6['text_prefix'] + text).ids, np.int64)
@@ -390,107 +565,218 @@ class Zeiban:
             ids = [self.man['tok']['bos']] + self.tk.encode(text, add_special_tokens=False).ids[:self.man['q_len'] - 2] + [self.man['tok']['eos']]
         q = (r['q_w'].astype(np.float64) @ r['state'](ids) + r['q_b']).reshape(LEVELS, D)
         q = (q / np.maximum(np.linalg.norm(q, axis=1, keepdims=True), 1e-12)).astype(np.float32)
-        leaf, val = self.bmx_top(lex)
-        score = np.zeros(self.n_nodes[4], np.float32)
-        for t in range(LEVELS):
+        docs, vals = self.bmx_top(lex)
+        s = np.zeros(sum(self.n_nodes), np.float32)
+        for t in range(3):
             at, n = self.offs[t], self.n_nodes[t]
             bm = np.zeros(n, np.float32)
-            np.maximum.at(bm, self.leaf_path[leaf, t], val)                           # 節の BMX の点は、その下の葉の点の最大
-            s = (r['scale'][t] * ((self.node[at:at + n] @ q[t]) * self.node_s[at:at + n]) + r['lam'][t] * bm).astype(np.float64)
-            score += (s - (s.max() + math.log(np.exp(s - s.max()).sum()))).astype(np.float32)[self.leaf_path[:, t]]
-        if prefix:
-            score[~np.char.startswith(self.codes, prefix)] = np.float32(-np.inf)
-        for c in skip:                                                                # skip の頭の桁の葉は、候補から外す（呼び手が「どれでもない」と答えた分）
-            score[np.char.startswith(self.codes, c)] = np.float32(-np.inf)
-        if attr_filters and self.attr_schema is not None:
-            score = apply_leaf_attr_filters(score, self.leaf_attr, self.attr_schema, self.man['temp'], attr_filters, attr_mode)
-        idx = np.flatnonzero(score > -np.inf) if (prefix or attr_filters or skip) else np.arange(self.n_nodes[4])
-        top = idx[np.lexsort((idx, -score[idx]))[:k]]
-        return (top, score[top], r, (score, idx)) if full else (top, score[top], r)
+            np.maximum.at(bm, self.doc_path[docs, t], vals)                           # 節の BMX の点は、その下の文書の点の最大
+            x = r['scale'][t] * ((self.node[at:at + n] @ q[t]) * self.node_s[at:at + n]) + r['lam'][t] * bm
+            if self.node_bias is not None:
+                x = x + self.node_bias[at:at + n]
+            x = x.astype(np.float64)
+            s[at:at + n] = (x - (x.max() + math.log(np.exp(x - x.max()).sum()))).astype(np.float32)
+        return {'q': q, 'docs': docs, 'vals': vals, 'r': r, 'ja': r is self.ja, 's': s}
 
-    def respond(self, top, score, fixed=0, reader=None, wide=None, full=None, confirm=False, guided=None, attr_mode='wsoft', asked_attrs=(), cpool=None, skip=()):
-        """上位の候補 → 応答。fixed は、呼び手がもう答えた段の数（prefix の桁 ÷ 2）。reader は predict の返す「読んだ層」（確度の係数を持つ。無ければ、もとの層）。
-        wide は、質問を作る広い候補の (葉の番号, 葉の点)（top を頭に含む、点の高い順の QN 葉。無ければ top と同じ）。full は predict の返す (葉の点の全部, prefix の中の葉の番号)。"""
-        reader = reader or self.base
-        man, lp = self.man, self.leaf_path
-        label = lambda leaf, t: self.labels[self.offs[t] + lp[leaf, t]]
-        desc = lambda leaf: ' > '.join(x for x in (label(leaf, t) for t in range(LEVELS)) if x)
-        label_ja = lambda leaf, t: self.labels_ja[self.offs[t] + lp[leaf, t]] if self.labels_ja and t < 3 else ''     # 8・10 桁の段には日本語が無い
-        desc_ja = lambda leaf: join_nonempty([label_ja(leaf, t) for t in range(3)])
-        with_ja = lambda d, **kv: {**d, **{k: v for k, v in kv.items() if v}}         # 日本語の欄は、文があるときだけ足す
-        duty = lambda leaf: self.duty[self.leaf_duty[leaf]]
-        units = lambda leaf: {} if self.units is None else {'units': list(self.units[self.leaf_units[leaf]])}
-        code = lambda leaf: str(self.codes[leaf])
-        out = {'codes': [code(i) for i in top], 'scores': [float(x) for x in score], 'htsRelease': man['htsRelease']}
+    def score(self, rd, tr, hs6, n, prefix='', skip=(), attr_filters=(), attr_mode='wsoft'):
+        """国ごとの点 → (上位 n 件の葉の番号, 葉の点の全部)。hs6 なら、6 桁を 2・4・6 桁の段だけで決める（8・10 桁の段は、同じ 6 桁の葉の中で正規化する）。"""
+        r, q, lp = rd['r'], rd['q'], tr.leaf_path
+        f, at = [], 0
+        for u in range(2):
+            t, n_u = u + 3, tr.n_fine[u]
+            bm = np.zeros(n_u, np.float32)
+            if len(rd['docs']):                                                       # 8・10 桁の節の BMX の点: コアの文書 → この木の葉 → その葉の道筋の節
+                lv = rd['docs'] if tr.doc_leaf is None else tr.doc_leaf[rd['docs']]
+                ok = lv != NONE
+                np.maximum.at(bm, lp[lv[ok], t], rd['vals'][ok])
+            x = r['scale'][t] * ((tr.node[at:at + n_u] @ q[t]) * tr.node_s[at:at + n_u]) + r['lam'][t] * bm
+            if tr.node_bias is not None:
+                x = x + tr.node_bias[at:at + n_u]
+            if not hs6:
+                x = x.astype(np.float64)
+                x = x - (x.max() + math.log(np.exp(x - x.max()).sum()))
+            f.append(x.astype(np.float32))
+            at += n_u
+        s, o = rd['s'], self.offs
+        c = s[o[0] + lp[:, 0]] + s[o[1] + lp[:, 1]] + s[o[2] + lp[:, 2]]
+        if hs6:                                                                       # 葉の点 = 2・4・6 桁の対数確率の和 + log p(葉 | 6 桁)
+            g = f[0][lp[:, 3]] + f[1][lp[:, 4]]
+            gmx, gsum = group_lse(g, lp[:, 2], self.n_nodes[2])
+            leaf = c + ((g - gmx[lp[:, 2]]).astype(np.float64) - np.log(gsum[lp[:, 2]])).astype(np.float32)
+        else:
+            leaf = c + f[0][lp[:, 3]] + f[1][lp[:, 4]]
+        if prefix:
+            leaf[~np.char.startswith(tr.codes, prefix)] = np.float32(-np.inf)
+        for x in skip:                                                                # skip の頭の桁の葉は、候補から外す（呼び手が「どれでもない」と答えた分）
+            leaf[np.char.startswith(tr.codes, x)] = np.float32(-np.inf)
+        if tr.attr_schema is not None:
+            leaf = apply_leaf_attr_filters(leaf, tr.leaf_attr, tr.attr_schema, self.man['temp'], attr_filters, attr_mode)
+        top = pick(leaf, n)
+        if hs6 and len(top):                                                          # 1 位は、6 桁ごとの確率の和が最大の 6 桁の中で、点が最大の葉
+            mx, sm = group_lse(leaf, lp[:, 2], self.n_nodes[2])
+            alive = np.flatnonzero(mx > -np.inf)
+            h6 = alive[np.argmax(mx[alive].astype(np.float64) + np.log(sm[alive]))]
+            first = pick(leaf, 1, lp[:, 2] == h6)[0]
+            if top[0] != first:
+                top = np.array([first] + [x for x in top if x != first][:len(top) - 1], np.int64)
+        return top, leaf
+
+    # 6 桁（コア）-------------------------------------------------------------------------------------------
+    def node6(self, h, t):
+        """6 桁の節 h の段 t（0〜2）の節の番号。"""
+        return h if t == 2 else self.hs6_up[h, t]
+
+    def label6(self, h, t, ja=False):
+        v = self.labels_ja if ja else self.labels
+        j = self.offs[t] + int(self.node6(h, t))
+        return v[j] if j < len(v) else ''
+
+    def six(self, rd, prefix='', skip=()):
+        """6 桁の候補 (点, 節) の並び（点の高い順、同点は番号の小さい順）。点 = 2・4・6 桁の段の対数確率の和。prefix・skip の 6 桁までの分で絞る。"""
+        s, o, up = rd['s'], self.offs, self.hs6_up
+        sc = s[o[0] + up[:, 0]] + s[o[1] + up[:, 1]] + s[o[2] + np.arange(self.n_nodes[2])]
+        keep = np.char.startswith(self.code6, prefix[:6])
+        for x in skip:
+            if len(x) <= 6:
+                keep &= ~np.char.startswith(self.code6, x)
+        idx = np.flatnonzero(keep)
+        idx = idx[np.lexsort((idx, -sc[idx]))]
+        return sc[idx], idx
+
+    def six_conf(self, cand):
+        """6 桁の確度（コアの係数 calib6）: 段 t ごとに σ(a + b·logit(上位 5 件の m) + c·1 位の点 + e·logit(上位 pool 件の m))。上の段は下の段より低くしない。"""
+        sc, hs = cand
+        if not self.calib6 or not len(hs):
+            return None
+        pool, c = int(self.calib6['pool']), self.calib6['coef']
+        best, first = sc[0], int(hs[0])
+        w = np.exp((sc[:pool] - best).astype(np.float64) / self.man['temp'])
+        lg = lambda x: (lambda x: math.log(x) - math.log1p(-x))(min(max(float(x), 1e-3), 1 - 1e-3))
+
+        def m(n, t):
+            same = np.array([self.node6(int(h), t) == self.node6(first, t) for h in hs[:min(n, len(w))]])
+            return w[:len(same)][same].sum() / w[:len(same)].sum()
+        v = [0.0] * 3
+        for t in reversed(range(3)):
+            z = c[t][0] + c[t][1] * lg(m(5, t)) + c[t][2] * float(best) + c[t][3] * lg(m(pool, t))
+            x = 1 / (1 + math.exp(-z))
+            v[t] = max(x, v[t + 1]) if t < 2 else x
+        return v
+
+    def respond6(self, cand, k, fixed, c6):
+        """6 桁だけの答え（国の小包が無いとき）: 候補（6 桁）・確度・6 桁までの質問。確率は、候補の点 / temp の softmax。"""
+        sc, hs = cand
+        out = {'codes': [str(self.code6[h]) for h in hs[:k]], 'scores': [float(x) for x in sc[:k]]}
+        if not len(hs):
+            return out
+        best, first, temp, tau = sc[0], int(hs[0]), self.man['temp'], self.man['tau']
+
+        def soft(s):
+            w = np.exp((s - best).astype(np.float64) / temp)
+            return w / w.sum()
+        desc = lambda h, ja=False: join_nonempty([self.label6(h, t, ja) for t in range(3)])
+        with_ja = lambda d, **kv: {**d, **{k: v for k, v in kv.items() if v}}
+        p = soft(sc[:k])
+        out['hsCode'] = with_ja({'code': str(self.code6[first]), 'description': desc(first) or ''}, descriptionJa=desc(first, True))
+        out['sixDigit'] = str(self.code6[first])
+        out['confidenceScore'] = c6[2] if c6 else float(p[0])
+        if c6:
+            out['sixDigitConfidence'] = c6[2]
+        out['alternates'] = [with_ja({'code': str(self.code6[h]), 'description': desc(int(h)) or '', 'probabilityMass': float(q)}, descriptionJa=desc(int(h), True)) for h, q in zip(hs[1:k], p[1:])]
+        # 質問（respond の prefix の質問と同じ決まり）: 確度が tau より低い最初の段 t0 の、1 位と t0 の上まで同じ候補が分かれる段。無ければ、広い候補が分かれる最初の段
+        wide = (sc[:QN], hs[:QN])
+        split = lambda pool, start: next((t for t in range(start, 3) if any(self.node6(int(h), t) != self.node6(first, t) for h in pool[1])), None)
+        focus = None
+        t0 = next((t for t in range(min(fixed, 3), 3) if c6[t] < tau), None) if c6 else None
+        if t0 is not None:
+            if t0 == 0:
+                pool = wide
+            else:
+                keep = np.array([self.node6(int(h), t0 - 1) == self.node6(first, t0 - 1) for h in hs], bool)
+                pool = (sc[keep][:QN], hs[keep][:QN])
+            t = split(pool, t0)
+            focus = (t, pool) if t is not None else None
+        if focus is None:
+            t = split(wide, 0)
+            focus = (t, wide) if t is not None else None
+        qs = []
+        if focus:
+            t, pool = focus
+            opts = {}
+            for h, q in zip(pool[1], soft(pool[0])):
+                o = opts.setdefault(int(self.node6(int(h), t)), [int(h), 0.0])
+                o[1] += float(q)
+            d = 2 * t + 2
+            c = c6[t] if c6 else next(iter(opts.values()))[1]
+            qs.append({'digits': d, 'ask': c < tau, 'confidence': c, 'options': [
+                with_ja({'prefix': str(self.code6[h])[:d], 'label': self.label6(h, t), 'code': str(self.code6[h]), 'probabilityMass': q},
+                        labelJa=ja_option_label(self.label6(h, t, True), self.label6(h, 1, True) if t == 2 else '')) for h, q in opts.values()]})
+        out['questions'] = qs
+        return out
+
+    # 応答（国の木）-----------------------------------------------------------------------------------------
+    def respond(self, tr, six, top, leaf, wide, cpool, fixed=0, skip=(), ja=False, confirm=False, guided=False, attr_mode='wsoft', asked_attrs=()):
+        """上位の候補（葉の番号。点は leaf）→ 応答の欄。fixed は呼び手がもう答えた段の数（prefix の桁 ÷ 2）。wide は質問を作る広い候補、cpool は確度の式の m2 を数える広い候補（calib2 の pool 件）。
+        six は、コアの 6 桁の確度（最初の英語の応答で、6 桁を hs6 で決めるとき）。あれば 2・4・6 桁の段の確度はこれにし、8・10 桁の段は 6 桁の確度を超えないようにする。"""
+        temp, tau, lp = self.man['temp'], self.man['tau'], tr.leaf_path
+        out = {}
         if not len(top):
             return out
-        first, best = int(top[0]), float(score[0])
-        p = np.exp((score.astype(np.float64) - best) / man['temp'])
-        p /= p.sum()
+        first, best = int(top[0]), float(leaf[top[0]])
+        soft = lambda idx: (lambda w: w / w.sum())(np.exp((leaf[idx].astype(np.float64) - best) / temp))
+
+        def label(lf, t):
+            v = self.labels if t < 3 else tr.labels
+            j = (self.offs[t] if t < 3 else (tr.n_fine[0] if t == 4 else 0)) + int(lp[lf, t])
+            return v[j] if j < len(v) else ''
+        label_ja = lambda lf, t: self.labels_ja[self.offs[t] + lp[lf, t]] if self.labels_ja and t < 3 else ''     # 8・10 桁の段には日本語が無い
+        desc = lambda lf: ' > '.join(x for x in (label(lf, t) for t in range(LEVELS)) if x)
+        desc_ja = lambda lf: join_nonempty([label_ja(lf, t) for t in range(3)])
+        with_ja = lambda d, **kv: {**d, **{k: v for k, v in kv.items() if v}}         # 日本語の欄は、文があるときだけ足す
+        units = lambda lf: {} if tr.units_of(lf) is None else {'units': tr.units_of(lf)}
+        code = lambda lf: str(tr.codes[lf])
+        p = soft(top)
+        # 段 t の確度 = σ(a + b·logit(m) + c·1 位の点 + d·答えた段の数)。m は、候補の確率のうち 1 位と同じ節の分
+        calib = self.ja['calib'] if ja else (tr.calib or self.calib)
+        mass = lambda idx, pr: [float(pr[lp[idx, t] == lp[first, t]].sum()) for t in range(LEVELS)]
         conf = None
-        if reader['calib']:                                                           # 段 t の確度 = σ(a + b·logit(m) + c·1 位の点 + d·答えた段の数)。m は、候補の確率のうち 1 位と同じ節の分
-            # 目録に calib2 があれば、最初の応答（prefix なし・もとの層）はそちらを使う: 広い候補（cpool = 点の高い順の pool 葉）で数えた m2 の項 e·logit(m2) が足される
-            c2 = man.get('calib2') if (not fixed and reader is self.base and cpool is not None and len(cpool[0])) else None
-            c, conf = (c2['coef'] if c2 else reader['calibPrefix' if fixed else 'calib']), [0.0] * LEVELS
-            lg = lambda m: (lambda m: math.log(m) - math.log1p(-m))(min(max(float(m), 1e-3), 1 - 1e-3))
-            if c2:
-                ct, pc = np.asarray(cpool[0]), np.exp((np.asarray(cpool[1], np.float64) - best) / man['temp'])
-                pc /= pc.sum()
-            for t in reversed(range(LEVELS)):
-                z = c[t][0] + c[t][1] * lg(p[lp[top, t] == lp[first, t]].sum()) + c[t][2] * best + c[t][3] * fixed
-                if c2:
-                    z += c[t][4] * lg(pc[lp[ct, t] == lp[first, t]].sum())
-                x = 1 / (1 + math.exp(-z))
-                conf[t] = x if t == LEVELS - 1 else max(x, conf[t + 1])               # 上の桁の確度は、下の桁より低くしない
-            conf[:fixed] = [1.0] * fixed
-        out.update({'hsCode': with_ja({'code': code(first), 'description': desc(first)}, descriptionJa=desc_ja(first)), 'sixDigit': code(first)[:6], 'confidenceScore': conf[4] if conf else float(p[0])})
+        if calib:
+            c2 = (tr.calib2 or self.calib2) if (not fixed and not ja and len(cpool)) else None
+            conf = level_conf(c2['coef'], mass(top, p), mass(cpool, soft(cpool)), best, fixed) if c2 else \
+                level_conf([r + [0.0] for r in calib[1 if fixed else 0]], mass(top, p), None, best, fixed)
+            if six:
+                conf[:3] = list(six)
+                conf[3] = min(conf[3], conf[2])
+                conf[4] = min(conf[4], conf[3])
+        out['hsCode'] = with_ja({'code': code(first), 'description': desc(first)}, descriptionJa=desc_ja(first))
+        out['sixDigit'] = code(first)[:6]
+        out['confidenceScore'] = conf[4] if conf else float(p[0])
         if conf:
             out['sixDigitConfidence'] = conf[2]
-        out['dutyRate'] = duty(first)
+        if tr.duty:
+            out['dutyRate'] = tr.duty_rate(first)
         out.update(units(first))
-        out['alternates'] = [with_ja({'code': code(i), 'description': desc(i), 'probabilityMass': float(q), 'dutyRate': duty(i), **units(i)}, descriptionJa=desc_ja(i)) for i, q in zip(top[1:], p[1:])]
-        out['questions'] = []
-        if guided is None:
-            guided = self.attr_schema is not None
-        if guided and self.attr_schema is not None:
-            schema = self.attr_schema
-            wt, ws = (np.asarray(wide[0]), np.asarray(wide[1])) if wide is not None else (np.asarray(top), np.asarray(score))
-            pool_n = min(len(wt), int(schema.get('poolSize', 50)))
-            wt, ws = wt[:pool_n], ws[:pool_n]
-            pw = np.exp((ws.astype(np.float64) - best) / man['temp'])
-            pw /= pw.sum()
-
-            emitted = False
-            if fixed == 0 and not asked_attrs and not skip and len(wt) > 1:           # skip つき（「どれでもない」のあと）は、属性の質問を挟まない
-                best_attr = pick_best_ig(wt, pw, self.leaf_attr, schema, asked_attrs, attr_mode)
-                if best_attr is not None:
-                    d = schema['attrs'][best_attr['attr_idx']]
-                    options = []
-                    for vid in best_attr['shown']:
-                        v = d['values'][vid]
-                        options.append({'value': v['id'], 'label': v['label'], 'labelJa': v['labelJa'], 'probabilityMass': float(best_attr['mass'][vid])})
-                    if best_attr['other']:
-                        options.append({
-                            'value': [d['values'][vid]['id'] for vid in best_attr['other']],
-                            'isOther': True,
-                            'label': 'Other',
-                            'labelJa': 'その他',
-                            'probabilityMass': float(sum(best_attr['mass'][vid] for vid in best_attr['other'])),
-                        })
-                    c = conf[4] if conf else float(pw[0])
-                    out['questions'].append({
-                        'kind': 'attribute',
-                        'attr': d['name'],
-                        'prompt': d['prompt'],
-                        'promptJa': d['promptJa'],
-                        'informationGain': best_attr['ig'],
-                        'ask': c < man['tau'],
-                        'confidence': c,
-                        'options': options,
-                    })
-                    emitted = True
-
+        out['alternates'] = [with_ja({'code': code(i), 'description': desc(i), 'probabilityMass': float(q), 'dutyRate': tr.duty_rate(i), **units(i)}, descriptionJa=desc_ja(i)) for i, q in zip(top[1:], p[1:])]
+        qs = out['questions'] = []
+        schema = tr.attr_schema
+        if guided and schema is not None:
+            wt = np.asarray(wide)[:int(schema.get('poolSize', 50))]
+            pw = soft(wt)
             shortlist = int(schema.get('shortlist', 5))
+            emitted = False
+            # Stage 1: 属性の質問（最初の 1 回だけ）。skip つき（6 桁の「どれでもない」のあと）は挟まない
+            if fixed == 0 and not asked_attrs and not skip and len(wt) > 1:
+                ba = pick_best_ig(wt, pw, tr.leaf_attr, schema, asked_attrs, attr_mode)
+                if ba is not None:
+                    d = schema['attrs'][ba['attr_idx']]
+                    options = [{'value': d['values'][v]['id'], 'label': d['values'][v]['label'], 'labelJa': d['values'][v]['labelJa'], 'probabilityMass': float(ba['mass'][v])} for v in ba['shown']]
+                    if ba['other']:
+                        options.append({'value': [d['values'][v]['id'] for v in ba['other']], 'isOther': True, 'label': 'Other', 'labelJa': 'その他',
+                                        'probabilityMass': float(sum(ba['mass'][v] for v in ba['other']))})
+                    c = conf[4] if conf else float(pw[0])
+                    qs.append({'kind': 'attribute', 'attr': d['name'], 'prompt': d['prompt'], 'promptJa': d['promptJa'], 'informationGain': ba['ig'], 'ask': c < tau, 'confidence': c, 'options': options})
+                    emitted = True
+            # Stage 2: 6 桁（最大 5 択・差分の文つき）
             if not emitted and fixed < 3:
                 reps, by6, more = [], {}, False                                       # more: 候補に、5 択に入りきらない 6 桁が残っているか
                 for i, q in zip(wt, pw):
@@ -498,120 +784,104 @@ class Zeiban:
                     if c6 in by6:
                         by6[c6][2] += float(q)
                     elif len(reps) < shortlist:
-                        rec = [c6, int(i), float(q)]
-                        by6[c6] = rec
+                        by6[c6] = rec = [c6, int(i), float(q)]
                         reps.append(rec)
                     else:
                         more = True
                 if len(reps) > 1:
                     seqs = [[x for x in (label(lf, t) for t in range(3)) if x] for _, lf, _ in reps]
-                    diffs = diff_labels(seqs)
                     seqs_ja = [[x for x in (label_ja(lf, t) for t in range(3)) if x] for _, lf, _ in reps]
-                    diffs_ja = diff_labels(seqs_ja)
                     c = conf[2] if conf else reps[0][2]
-                    ask = (conf[2] < man['tau'] or conf[4] < man['tau']) if conf else (reps[0][2] < man['tau'])
-                    out['questions'].append({
-                        'kind': 'heading6',
-                        'digits': 6,
-                        'prompt': 'Which 6-digit product category best matches?',
-                        'promptJa': '最も近い製品区分（6桁）はどれですか？',
-                        'ask': ask,
-                        'confidence': c,
-                        'options': [with_ja({'prefix': c6, 'label': label(lf, 2), 'diffLabel': diff, 'code': code(lf), 'probabilityMass': q, 'dutyRate': duty(lf)},
-                                            labelJa=ja_option_label(label_ja(lf, 2), label_ja(lf, 1)), diffLabelJa=dja if sja else None)
-                                    for (c6, lf, q), diff, sja, dja in zip(reps, diffs, seqs_ja, diffs_ja)],
-                    })
+                    q6 = {'kind': 'heading6', 'digits': 6, 'prompt': 'Which 6-digit product category best matches?', 'promptJa': '最も近い製品区分（6桁）はどれですか？',
+                          'ask': (conf[2] < tau or conf[4] < tau) if conf else reps[0][2] < tau, 'confidence': c,
+                          'options': [with_ja({'prefix': c6, 'label': label(lf, 2), 'diffLabel': diff, 'code': code(lf), 'probabilityMass': q, 'dutyRate': tr.duty_rate(lf)},
+                                              labelJa=ja_option_label(label_ja(lf, 2), label_ja(lf, 1)), diffLabelJa=dja if sja else None)
+                                      for (c6, lf, q), diff, sja, dja in zip(reps, diff_labels(seqs), seqs_ja, diff_labels(seqs_ja))]}
                     if more:                                                          # 5 択のどれでもないとき用: この skip を付けて呼び直すと、次の候補が出る
-                        out['questions'][-1]['noneOfThese'] = {'label': 'None of these', 'labelJa': 'どれでもない', 'skip': list(skip) + [r[0] for r in reps]}
+                        q6['noneOfThese'] = {'label': 'None of these', 'labelJa': 'どれでもない', 'skip': list(skip) + [r[0] for r in reps]}
+                    qs.append(q6)
                     emitted = True
-
-            if not emitted and fixed < 5:
+            # Stage 3（6 桁で決める読み方でない木。米国の小包・前の 1 つの一式）: v0.7.0 と同じ（上位 5 葉・どれでもないは無し）
+            if not emitted and fixed < 5 and not tr.hs6:
                 leaves5 = wt[:shortlist]
                 if len(leaves5) > 1:
                     seqs = [[x for x in (label(int(lf), t) for t in range(LEVELS)) if x] for lf in leaves5]
-                    diffs = diff_labels(seqs)
                     c = conf[4] if conf else float(pw[0])
-                    out['questions'].append({
-                        'kind': 'leaf10',
-                        'digits': 10,
-                        'prompt': 'Which specific 10-digit item description matches?',
-                        'promptJa': '最も近い詳細な品目（10桁）はどれですか？',
-                        'ask': c < man['tau'],
-                        'confidence': c,
-                        'options': [{'prefix': code(int(lf)), 'label': label(int(lf), 4), 'diffLabel': diff, 'code': code(int(lf)), 'probabilityMass': float(q), 'dutyRate': duty(int(lf))}
-                                    for lf, q, diff in zip(leaves5, pw, diffs)],
-                    })
-
-            if reader is self.ja:
-                out['reader'] = 'ja'
+                    qs.append({'kind': 'leaf10', 'digits': 10, 'prompt': 'Which specific 10-digit item description matches?', 'promptJa': '最も近い詳細な品目（10桁）はどれですか？',
+                               'ask': c < tau, 'confidence': c,
+                               'options': [{'prefix': code(int(lf)), 'label': label(int(lf), 4), 'diffLabel': diff, 'code': code(int(lf)), 'probabilityMass': float(q), 'dutyRate': tr.duty_rate(int(lf))}
+                                           for lf, q, diff in zip(leaves5, pw, diff_labels(seqs))]})
+            # Stage 3（hs6 の木。EU）: 決まった頭の桁（6 桁。8 桁を答えたあとは 8 桁）の下の葉の全部から。8 桁の節が 2 つ以上で葉が 5 つを超えるなら、8 桁を先に聞く
+            if not emitted and fixed < 5 and tr.hs6:
+                c1 = code(first)
+                six_leaves = np.flatnonzero(np.char.startswith(tr.codes, c1[:6]))
+                ask8 = fixed < 4 and len(six_leaves) > shortlist and (lp[six_leaves, 3] != lp[six_leaves[0], 3]).any()
+                cands = pick(leaf, len(leaf), np.char.startswith(tr.codes, c1[:8 if fixed >= 4 else 6]))
+                reps = []                                                             # (代表の葉, 確率の合計)。8 桁なら 8 桁の節ごと（代表は点の一番高い葉）
+                for x, q in zip(cands, soft(cands)):
+                    y = next((y for y in reps if ask8 and lp[y[0], 3] == lp[x, 3]), None)
+                    if y:
+                        y[1] += float(q)
+                    else:
+                        reps.append([int(x), float(q)])
+                more = len(reps) > shortlist
+                reps = reps[:shortlist]
+                if len(reps) > 1 or more:
+                    t, d = (3, 8) if ask8 else (4, 10)
+                    seqs = [[x for x in (label(lf, u) for u in range(t + 1)) if x] for lf, _ in reps]
+                    c = conf[t] if conf else reps[0][1]
+                    q = {'kind': 'heading8', 'digits': 8, 'prompt': 'Which 8-digit subheading best matches?', 'promptJa': '最も近い 8 桁の区分はどれですか？'} if ask8 else \
+                        {'kind': 'leaf10', 'digits': 10, 'prompt': 'Which specific 10-digit item description matches?', 'promptJa': '最も近い詳細な品目（10桁）はどれですか？'}
+                    q['ask'] = (conf[3] < tau or conf[4] < tau) if (ask8 and conf) else c < tau     # 8 桁の質問は、8 桁か 10 桁の確度が低いとき聞く
+                    q['confidence'] = c
+                    q['options'] = [{'prefix': code(lf)[:d], 'label': label(lf, t), 'diffLabel': diff, 'code': code(lf), 'probabilityMass': pq, 'dutyRate': tr.duty_rate(lf)}
+                                    for (lf, pq), diff in zip(reps, diff_labels(seqs))]
+                    if more:
+                        q['noneOfThese'] = {'label': 'None of these', 'labelJa': 'どれでもない', 'skip': list(skip) + [code(lf)[:d] for lf, _ in reps]}
+                    qs.append(q)
             return out
-
         # 質問: 確度が tau より低い最初の段 t0 を聞く（自信のある段は飛ばす）。候補は、1 位と t0 の上まで同じ葉のうち、点の高い QN 葉。その候補の頭の桁が分かれる最初の段が質問になる。
         # どの段も確度が tau 以上のとき（と、合わせ込みの無い一式）は、広い候補（上位 QN 葉）が分かれる最初の段。確率は、候補の中での割合
-        wtop, wscore = wide if wide is not None else (top, score)
         split = lambda pool, start: next((t for t in range(start, LEVELS) if (lp[pool, t] != lp[first, t]).any()), None)
-        t, t0 = None, next((t for t in range(fixed, LEVELS) if conf[t] < man['tau']), None) if conf and not confirm else None      # confirm: 自信のある段も飛ばさず、上の段から順に聞く
+        focus = None
+        t0 = next((t for t in range(min(fixed, LEVELS), LEVELS) if conf[t] < tau), None) if conf and not confirm else None      # confirm: 自信のある段も飛ばさず、上の段から順に聞く
         if t0 is not None:
-            wt, ws = np.asarray(wtop), np.asarray(wscore)
-            if t0 and full is not None:                                               # 1 位と t0 の上まで同じ葉から、点の高い QN 葉を取り直す
-                ix = full[1][lp[full[1], t0 - 1] == lp[first, t0 - 1]]
-                pool = ix[np.lexsort((ix, -full[0][ix]))[:QN]]
-                psc = full[0][pool]
-            else:                                                                     # t0 が一番上の段か、葉の点の全部が無い: 広い候補のうち、枝の中のもの
-                keep = lp[wt, t0 - 1] == lp[first, t0 - 1] if t0 else np.ones(len(wt), bool)
-                pool, psc = wt[keep], ws[keep]
+            pool = np.asarray(wide) if t0 == 0 else pick(leaf, QN, lp[:, t0 - 1] == lp[first, t0 - 1])
             t = split(pool, t0)
-            if t is not None:
-                wtop, wscore = pool, psc
-        if t is None:
-            t = split(wtop, 0)
-        pw = np.exp((np.asarray(wscore, np.float64) - best) / man['temp'])
-        pw /= pw.sum()
-        if t is not None:
+            focus = (t, pool) if t is not None else None
+        if focus is None:
+            t = split(np.asarray(wide), 0)
+            focus = (t, np.asarray(wide)) if t is not None else None
+        if focus:
+            t, pool = focus
             opts = {}
-            for i, q in zip(wtop, pw):
+            for i, q in zip(pool, soft(pool)):
                 o = opts.setdefault(int(lp[i, t]), [int(i), 0.0])
                 o[1] += float(q)
             c = conf[t] if conf else next(iter(opts.values()))[1]
-            out['questions'].append({'digits': 2 * t + 2, 'ask': c < man['tau'], 'confidence': c, 'options': [
-                with_ja({'prefix': code(i)[:2 * t + 2], 'label': label(i, t), 'code': code(i), 'probabilityMass': q, 'dutyRate': duty(i)},
+            qs.append({'digits': 2 * t + 2, 'ask': c < tau, 'confidence': c, 'options': [
+                with_ja({'prefix': code(i)[:2 * t + 2], 'label': label(i, t), 'code': code(i), 'probabilityMass': q, 'dutyRate': tr.duty_rate(i)},
                         labelJa=ja_option_label(label_ja(i, t), label_ja(i, 1) if t == 2 else '')) for i, q in opts.values()]})
-        if reader is self.ja:
-            out['reader'] = 'ja'                                                      # 2 つ目の層（日本語）で読んだ印。もとの層で読んだ応答には付けない
         return out
 
-    def classify(self, item, k=5):
-        """入力の 1 件（name・material・categories・description・prefix・skip・attrs・questionMode・attrMode）→ 応答。"""
-        if not isinstance(item, dict):
-            raise ValueError('text か name が要る')
-        prefix = '' if item.get('prefix') is None else item['prefix']
-        if not (isinstance(prefix, str) and (prefix == '' or prefix.isascii() and prefix.isdigit() and len(prefix) in (2, 4, 6, 8, 10))):
-            raise ValueError('prefix は 2・4・6・8・10 桁の数字')
-        skip = [] if item.get('skip') is None else item['skip']
-        if not (isinstance(skip, list) and all(isinstance(c, str) and c.isascii() and c.isdigit() and len(c) in (2, 4, 6, 8, 10) for c in skip)):
-            raise ValueError('skip は 2・4・6・8・10 桁の数字の並び')
-        attr_mode = item.get('attrMode')
-        if attr_mode is None:
-            attr_mode = 'wsoft'
-        elif attr_mode not in ('wsoft', 'soft', 'hard'):
-            raise ValueError(f'不明な attrMode: {attr_mode}')
+    def attr_req(self, item, tr):
+        """要求の questionMode・attrs → (誘導の質問か, 答えた属性, 属性の絞り込み)。属性表は国の木ごと。"""
         q_mode = item.get('questionMode')
         if q_mode is None or q_mode == 'guided':
-            guided = self.attr_schema is not None
+            guided = tr.attr_schema is not None
         elif q_mode == 'prefix':
             guided = False
         else:
             raise ValueError(f'不明な questionMode: {q_mode}')
-
         asked_attrs, attr_filters = [], []
         av = item.get('attrs')
         if av is not None:
             if not isinstance(av, dict):
                 raise ValueError('attrs は JSON オブジェクトである必要がある')
             if av:
-                if self.attr_schema is None:
+                if tr.attr_schema is None:
                     raise ValueError('この一式には属性表がない')
-                by_name = {d['name']: (i, d) for i, d in enumerate(self.attr_schema['attrs'])}
+                by_name = {d['name']: (i, d) for i, d in enumerate(tr.attr_schema['attrs'])}
                 for ak, val in av.items():
                     if ak not in by_name:
                         raise ValueError(f'不明な属性: {ak}')
@@ -644,14 +914,70 @@ class Zeiban:
                     else:
                         raise ValueError(f'attrs の値が不正: {ak}')
                 attr_filters.sort(key=lambda x: x[0])
+        return guided, asked_attrs, attr_filters
 
+    def classify(self, item, k=5):
+        """入力の 1 件（name・material・categories・description・prefix・skip・attrs・questionMode・attrMode・tariff）→ 応答。
+        tariff は国の名前（"us"・"eu"）か、名前の並び（国ごとの答えを "tariffs" に入れる）。無ければ、小包が 1 つならそれ、無ければ 6 桁だけの答え。"""
+        if not isinstance(item, dict):
+            raise ValueError('text か name が要る')
         text, lex = build(item)
-        pool_size = max(QN, int(self.attr_schema.get('poolSize', 50))) if (guided and self.attr_schema is not None) else QN
-        cal = int((self.man.get('calib2') or {}).get('pool', 0)) if not prefix else 0   # 確度の式が広い候補を使う一式では、その数まで取る
-        top, score, reader, full = self.predict(text, lex, max(k, pool_size, cal), prefix, full=True, attr_filters=attr_filters, attr_mode=attr_mode, skip=skip)
-        wn = max(k, pool_size)                                                        # 質問を作る広い候補の件数は、calib2 の無い一式と同じ
-        return self.respond(top[:k], score[:k], len(prefix) // 2, reader, (top[:wn], score[:wn]), full, item.get('confirm') is True, guided=guided, attr_mode=attr_mode, asked_attrs=asked_attrs,
-                            cpool=(top[:cal], score[:cal]), skip=skip)
+        prefix = '' if item.get('prefix') is None else item['prefix']
+        if not (isinstance(prefix, str) and (prefix == '' or prefix.isascii() and prefix.isdigit() and len(prefix) in (2, 4, 6, 8, 10))):
+            raise ValueError('prefix は 2・4・6・8・10 桁の数字')
+        skip = [] if item.get('skip') is None else item['skip']
+        if not (isinstance(skip, list) and all(isinstance(c, str) and c.isascii() and c.isdigit() and len(c) in (2, 4, 6, 8, 10) for c in skip)):
+            raise ValueError('skip は 2・4・6・8・10 桁の数字の並び')
+        attr_mode = 'wsoft' if item.get('attrMode') is None else item['attrMode']
+        if attr_mode not in ('wsoft', 'soft', 'hard'):
+            raise ValueError(f'不明な attrMode: {attr_mode}')
+        tv = item.get('tariff')
+        named, multi = tv is not None, isinstance(tv, list)
+        if tv is None:
+            trees = [t for t in [self.default_tree()] if t is not None]
+        elif isinstance(tv, str):
+            trees = [self.tree(tv)]
+        elif isinstance(tv, list) and tv:
+            trees = []
+            for x in tv:
+                if not isinstance(x, str):
+                    raise ValueError('tariff は国の名前か、名前の並び')
+                t = self.tree(x)
+                if t not in trees:
+                    trees.append(t)
+        else:
+            raise ValueError('tariff は国の名前か、名前の並び')
+        rd = self.read(text, lex)
+        cand = self.six(rd, prefix, skip)
+        c6 = self.six_conf(cand) if not prefix and not rd['ja'] else None             # 6 桁の確度の係数は、最初の英語の応答だけ
+        ja6 = bool(self.core_id) and is_ja(lex, JA6_SHARE)                            # 分けた形の一式への日本語の入力は、どの木でも 6 桁をコアの決め方にする
+        o = self.respond6(cand, k, len(prefix) // 2, c6) if not trees else {}
+        outs = {}
+        for tr in trees:
+            guided, asked_attrs, attr_filters = self.attr_req(item, tr)
+            pool_size = max(QN, int(tr.attr_schema.get('poolSize', 50))) if guided else QN
+            c2 = tr.calib2 or self.calib2
+            cal = int(c2['pool']) if (c2 and not prefix) else 0                       # 確度の式が広い候補を使う一式では、その数まで取る
+            hs6 = tr.hs6 or ja6
+            top, leaf = self.score(rd, tr, hs6, max(k, pool_size, cal), prefix, skip, attr_filters, attr_mode)
+            t = {'codes': [str(tr.codes[i]) for i in top[:k]], 'scores': [float(leaf[i]) for i in top[:k]], 'htsRelease': tr.release}
+            t.update(self.respond(tr, c6 if hs6 else None, top[:k], leaf, top[:max(k, pool_size)], top[:cal], len(prefix) // 2, skip, rd['ja'],
+                                  item.get('confirm') is True, guided, attr_mode, asked_attrs))
+            if multi:
+                outs[tr.id] = t
+            else:
+                if named or self.core_id:                                             # 国の名前は、要求が挙げたときと分けた形のときに足す
+                    t['tariff'] = tr.id
+                o = t
+        if multi:                                                                     # 国ごとの答えと、共通の 6 桁の欄（コアの 1 位と確度）
+            o = {'tariffs': outs}
+            if len(cand[1]):
+                o['sixDigit'] = str(self.code6[cand[1][0]])
+            if c6:
+                o['sixDigitConfidence'] = c6[2]
+        if rd['ja']:
+            o['reader'] = 'ja'                                                        # 2 つ目の層（日本語）で読んだ印
+        return o
 
 
 def demo():
@@ -708,13 +1034,21 @@ def demo():
     w8 = np.exp(-(np.arange(8, dtype=np.float64) * 0.2) / 2.0)
     bi = pick_best_ig(pool8, w8 / w8.sum(), la8, demo_schema, [], 'wsoft')
     assert bi is not None and bi['attr_idx'] == 0 and len(bi['shown']) == 5 and len(bi['other']) == 3
+    # 国の木: 6 桁ごとの LSE・上位の選び方・確度の式（Rust の group_lse・pick・level_conf と同じ決まり）
+    gx = np.array([0.0, -1.0, -np.inf, 2.0], np.float32)
+    gm, gs = group_lse(gx, np.array([0, 0, 1, 2]), 4)
+    assert list(gm[:3]) == [0.0, -np.inf, 2.0] and abs(gs[0] - (1 + math.exp(-1))) < 1e-12 and gs[1] == 0 and gm[3] == -np.inf
+    assert list(pick(np.array([1.0, 3.0, 3.0, -np.inf], np.float32), 3)) == [1, 2, 0]
+    assert list(pick(np.array([1.0, 3.0, 3.0, -np.inf], np.float32), 5, np.array([True, False, True, True]))) == [2, 0]
+    lc = level_conf([[0.0, 1.0, 0.0, 0.0, 0.0]] * 5, [0.9, 0.8, 0.7, 0.6, 0.5], None, 0.0, 2)
+    assert lc[:2] == [1.0, 1.0] and abs(lc[4] - 0.5) < 1e-9 and lc[2] >= lc[3] >= lc[4]
     print('demo ok')
 
 
 def main():
-    ap = argparse.ArgumentParser(description='zeiban: 商品の文から米国 HTS の 10 桁を出す（標準入力に 1 行 1 件の JSON）')
+    ap = argparse.ArgumentParser(description='zeiban: 商品の文から HS の 6 桁と、国の関税表の 8・10 桁を出す（標準入力に 1 行 1 件の JSON）')
     ap.add_argument('bundle', help='zeiban.bin と zeiban.json のあるフォルダ。demo と書くと自己確認だけ')
-    ap.add_argument('encoder', nargs='?', help='transformers で読むエンコーダのフォルダ（リリースの zeiban-encoder。先頭 6 層の読み手の一式では要らない）')
+    ap.add_argument('encoder', nargs='?', help='transformers で読むエンコーダのフォルダ（3 層の読み手の古い一式だけ。いまの一式では要らない）')
     ap.add_argument('-k', type=int, default=5, help='上位の件数')
     a = ap.parse_args()
     if a.bundle == 'demo':
@@ -724,6 +1058,8 @@ def main():
         if line.strip():
             try:                                            # 不正な行で止まらない: その行の代わりに {"error": 理由} を返して、次の行へ
                 o = z.classify(json.loads(line), a.k)
+            except MissingTariff as e:                      # 国の小包が無い: 呼び手が取って置けば、次の要求で読む
+                o = {'error': str(e), 'missingTariff': e.id}
             except Exception as e:
                 o = {'error': str(e) or type(e).__name__}
             print(json.dumps(o, ensure_ascii=False), flush=True)

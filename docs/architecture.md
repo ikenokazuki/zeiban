@@ -139,7 +139,7 @@
 |---|---|---|
 | 実行ファイル（`zeiban <フォルダ>`） | `rs/src/main.rs` を組んだもの。x86-64 は AVX2、ARM64 は NEON、ほかは素の計算 | コアのフォルダと、環境変数 `ZEIBAN_TARIFFS`（パスの並び）の `tariff-<国>.json` |
 | WebAssembly（`zeiban.wasm`） | 同じソース。スレッド 1 本 | 呼び手が `zb_load_tariff` で小包を渡す。要求の国の小包がまだ無ければ、`zb_classify` が 2 を返す |
-| Python の参照実装（`py/zeiban.py`） | torch と numpy。照合用 | 1 つの一式だけを読む（コアと小包は `hts/split.py join` で 1 つに戻せる） |
+| Python の参照実装（`py/zeiban.py`） | torch と numpy。照合用 | 実行ファイルと同じ（コアのフォルダと `ZEIBAN_TARIFFS`。前の 1 つの一式も読む） |
 
 | パッケージ | 中身 |
 |---|---|

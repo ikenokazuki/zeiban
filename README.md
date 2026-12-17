@@ -75,7 +75,7 @@ const r = z.classify({ name: 'Mens crew neck t-shirt', material: '100% cotton, k
 
 - **Rust の実行ファイル**（下の 1〜3）: 速くて小さい。Rust で組み立てるか、[Releases](https://github.com/ikenokazuki/zeiban/releases/tag/v0.8.0) の `zeiban-linux-x86_64` を置く。
 - **WebAssembly**（[下の節](#webassembly-で使う)）: 組み立てが要らない。JavaScript の実行環境の中で、別のプロセスなしに動く。
-- Python の参照用の実装（`py/zeiban.py`。torch と numpy で同じ計算を書いたもの）は、前の 1 つの一式の形（`v0.7.0` まで）だけを読む（[下の節](#python-で使う)）。
+- Python の参照用の実装（`py/zeiban.py`。torch と numpy で同じ計算を書いたもの）も、コアと小包の形と前の 1 つの一式の形の両方を読む（[下の節](#python-で使う)）。
 
 ### 1. 実行ファイルを作る
 
@@ -371,17 +371,17 @@ console.log(r.hsCode.code, r.sixDigit, r.dutyRate.general);   // 4202921500 4202
 
 ### Python で使う
 
-`py/zeiban.py` は、前の 1 つの一式の形（`v0.7.0` まで）を読む Python の参照用の実装（pip のパッケージ `zeiban` は、これとは別に、実行ファイルを入れたもの。[使い方](#使い方)の冒頭）。`v0.8.0` のコアと小包は読まない。コアと米国の小包は `python3 hts/split.py join <フォルダ> us <出すフォルダ>` で 1 つの一式に戻せる（答えは `v0.7.0` と同じ形になり、日本語の入力の 6 桁の切り替えは効かない）。24 層の読み手を torch（FP32）で、残り（語の一致の点・木の採点・確度・属性/誘導質問）を numpy で計算する。語の区切りの定義（`tokenizer.json`・`bmx-tokenizer.json`）を、一式と同じフォルダに置く。
+`py/zeiban.py` は Python の参照用の実装（pip のパッケージ `zeiban` は、これとは別に、実行ファイルを入れたもの。[使い方](#使い方)の冒頭）。実行ファイルと同じく、コアと国の小包の形（`v0.8.0`）も、前の 1 つの一式の形（`v0.7.0` まで）も読む。小包は、コアと同じフォルダと、環境変数 `ZEIBAN_TARIFFS`（パスの並び）から探す（入っていない国の小包は取りに行かず、`MissingTariff` になる）。要求の `tariff` の扱いも実行ファイルと同じ。24 層の読み手を torch（FP32）で、残り（語の一致の点・木の採点・確度・属性/誘導質問）を numpy で計算する。語の区切りの定義（`tokenizer.json`・`bmx-tokenizer.json`）を、コアと同じフォルダに置く。
 
 ```sh
 pip install numpy torch tokenizers
 
-# リポジトリの直下で。v0.7.0 の一式（zeiban.bin・zeiban.json）と語の区切りの定義を 1 つのフォルダに
-mkdir -p bundle070 && cd bundle070
-for f in zeiban.bin zeiban.json tokenizer.json bmx-tokenizer.json; do curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.7.0/$f; done
+# リポジトリの直下で。v0.8.0 のコア（zeiban.bin・zeiban.json）・米国の小包・語の区切りの定義を 1 つのフォルダに
+mkdir -p bundle && cd bundle
+for f in zeiban.bin zeiban.json tariff-us.json tariff-us.bin tokenizer.json bmx-tokenizer.json; do curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.8.0/$f; done
 cd ..
 
-echo '{"name": "Womens tote bag"}' | python3 py/zeiban.py bundle070
+echo '{"name": "Womens tote bag"}' | python3 py/zeiban.py bundle
 ```
 
 Python のコードから:
@@ -391,17 +391,17 @@ import sys
 sys.path.insert(0, 'py')
 from zeiban import Zeiban
 
-z = Zeiban('bundle070')
+z = Zeiban('bundle')
 r = z.classify({'name': 'Womens tote bag', 'material': 'cotton canvas'})
 print(r['hsCode']['code'], r['sixDigit'], r['dutyRate']['general'])   # 4202921500 420292 6.3%
 ```
 
-- 答えは、Rust 実行ファイルの `ZEIBAN_FP32=1` と `16/16` 一致（追跡 4 件含め最大スコア差 `5.9e-05`）。既定の `AVX2 int8`（`K=64`）経路は 24 層の動的 `int8` 丸め境界差によりスコア差が最大 `0.31` 出る場合があるが、16 件中 Top-1 `15/16`・質問 `16/16` 一致を確認している。前の版の一式も読める（[CHANGELOG.md](CHANGELOG.md#前の版の一式を使う)）。
+- 答えは、Rust の実行ファイルを `ZEIBAN_FP32=1` で動かしたときと、開発用の 15 行（英語 10・日本語 5）から作った 200 の要求（米国・EU・両方・コアだけ・`v0.7.0` の一式。答えたあとの呼び直し・頭の桁の指定・誤った要求を含む）で、欄・文・質問が全部一致する（点の差は最大 `8.2e-05`）。既定の `AVX2 int8`（`K=64`）経路は 24 層の動的 `int8` 丸め境界差によりスコア差が最大 `0.31` 出る場合があるが、16 件中 Top-1 `15/16`・質問 `16/16` 一致を確認している（`v0.7.0` の一式で測った値。米国の英語の応答は `v0.7.0` と同じ）。前の版の一式も読める（[CHANGELOG.md](CHANGELOG.md#前の版の一式を使う)）。
 - 確かめた版: Python 3.11・torch 2.9（CPU）・numpy 2.4・tokenizers 0.22。メモリ使用量や軽さが要る場合は Rust の実行ファイルを使う。
 
 ### Hugging Face から取る
 
-`v0.7.0` の 1 つの一式を、Hugging Face にも置いてある: <https://huggingface.co/ikeno-ada/zeiban>。一式・語の区切りの定義・`zeiban.py` が 1 つのフォルダに入っているので、リポジトリの clone もリリースの取得も要らない。`v0.8.0` のコアと国の小包は、Hugging Face には置いていない（GitHub のリリースと、pip・npm のパッケージで配る）。
+`v0.8.0` のコア・米国と EU の小包を、Hugging Face にも置いてある: <https://huggingface.co/ikeno-ada/zeiban>。コア・小包・語の区切りの定義・`zeiban.py` が 1 つのフォルダに入っているので、リポジトリの clone もリリースの取得も要らない。小包が 2 つ入っているので、要求で `tariff` を選ぶ（選ばないとエラーになる）。
 
 ```sh
 pip install numpy torch tokenizers huggingface_hub
@@ -416,11 +416,11 @@ sys.path.insert(0, d)
 from zeiban import Zeiban
 
 z = Zeiban(d)
-r = z.classify({'name': 'Womens tote bag', 'material': 'cotton canvas'})
+r = z.classify({'name': 'Womens tote bag', 'material': 'cotton canvas', 'tariff': 'us'})
 print(r['hsCode']['code'], r['sixDigit'], r['dutyRate']['general'])   # 4202921500 420292 6.3%
 ```
 
-中身はリリース `v0.7.0` と同じ（`zeiban.bin`・`zeiban.json` の sha256 が一致）。いまの実行ファイルでも、ここから取った `zeiban.bin` と `zeiban.json` をそのまま渡せる（応答は、質問の欄も含めて `v0.7.0` と同じ）。過去の版はリビジョン `v0.6.2`・`v0.6.1`・`v0.6.0`・`v0.5.1`・`v0.5.0`・`v0.4.0`・`v0.2.1` にある（`v0.3.0` は GitHub のリリースだけ）。
+中身はリリース `v0.8.0` と同じ（コアと小包の sha256 が一致）。実行ファイルにも、このフォルダをそのまま渡せる。過去の版はリビジョン `v0.7.0`・`v0.6.2`・`v0.6.1`・`v0.6.0`・`v0.5.1`・`v0.5.0`・`v0.4.0`・`v0.2.1` にある（`v0.7.0` までは 1 つの一式。`v0.3.0` は GitHub のリリースだけ）。
 
 ## 精度
 

@@ -140,7 +140,7 @@ Nothing was retrained: the EU schedule sits on top of the model trained on the U
 |---|---|---|
 | Executable (`zeiban <folder>`) | built from `rs/src/main.rs`; AVX2 on x86-64, NEON on ARM64, plain Rust elsewhere | `tariff-<name>.json` in the core folder and in the folders of `ZEIBAN_TARIFFS` (a path list) |
 | WebAssembly (`zeiban.wasm`) | the same source, one thread | the caller passes packs with `zb_load_tariff`; `zb_classify` returns 2 when the requested pack is not loaded yet |
-| Python reference (`py/zeiban.py`) | torch and numpy, for cross-checking | single bundles only (`hts/split.py join` turns a core and its pack back into one) |
+| Python reference (`py/zeiban.py`) | torch and numpy, for cross-checking | as the executable (the core folder and `ZEIBAN_TARIFFS`; earlier one-file bundles too) |
 
 | Package | Contents |
 |---|---|
