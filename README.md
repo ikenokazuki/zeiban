@@ -11,7 +11,7 @@
 - **答えの形**: コード・校正済み確度・代わりの候補・基本の税率（米国だけ）に、**確認の質問**を付けて返す。質問は、属性 → 6 桁 → 10 桁（EU は 6 桁のあと 8 桁 → 10 桁。どれも最大 5 択）。質問の文と、6 桁までの品名・選択肢には日本語が付く（日本の関税率表の文。8・10 桁は英語だけ。[日本語の品名](#日本語の品名)）。6 桁の選択肢がどれも合わないときは、「どれでもない」で次の候補に進める（[質問と呼び直し](#質問と呼び直し)）。
 - **改訂に付いていく仕組み**: 米国の版を毎日、EU の表を毎週見張り、版ごとの写しと差分を残している。表（木・行の文・税率・属性）は重みではなくデータとして持ち、改訂のときは、その国の小包だけを再学習なしに作り直す（[改訂への追従](#改訂への追従)）。
 - **英語と日本語**の商品文を受け付ける。多言語の読み手 1 つで読む。日本語の入力では、どの国でも 6 桁をコアが決める（[日本語での評価](#日本語での評価)）。
-- **動かし方**: Rust の実行ファイル（速い・小さい）と WebAssembly。pip と npm のパッケージは、そのどちらかを包んだもの。さらに **任意の参照コンパニオン（`zeiban-ref.sqlite` `22.2 MB` + 標準ライブラリのみ `py/zeiban_ref.py`）** で USITC 法定注記（117 件）と公開 CBP 裁定例（38,825 件）をオフライン検索できる。
+- **動かし方**: Rust の実行ファイル（速い・小さい）と WebAssembly。pip と npm のパッケージは、そのどちらかを包んだもの。さらに **任意の参照コンパニオン（`zeiban-ref.sqlite` `22.2 MB` + 標準ライブラリのみ `py/zeiban_ref.py`）** で USITC 法定注記（117 件）と公開 CBP 裁定例（38,824 件）をオフライン検索できる。
 
 > **先に知っておいてほしいこと**
 >
@@ -114,9 +114,9 @@ echo "4bf30310a19909e1e11753c0e696dcc7c1c765a30eff8139dc68af52bf09c3bf  tariff-e
 任意の公式根拠参照データベース（SQLite FTS5 コンパニオンパック）を使う場合は、追加で以下を取る（無くても推論できる）:
 
 ```sh
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.7.0-ref-v60n30/zeiban-ref.sqlite
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.7.0-ref-v60n30/NOTICE.ref-pack.txt
-echo "fc6acdef70134626f7604842d8c417f356116ad3cc6944a7cc658df79b8c2c2a  zeiban-ref.sqlite" | sha256sum -c
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.8.2-ref-v60n41/zeiban-ref.sqlite
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.8.2-ref-v60n41/NOTICE.ref-pack.txt
+echo "8f1df7e80a6ff35fce8a261f6f367b3b4a5615c8c0ee7c1b0659a49e9c68ab90  zeiban-ref.sqlite" | sha256sum -c
 echo "b65971d8da1973f80a7adedc11943916b84ea608c03bf3ff23304866219f5c5a  NOTICE.ref-pack.txt" | sha256sum -c
 ```
 
@@ -301,7 +301,7 @@ echo '{"name": "Womens tote bag", "tariff": "us", "skip": ["420292", "420291", "
 
 低確度案件の確認や公式根拠（部の注・類の注・過去の CBP 裁定例）の参照向けに、標準 Python 3 のみで動くコンパニオンヘルパー [`py/zeiban_ref.py`](py/zeiban_ref.py) と読み取り専用データベース `zeiban-ref.sqlite`（`22.25 MB`・匿名メモリ増分 `RssAnon +0 KB`）を別途配布している。
 
-- **中身**: USITC `2026HTSRev22` 法定注記（部注・類注 `117` 件、パブリックドメイン）＋ 公開 CBP 裁定データセット `fklc/cbp-rulings-past-2012` の非評価用学習側（`2025-10-01` 未満の `38,828` 件から、公報で取り消し・変更された判例 2 件（行 3 件）を除いた `38,825` 件。MIT License・評価データ隔離済み）。
+- **中身**: USITC `2026HTSRev22` 法定注記（部注・類注 `117` 件、パブリックドメイン）＋ 公開 CBP 裁定データセット `fklc/cbp-rulings-past-2012` の非評価用学習側（`2025-10-01` 未満の `38,828` 件から、公報で取り消し・変更された判例 3 件（行 4 件）を除いた `38,824` 件。MIT License・評価データ隔離済み）。
 - **性能**: `search` p50 `20.1 ms`（p95 `43.5 ms`）、`enrich` p50 `19.3 ms`（p95 `47.4 ms`）。`zeiban` 本体と独立してパイプ接続でき、本体推論の速度・精度・メモリには一切影響しない（`review` 送りの案件にだけ候補関連裁定例 `94.1%`・法定注記 `100%` を付与可能）。
 
 ```sh

@@ -11,7 +11,7 @@ The current version is `v0.8.2`. This file describes the current version only. W
 - **Answers with its doubts**: the code, calibrated confidence, alternates, the basic duty rate (US only), and **clarifying questions**: attribute → 6 digits → 10 digits (for the EU, 8 digits → 10 digits after the 6), at most 5 options each; the question text, and names up to 6 digits, also come in Japanese (the wording of Japan's tariff schedule; 8 and 10 digits are English only, see [Japanese names](#japanese-names)); when no option fits, "none of these" moves on to the next candidates ([Questions and follow-up calls](#questions-and-follow-up-calls)).
 - **Follows tariff revisions**: watchers archive every US release (daily) and the EU tariff (weekly) with their diffs. The tables (tree, row texts, duty rates, attributes) are data, not weights; on a revision, only that country's pack is rebuilt, without retraining ([Following tariff revisions](#following-tariff-revisions)).
 - **English and Japanese** product texts, read by one multilingual reader. For Japanese input, the core decides the 6 digits for every country ([Japanese](#japanese)).
-- **Runtimes + optional reference companion**: native Rust binary and WebAssembly (the pip and npm packages wrap one of them), plus an optional stdlib-only SQLite FTS5 companion (**`zeiban-ref.sqlite`**, `22.2 MB`, `py/zeiban_ref.py`) for offline search of USITC legal notes (`117`) and public CBP rulings (`38,825`).
+- **Runtimes + optional reference companion**: native Rust binary and WebAssembly (the pip and npm packages wrap one of them), plus an optional stdlib-only SQLite FTS5 companion (**`zeiban-ref.sqlite`**, `22.2 MB`, `py/zeiban_ref.py`) for offline search of USITC legal notes (`117`) and public CBP rulings (`38,824`).
 
 This file is a shorter English version of the [Japanese README](README.md), which is the complete write-up.
 
@@ -114,9 +114,9 @@ A pack is read only when its `coreTreeId` matches the core's `treeId` (with anot
 Optionally, download the SQLite FTS5 reference companion pack (`zeiban-ref.sqlite`) for offline USITC legal notes and CBP rulings (not required for inference):
 
 ```sh
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.7.0-ref-v60n30/zeiban-ref.sqlite
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.7.0-ref-v60n30/NOTICE.ref-pack.txt
-echo "fc6acdef70134626f7604842d8c417f356116ad3cc6944a7cc658df79b8c2c2a  zeiban-ref.sqlite" | sha256sum -c
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.8.2-ref-v60n41/zeiban-ref.sqlite
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.8.2-ref-v60n41/NOTICE.ref-pack.txt
+echo "8f1df7e80a6ff35fce8a261f6f367b3b4a5615c8c0ee7c1b0659a49e9c68ab90  zeiban-ref.sqlite" | sha256sum -c
 echo "b65971d8da1973f80a7adedc11943916b84ea608c03bf3ff23304866219f5c5a  NOTICE.ref-pack.txt" | sha256sum -c
 ```
 
@@ -296,7 +296,7 @@ Choose the line from the band table in [Calibration](#calibration) (at `sixDigit
 
 For low-confidence review and legal verification, [`py/zeiban_ref.py`](py/zeiban_ref.py) (Python 3 stdlib only, zero external packages) queries the optional read-only SQLite FTS5 pack `zeiban-ref.sqlite` (`22.25 MB`, `+0 KB` anonymous RAM):
 
-- **Contents**: `117` USITC `2026HTSRev22` section/chapter legal notes & exclusion clauses (Public Domain) + `38,825` non-reserved training rulings (`< 2025-10-01`; the `38,828` training rows minus 3 rows of 2 rulings revoked or modified in the Customs Bulletin) from `fklc/cbp-rulings-past-2012` (MIT License; strictly isolated from all eval splits).
+- **Contents**: `117` USITC `2026HTSRev22` section/chapter legal notes & exclusion clauses (Public Domain) + `38,824` non-reserved training rulings (`< 2025-10-01`; the `38,828` training rows minus 4 rows of 3 rulings revoked or modified in the Customs Bulletin) from `fklc/cbp-rulings-past-2012` (MIT License; strictly isolated from all eval splits).
 - **Performance**: `search` p50 `20.1 ms` / p95 `43.5 ms`; `enrich` p50 `19.3 ms` / p95 `47.4 ms`. Completely independent from core `zeiban` inference latency, memory, and scores.
 
 ```sh
