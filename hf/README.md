@@ -32,11 +32,11 @@ Code, the Rust runtime (`zeiban-linux-x86_64`), the SIMD128 WebAssembly build (`
 
 > **Read this first.**
 >
-> - **EU 8 and 10 digits are meant to be settled by questions.** They are not trained: within a 6-digit code, their order comes only from word overlap and a prior weight on "Other" lines. On UK rulings, top-1 without questions is `46.6%` at 8 digits and `41.5%` at 10 digits (`70.0%` at 6 digits). After the 6 digits, answering the 8- and 10-digit questions correctly always reaches the 10 digits (`1.2` questions on average). The EU pack has no duty rates or units.
+> - **EU 8 and 10 digits are still meant to be settled by questions.** The EU pack's 8- and 10-digit nodes and structure priors (`Other` and last-branch) are trained on the training side of UK rulings (with the core frozen and the cross-country 8/10-digit `doc_leaf` BMX disabled). On held-out UK rulings, top-1 without questions is `48.8%` at 8 digits (`74.6%` in top 5) and `47.1%` at 10 digits (`72.3%` in top 5; `70.0%` at 6 digits; `v0.8.0`: `46.6%` / `41.4%`). After the 6 digits, answering the 8- and 10-digit questions correctly always reaches the 10 digits (`1.2` questions on average, at most `7`). The EU pack has no duty rates or units.
 > - Even for the US, the top-1 10-digit code is not accurate enough to file a customs entry as is. Use the 6-digit code, calibrated confidence, alternates, and the guided questions (answering them correctly raises main English 10-digit accuracy from `40.8%` to `76.0%` in <=3 turns with ~`4.3` options/turn).
 > - Read the confidence mainly at 6 digits: `sixDigitConfidence >= 0.9` is given to `146` of `720` test items and is right `95.2%` of the time. At 10 digits, `confidenceScore >= 0.9` is given to `20` of `622` items and is right `80.0%` of the time.
 > - This is not legal advice or a customs ruling. Duty rates are the basic columns of the US tariff schedule and do not include additional duties.
-> - The current version is `v0.8.0`. Earlier versions are at revisions `v0.7.0`, `v0.6.2`, `v0.6.1`, `v0.6.0`, `v0.5.1`, `v0.5.0`, `v0.4.0`, and `v0.2.1` (one-file US bundles; `v0.2.1`: `61.0 MB`, `6–36 ms`); `v0.3.0` is on GitHub Releases only.
+> - The current version is `v0.8.2`. Earlier versions are at revisions `v0.8.0`, `v0.7.0`, `v0.6.2`, `v0.6.1`, `v0.6.0`, `v0.5.1`, `v0.5.0`, `v0.4.0`, and `v0.2.1` (one-file US bundles; `v0.2.1`: `61.0 MB`, `6–36 ms`); `v0.3.0` is on GitHub Releases only.
 
 ## Use with Python
 
@@ -92,16 +92,16 @@ Response fields: `hsCode`, `sixDigit`, `confidenceScore`, `sixDigitConfidence`, 
 
 The Python runtime executes the 24-layer reader in PyTorch (FP32) and the tree/BMX/calibration/guided questions in NumPy. Against the Rust binary with `ZEIBAN_FP32=1`, every field, text and question matched on 200 requests built from 15 development rows (US, EU, both, core only, and the `v0.7.0` bundle; max score difference `8.2e-05`). The default `AVX2 int8` path has up to `~0.2–0.3` score difference from 24-layer dynamic `int8` rounding boundaries. For lower memory and faster inference, use the pip or npm package, or the Rust binary or `zeiban.wasm` (with SIMD128) from the GitHub release with the files of this repository.
 
-## Files (`v0.8.0`)
+## Files (`v0.8.2`)
 
 | File | Bytes | SHA-256 | Content |
 |---|---:|---|---|
 | `zeiban.bin` | 74,985,864 | `3b7b20e25ae6b5739031153b4f2ac227ade7339c6d1d7c23d17b5be27d7f4be0` | Core: 24-layer mixed 2/4-bit reader (`k128_v1`), tree and node vectors up to 6 digits, BMX index, Japanese names for 2, 4 and 6 digits (`label_ja`) |
-| `zeiban.json` | 81,650 | `a951994e427064bbc25b622089976e61a379b382e01559f05c15e057886b281d` | Core manifest: confidence coefficients, the `treeId` the packs must match, and the packs' sha256 and release |
+| `zeiban.json` | 81,650 | `f8d246e87c3a530c9e13ef07e39c32be4eb75bcb39269f8159b3de8b1da4dc7e` | Core manifest: confidence coefficients, the `treeId` the packs must match, and the packs' sha256 and release |
 | `tariff-us.bin` | 6,344,856 | `a2283380470beada63974b06710f8a488c165cd73ab9c5fa8d9275348868e77f` | US pack (`2026HTSRev24`): 8- and 10-digit nodes, row texts, duty rates, units of quantity, 18-bit `leaf_attr` |
 | `tariff-us.json` | 11,756 | `f42fc44f600afc942dd370475957f091533cfb5583f3c50fb03bff22d0f851c5` | US pack manifest: `calib`/`calib2`, `attrSchema` (EN/JA prompts & options) |
-| `tariff-eu.bin` | 5,834,484 | `093e732e08b3af0c46bfffd2792c9d196a4aafbfd9383d96020f59611b7b51df` | EU pack (`XI-20261216`): CN 8-digit and TARIC 10-digit nodes and row texts (no duty rates or units) |
-| `tariff-eu.json` | 12,035 | `58e5816f9fbf5003962126031a743c4eb649d46ded4673e81a0f04918db24ede` | EU pack manifest: confidence coefficients, the prior weight on "Other" lines |
+| `tariff-eu.bin` | 5,834,484 | `8a0bdc9c55763548be0eca0731484337ceeaea11e439baf4d06a8517d0609c41` | EU pack (`XI-20261216`): CN 8-digit and TARIC 10-digit trained nodes and row texts (no duty rates or units) |
+| `tariff-eu.json` | 12,173 | `4bf30310a19909e1e11753c0e696dcc7c1c765a30eff8139dc68af52bf09c3bf` | EU pack manifest: refitted 8/10d confidence coefficients, structure priors |
 | `tokenizer.json` | 2,408,485 | `ff97e8fa28339d8c7c464f1d7acc39ff6ffb3b7899bdba24ed2f23dfb9545fc5` | Reader BPE tokenizer |
 | `bmx-tokenizer.json` | 6,724,873 | `0a94ac9a0a02c067bdef25b72ae9f4ee33f48f552e55988d444f6d25eeb1d062` | Lexical BMX tokenizer |
 | `zeiban.py` | — | — | Python reference runtime (torch FP32 reader + numpy scoring & guided questions) |
@@ -109,7 +109,7 @@ The Python runtime executes the 24-layer reader in PyTorch (FP32) and the tree/B
 | `zeiban-ref.sqlite` | — | — | Optional companion DB: `117` USITC legal notes (PD) + MIT CBP rulings (`< 2025-10-01`), without the rulings revoked or modified in the Customs Bulletin. The same file as the latest `-ref-` release on GitHub (replaced here when a new one is published; its release lists the size and SHA-256) |
 | `NOTICE.ref-pack.txt` | 1,567 | `b65971d8da1973f80a7adedc11943916b84ea608c03bf3ff23304866219f5c5a` | Attribution & MIT license text for `zeiban-ref.sqlite` |
 
-The core, packs and tokenizers are the same as the GitHub release `v0.8.0`. The native binary takes this folder as it is.
+The core, packs and tokenizers are the same as the GitHub release `v0.8.2`. The native binary takes this folder as it is.
 
 ## Held-out accuracy
 
@@ -128,7 +128,7 @@ A question has **`4.3–4.4`** options on average. The flows above do not use "n
 **Japanese**: Japan Customs rulings (`1,788` held-out test items, 6-digit labels; scored once with `v0.8.0`, because the core now decides the 6 digits for Japanese input):
 Product name only **`0.740`** (`v0.7.0`: `0.695`), Name + summary **`0.855`** (`0.842`), Facts only **`0.691`** (`0.677`, `1,787` items).
 
-**EU**: UK advance tariff rulings kept out of training, whose code has the same number and path wording in the UK and Northern Ireland tariffs (`283` at 8 digits, `277` at 10 digits). Top-1 without questions: 6 digits **`0.700`**, 8 digits (CN) **`0.466`**, 10 digits (TARIC) **`0.415`**. With the questions answered correctly, `100%` reach the right 8 and 10 digits (`1.2` questions on average, at most `8`). A UK ruling is the UK customs' decision; EU customs need not put the same goods under the same code.
+**EU**: UK advance tariff rulings kept out of training, whose code has the same number and path wording in the UK and Northern Ireland tariffs (`283` at 8 digits, `278` at 10 digits). Top-1 without questions: 6 digits **`0.700`**, 8 digits (CN) **`0.488`** (top-5 `0.746`), 10 digits (TARIC) **`0.471`** (top-5 `0.723`; `v0.8.0`: `0.466` / `0.414`). With the questions answered correctly, `100%` reach the right 8 and 10 digits (`1.2` questions on average, at most `7`). A UK ruling is the UK customs' decision; EU customs need not put the same goods under the same code.
 
 ### Confidence
 
@@ -144,7 +144,7 @@ At 10 digits, `confidenceScore >= 0.9` is given to `20` of `622` US test items (
 ## Limits
 
 - Top-1 10-digit predictions are not filing-ready; inspect `sixDigit`, calibrated confidence, alternates, and the guided questions.
-- The EU 8 and 10 digits are not trained (below "always the last line" within a 6-digit code); the EU evaluation uses UK rulings rather than EU rulings.
+- The EU 8 and 10 digits are trained only on the training side of UK rulings (within a 6-digit code, 8 digits match "always the last line" and 10 digits exceed it by `+1.5` points; they are still meant to be settled by questions); the EU evaluation uses UK rulings rather than EU rulings.
 - At 10 digits, `confidenceScore >= 0.9` reached `80.0%` (`16/20`) on US test items (`< 90%`) and the `0.7–0.9` band on e-commerce titles is `54.2%`.
 - A high 6-digit confidence is uneven across kinds of goods: at `sixDigitConfidence >= 0.9`, plastics/rubber, base metals and machinery/electrical goods are right only `0.41–0.78` of the time on post-training rulings (dev, out-of-fold), and title-only ruling text reaches `81.4%`. Check such goods with the alternates and the guided questions.
 - With English input, the US and the EU can give different 6 digits (the US pack decides them from the 10-digit scores, as in `v0.7.0`; `13.3%` of English development rows).
@@ -166,4 +166,4 @@ At 10 digits, `confidenceScore >= 0.9` is given to `20` of `622` US test items (
 
 ## 日本語の説明
 
-商品の文（品名・素材・分類・説明）から、関税の番号を出す小さなモデル。1 つのコアが 6 桁（国際共通の HS）までを出し、8・10 桁は国ごとの小包が出す。小包は、米国の関税率表（HTS、10 桁）と EU の関税表（CN 8 桁・TARIC 10 桁）の 2 つ。要求の `tariff` で国を選ぶ（`["us", "eu"]` で両方）。CPU だけで動き、実行時に LLM もネットワークも使わない。コード・校正済み確度・代わりの候補・基本の税率（米国だけ）に、日英の文つきの確認の質問（属性 → 6 桁 → 10 桁。EU は 6 桁のあと 8 桁 → 10 桁。各問 5 択まで。合わないときは「どれでもない」で次の候補へ）を付けて返す。EU の 8・10 桁は学習しておらず、質問で決める前提（質問に正しく答えると必ず 10 桁に届く。平均 1.2 問）。日本語の入力では、どの国でも 6 桁をコアが決める（日本の税関の事前教示のテスト用で、品名だけの 6 桁 `0.695 → 0.740`）。応答には、数量の単位（`units`。米国だけ）と、6 桁までの日本語の品名（関税定率法の別表の文のまま。`descriptionJa`・`labelJa`）も付く。いまの版は `v0.8.0`（`v0.7.0` までの 1 つの一式は、同じ名前のリビジョンにある）。くわしくは <https://github.com/ikenokazuki/zeiban>（版ごとの変更は `CHANGELOG.md`）。
+商品の文（品名・素材・分類・説明）から、関税の番号を出す小さなモデル。1 つのコアが 6 桁（国際共通の HS）までを出し、8・10 桁は国ごとの小包が出す。小包は、米国の関税率表（HTS、10 桁）と EU の関税表（CN 8 桁・TARIC 10 桁）の 2 つ。要求の `tariff` で国を選ぶ（`["us", "eu"]` で両方）。CPU だけで動き、実行時に LLM もネットワークも使わない。コード・校正済み確度・代わりの候補・基本の税率（米国だけ）に、日英の文つきの確認の質問（属性 → 6 桁 → 10 桁。EU は 6 桁のあと 8 桁 → 10 桁。各問 5 択まで。合わないときは「どれでもない」で次の候補へ）を付けて返す。EU の 8・10 桁は、学習側の英国裁定で節ベクトルと重みを学習している（質問なしの 1 位は 8 桁 `48.8%`・10 桁 `47.1%`、上位 5 件 `74.6%` / `72.3%`。質問に正しく答えると必ず 10 桁に届く。平均 1.2 問）。日本語の入力では、どの国でも 6 桁をコアが決める（日本の税関の事前教示のテスト用で、品名だけの 6 桁 `0.695 → 0.740`）。応答には、数量の単位（`units`。米国だけ）と、6 桁までの日本語の品名（関税定率法の別表の文のまま。`descriptionJa`・`labelJa`）も付く。いまの版は `v0.8.2`（`v0.8.0` や `v0.7.0` までの 1 つの一式は、同じ名前のリビジョンにある）。くわしくは <https://github.com/ikenokazuki/zeiban>（版ごとの変更は `CHANGELOG.md`）。

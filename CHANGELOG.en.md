@@ -10,6 +10,7 @@ This file is a shorter English version of the Japanese [CHANGELOG.md](CHANGELOG.
 
 | Version | Date | Main change | Bundle (`zeiban.bin`) |
 |---|---|---|---|
+| [v0.8.2](#v082) | 2026-12-18 | Trained the EU pack's 8- and 10-digit nodes (disabled noisy `doc_leaf` BMX + structure priors + linear projection & node residuals + refitted `calib2`). Core, US pack, and 6 digits unchanged | core `75.0 MB` + US `6.3 MB`, EU `5.8 MB` |
 | [npm 0.8.1](#npm-081) | 2026-12-18 | npm only: the Windows executable package is now `zeiban-bin-windows-x64` | Same as v0.8.0 |
 | [v0.8.0](#v080) | 2026-12-17 | Split into a core (up to 6 digits) and tariff packs (8 and 10 digits); EU CN/TARIC pack; 8-digit question; for Japanese input the core decides the 6 digits. English US answers unchanged | core `75.0 MB` + US `6.3 MB`, EU `5.8 MB` |
 | [v0.7.0](#v070) | 2026-12-15 | Japanese names up to 6 digits (as in Japan's Customs Tariff Act) in the response; weekly refetch of Japan's table. Answers and confidence unchanged | `81.2 MB` (section `label_ja` added; `2026HTSRev24`) |
@@ -30,6 +31,18 @@ Earlier bundles (`v0.1.0`–`v0.7.0`) remain in the releases. The `v0.8.0` binar
 - The response field `reader` is present (`"ja"`) only when a `v0.2.x` bundle answers with its Japanese second reader. Bundles from `v0.3.0` on never emit it.
 - The Python implementation (`py/zeiban.py`) also loads `v0.3.0` bundles (`8/8` agreement with the native binary) and `v0.2.x` bundles (`Zeiban('bundle', 'zeiban-encoder')`).
 - On Hugging Face, earlier versions are at revisions `v0.6.2`, `v0.6.1`, `v0.6.0`, `v0.5.1`, `v0.5.0`, `v0.4.0`, and `v0.2.1` (`v0.3.0` is on GitHub Releases only).
+
+## v0.8.2
+
+2026-12-18. **Trained only the EU pack's 8- and 10-digit levels.** The core (`zeiban.bin`), the US pack (`tariff-us`), and how the 6 digits and 6-digit confidence are decided are unchanged from `v0.8.0` (verified on 4,365 development rows for US responses and on 4,365 development rows + 296 held-out UK rulings for EU 6-digit answers and confidence). Because npm already has `0.8.1`, this release is `v0.8.2` and includes the Windows npm package rename from `0.8.1`.
+
+- **EU pack training and disabling cross-country `doc_leaf` BMX.** In `v0.8.0`, `node4` vectors under the same 6-digit code were identical in `tariff-eu.bin`, and the remapped US-to-EU `doc_leaf` BMX acted as noise at 8 and 10 digits. `doc_leaf` is now set to `0xFFFF` (disabling 8- and 10-digit BMX while keeping the core's 2-, 4- and 6-digit BMX untouched), and the 8- and 10-digit node vectors (`M2`: linear projection + L2-regularized node residuals) and structure priors (`Other` and last-branch) are trained on the training split of UK rulings (5,683 items). No int4 quantization drop was observed.
+- **Held-out UK rulings (`296` items: `283` at 8 digits, `278` at 10 digits) vs `v0.8.0`**:
+  - 8 digits (CN): top-1 `0.466 → 0.488`, top-5 `0.661 → 0.746` (`+0.085`), `given6` `0.667 → 0.697` (ties "always the last line" `0.697`).
+  - 10 digits (TARIC): top-1 `0.414 → 0.471`, top-5 `0.633 → 0.723` (`+0.090`), `given6` `0.584 → 0.665` (beats "always the last line" `0.650` by `+0.015`, `+0.081` over `v0.8.0`).
+  - Guided questions after fixing the 6 digits: `100%` reach the right 8 and 10 digits (`1.20` questions on average, at most `7`, vs `8` in `v0.8.0`).
+- **Refitted EU 8- and 10-digit `calib2`** on the training split of UK rulings only: on held-out UK rulings, `confidenceScore >= 0.9` covers `22` items (`7.9%`) at `86.4%` accuracy (`19/22`), with `ask: true` on `209/296` items.
+- The binary is `1,074,128` bytes stripped; WebAssembly is `646,604` bytes.
 
 ## npm 0.8.1
 
