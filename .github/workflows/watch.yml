@@ -177,6 +177,7 @@ jobs:
           python3 hts/rev_update.py demo
           python3 hts/rev_verify.py demo
           python3 hts/rev_pkg.py demo
+          python3 hts/split.py demo
       - name: もとのリリース（学習した最新のリリース）
         run: |
           if [[ "$NEW" =~ ^[0-9]{4}HTS[A-Za-z0-9]{1,12}$ ]]; then T=us; TREE="releases/$NEW.json.gz"
@@ -242,10 +243,10 @@ jobs:
             NPM_V=$(python3 -c "import json; print(json.load(open('v.json'))['npm'])")
             if [ -n "$PKG" ]; then
               { echo; echo "この小包は、PyPI の \`${PKG}\` ${PYPI_V}（\`pip install -U \"zeiban[$T]\"\`）と、npm の \`${PKG}@${NPM_V}\`（\`npm install ${PKG}@latest\`）でも配る。"; } >> notes.md
-              { echo; echo "このリリースを公開すると、\`wheels.yml\` が PyPI に \`${PKG}\` ${PYPI_V} を出し、npm に \`${PKG}@${NPM_V}\` を承認待ちで置く（npmjs.com の Staged Packages で承認すると公開）。公開の前に包みを確かめるなら、\`wheels.yml\` を revision=${TAG}・dry_run で回す。"; } >> report.md
+              { echo; echo "このリリースを公開すると、\`wheels.yml\` が PyPI に \`${PKG}\` ${PYPI_V} を出し、npm に \`${PKG}@${NPM_V}\` を公開する（Trusted Publishing）。公開の前に包みを確かめるなら、\`wheels.yml\` を revision=${TAG}・dry_run で回す。"; } >> report.md
             else
               { echo; echo "この一式は、PyPI の \`zeiban-bundle\` ${PYPI_V}（\`pip install -U zeiban-bundle\`）と、npm の \`zeiban@${NPM_V}\`（\`npm install zeiban@latest\`）でも配る。"; } >> notes.md
-              { echo; echo "このリリースを公開すると、\`wheels.yml\` が PyPI に \`zeiban-bundle\` ${PYPI_V} を出し、npm に \`zeiban@${NPM_V}\` を承認待ちで置く（npmjs.com の Staged Packages で承認すると公開）。公開の前に包みを確かめるなら、\`wheels.yml\` を revision=${TAG}・dry_run で回す。"; } >> report.md
+              { echo; echo "このリリースを公開すると、\`wheels.yml\` が PyPI に \`zeiban-bundle\` ${PYPI_V} を出し、npm に \`zeiban@${NPM_V}\` を公開する（Trusted Publishing）。公開の前に包みを確かめるなら、\`wheels.yml\` を revision=${TAG}・dry_run で回す。"; } >> report.md
             fi
           fi
           TITLE="zeiban ${BASE}（関税表 ${NEW}）"

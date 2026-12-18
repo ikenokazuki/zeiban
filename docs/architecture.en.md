@@ -55,8 +55,8 @@ Besides the section table, the manifest (`zeiban.json`) has:
 | Attribute table (for attribute questions) | `leaf_attr`, manifest `attrSchema` |
 | Calibration (the 8- and 10-digit levels; for the US also the 6 digits) | manifest `calib`, `calib2`, `calibPrefix` |
 | Decoding mode (EU only) | manifest `decode`: `"hs6"` |
-| Prior weight of "Other" nodes (EU only) | section `node.bias`, manifest `nodeBias` |
-| Mapping from index documents to this tariff's leaves (EU only) | `doc_leaf` |
+| Trained biases and metadata for 8 and 10 digits (EU only) | section `node.bias`, manifest `q146` (`nodeBias` on earlier untrained packs) |
+| Mapping from index documents to this tariff's leaves (EU only) | `doc_leaf` (all `0xFFFF` in `v0.8.2` to disable 8/10-digit BMX) |
 | Schedule version | manifest `htsRelease` (returned as `htsRelease`) |
 
 | | US `tariff-us` | EU `tariff-eu` |
@@ -66,7 +66,7 @@ Besides the section table, the manifest (`zeiban.json`) has:
 | 8-digit nodes, 10-digit leaves | 11,414; 19,926 | 9,791; 16,702 |
 | Size | 6.3 MB | 5.8 MB |
 | How the 6 digits are chosen | leaf scores (no `decode`; same as v0.7.0) | 2-, 4- and 6-digit levels only (`decode: hs6`) |
-| 8- and 10-digit node vectors | trained | not trained (see [The EU 8- and 10-digit levels](#the-eu-8--and-10-digit-levels)) |
+| 8- and 10-digit node vectors | trained | trained on training split of UK rulings (see [The EU 8- and 10-digit levels](#the-eu-8--and-10-digit-levels)) |
 | Duty rates, units | yes | no (`dutyRate` fields are empty strings, `units` is an empty list) |
 
 A single bundle from v0.7.x (a `zeiban.bin` whose manifest has no `treeId`) still loads as before; no packs are looked for then.
@@ -74,9 +74,9 @@ A single bundle from v0.7.x (a `zeiban.bin` whose manifest has no `treeId`) stil
 ## From text to answer
 
 1. **Build the text.** The input fields become `title: name | material: material | category: categories | description: description`.
-2. **Lexical match (core).** After NFKC and lower-casing, the text is split into terms and the BMX index returns the top 64 documents with scores. The documents are US leaves, so for the US they score leaves directly; for the EU, `doc_leaf` maps them onto EU leaves.
+2. **Lexical match (core).** After NFKC and lower-casing, the text is split into terms and the BMX index returns the top 64 documents with scores. The documents are US leaves, so for the US they score leaves directly; for the EU, `doc_leaf` is designed to map them onto EU leaves, and in `v0.8.2` every entry is set to `0xFFFF` to disable 8/10-digit BMX while leaving the core's 2/4/6-digit BMX intact.
 3. **Semantic path (core).** The text is split into at most 256 BPE tokens, read by the 24-layer reader and turned into five query vectors, one per level (2, 4, 6, 8 and 10 digits).
-4. **Level scores.** `s_t = scale_t × cos(q_t, e_t) + λ_t × BMX_t`. The 2/4/6-digit nodes `e_t` come from the core, the 8/10-digit nodes from the pack. For the EU, the prior weight (`node.bias`) is added to the 8- and 10-digit "Other" nodes.
+4. **Level scores.** `s_t = scale_t × cos(q_t, e_t) + λ_t × BMX_t`. The 2/4/6-digit nodes `e_t` come from the core, the 8/10-digit nodes from the pack (in the trained EU pack, `node4.n` carries the learned `alpha8`/`alpha10` multipliers). For the EU, `node.bias` (learned structure priors for "Other" and last branches plus node residuals) is added to the 8- and 10-digit nodes.
 5. **Pick the answer.** Each level's scores go through a log softmax and are summed along each leaf's path.
    - **No pack**: the 6-digit candidates are ranked by the sum of the 2/4/6-digit levels; the answer has 6 digits.
    - **US** (no `decode`): the leaf with the highest 5-level sum is first, and `sixDigit` is its first 6 digits. This is the v0.7.0 computation. For **Japanese input** (kana and kanji make up at least 20% of the characters), the US uses the EU way (`hs6`) instead.
@@ -107,7 +107,7 @@ With `"questionMode": "guided"` (the default), up to three steps ask about the l
 ## Why the 6 digits are decided differently per tariff
 
 - **The US keeps the v0.7.0 answers.** With the core calibration alone, the share of English product names that get a 6-digit confidence of 0.9 or more fell to about half of v0.7.0 (measured on development items). The core's 6-digit features leave out the 8- and 10-digit levels, which v0.7.0 drew on. So the US pack decides the 6 digits and their confidence the v0.7.0 way. On the English development rows (1,791) and on follow-up calls, the US responses match the v0.7.0 release character for character, questions included. Japanese input is the exception: there the core decides the 6 digits (see below).
-- **The EU leaves the 6 digits to the core.** The EU 8- and 10-digit nodes are not trained; summing leaf scores would let those untrained levels sway the choice of 6 digits. So the 6 digits come from the trained 2-, 4- and 6-digit levels only.
+- **The EU leaves the 6 digits to the core.** With the core frozen, the EU 8- and 10-digit levels are trained only on UK rulings (which cover only part of the EU tree); summing leaf scores would shift 6-digit choices and confidence. So the 6 digits come from the core's trained 2-, 4- and 6-digit levels alone, keeping 6-digit accuracy and calibration unchanged.
 - **Trade-offs**: for the same input, the US and the EU (and the no-pack answer) can give different 6 digits; on the English development rows they differed for `13.3%` (238 of 1,791) (for Japanese input every country uses the core's 6 digits, so they agree).
 - **Where each way does better** (6-digit top-1 on development items):
 
@@ -123,16 +123,16 @@ With `"questionMode": "guided"` (the default), up to three steps ask about the l
 
 ## The EU 8- and 10-digit levels
 
-Nothing was retrained: the EU schedule sits on top of the model trained on the US one.
+The core (the 24-layer reader and the 2-, 4- and 6-digit nodes) stays frozen; from `v0.8.2`, only the EU pack's 8- and 10-digit levels are trained on the training split of UK rulings (`v0.8.0` used untrained means of US nodes under the same 6 digits, remapped `doc_leaf` BMX, and fixed `6.0`/`3.5` `nodeBias` weights).
 
 1. **Fetch the schedule** (`hts/eu_tree.py`): chapter by chapter from the Northern Ireland edition of the Trade Tariff API (chapters 1 to 97; there is no chapter 77). Only rows with product-line suffix 80 carry a code; declarable rows become 10-digit leaves, the others become 8-, 6- or 4-digit nodes with the trailing zeros dropped. The first 8 digits of the leaves can be checked against the EU Publications Office's CN list (`check-cn`). The EU TARIC website and EBTI are not used: their robots.txt disallows automated access.
 2. **The 2/4/6-digit levels are the core's.** If an EU leaf's first 6 digits are not in the core, the pack cannot be built (a stop for a different HS edition).
-3. **8- and 10-digit node vectors**: nothing is inherited by code (the same number can mean different goods in the US and the EU). Each node gets the mean of the US nodes of the same level under the same 6 digits (`hts/rev_update.py --strategy parent --fresh-levels 8,10`). **So all EU nodes under one 6-digit code share one vector, and the semantic path cannot tell them apart.**
-4. **Ranking within a 6-digit code** comes from:
-   - Lexical match: each document of the core's index (a US leaf) is mapped to the EU leaf under the same 6 digits whose official text shares the most terms with it (`doc_leaf`, `--bmx-hs6 b2`). The 19,926 documents land on 7,113 of the 16,702 EU leaves; leaves with no document get no lexical score.
-   - Prior weight of "Other": `6.0` at 8 digits and `3.5` at 10 digits (`nodeBias`), so that without evidence the answer leans to the residual line.
-   - Questions about the 8 and 10 digits. **Treat the first EU 8- and 10-digit answer as something to confirm with the questions.**
-5. **Calibration** of the 8- and 10-digit levels was refitted for the EU.
+3. **8- and 10-digit node vectors, biases, and disabled `doc_leaf` BMX**:
+   - Node vectors (`node4`, `node4.n`): a shared linear projection over the core reader's embeddings of official EU row texts plus L2-regularized node residuals (`M2`), trained solely on the training split of UK rulings (`5,683` items), with per-level multipliers `alpha8` and `alpha10` baked into `node4.n` (recorded in manifest `q146`).
+   - Lexical match (`doc_leaf`): cross-country remapping of US leaves onto EU leaves acted as noise at 8 and 10 digits, so `doc_leaf` is filled with `0xFFFF` to disable 8/10-digit BMX while leaving the core's 2/4/6-digit BMX untouched.
+   - Learned biases (`node.bias`): trained structure priors ("Other" and last-branch indicators) combined with per-node residuals.
+   - Questions about the 8 and 10 digits: **the first EU 8- and 10-digit answer remains meant to be confirmed with the questions.**
+4. **Calibration** (`calib2`) of the 8- and 10-digit levels was refitted on the training split of UK rulings.
 
 ## Runtimes and packages
 
@@ -156,10 +156,10 @@ Nothing was retrained: the EU schedule sits on top of the model trained on the U
 | | US | EU |
 |---|---|---|
 | Watch (`.github/workflows/watch.yml`) | job `watch`, daily: saves new USITC versions to `releases/` and `diffs/` | job `eu-watch`, every Monday and on 2 January (yearly CN changes take effect on 1 January): saves `releases/eu/XI-<date>.json.gz` and `diffs/eu/` only when product lines changed |
-| Rebuild (job `rebuild`) | `hts/split.py rebuild`: turns the pack back into a single bundle (`join`), moves it to the new tree with `rev_update.py update --strategy blend`, and splits it again; nodes and leaves with the same code keep their vectors | the same flow with `--strategy parent --fresh-levels 8,10 --bmx-hs6 b2` (nothing inherited by code) |
+| Rebuild (job `rebuild`) | `hts/split.py rebuild`: turns the pack back into a single bundle (`join`), moves it to the new tree with `rev_update.py update --strategy blend`, and splits it again; nodes and leaves with the same code keep their vectors | `hts/split.py rebuild`: for a trained EU pack (`q146`), keeps surviving and renamed nodes' trained vectors (with `alpha8`/`alpha10` scaling), `node.bias`, disabled `doc_leaf`, and `calib2`, and initializes added nodes with `blend` (parent + official text) and learned structure-prior biases (untrained `v0.8.0` packs fall back to `--strategy parent --fresh-levels 8,10 --bmx-hs6 b2`) |
 | Checks (`hts/rev_verify.py pack`) | the core is unchanged, the leaves equal the new tree, the executable and WebAssembly agree, and more; because added or removed leaves can move the 6 digits, it reports how many first answers are kept | all of that, plus the 6-digit answers and confidence must match the previous pack exactly (the core decides them) |
 
-- **The core does not change.** A revision rebuilds only that tariff's pack (`tariff-<name>.json`, `.bin`). If the checks pass, it goes to a draft release (`<base version>-hts-<schedule version>`), and a person decides whether to publish it. On publishing, `.github/workflows/wheels.yml` puts `zeiban-tariff-<name>` `<base version>.post<n>` on PyPI and `<base version>-hts.<n>` on npm pending approval (published once the owner approves it on npm).
+- **The core does not change.** A revision rebuilds only that tariff's pack (`tariff-<name>.json`, `.bin`). If the checks pass, it goes to a draft release (`<base version>-hts-<schedule version>`), and a person decides whether to publish it. On publishing, `.github/workflows/wheels.yml` puts `zeiban-tariff-<name>` `<base version>.post<n>` on PyPI and publishes `<base version>-hts.<n>` to npm directly via Trusted Publishing.
 
 ## Differences from v0.7.x
 

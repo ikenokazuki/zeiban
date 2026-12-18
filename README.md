@@ -11,7 +11,7 @@
 - **答えの形**: コード・校正済み確度・代わりの候補・基本の税率（米国だけ）に、**確認の質問**を付けて返す。質問は、属性 → 6 桁 → 10 桁（EU は 6 桁のあと 8 桁 → 10 桁。どれも最大 5 択）。質問の文と、6 桁までの品名・選択肢には日本語が付く（日本の関税率表の文。8・10 桁は英語だけ。[日本語の品名](#日本語の品名)）。6 桁の選択肢がどれも合わないときは、「どれでもない」で次の候補に進める（[質問と呼び直し](#質問と呼び直し)）。
 - **改訂に付いていく仕組み**: 米国の版を毎日、EU の表を毎週見張り、版ごとの写しと差分を残している。表（木・行の文・税率・属性）は重みではなくデータとして持ち、改訂のときは、その国の小包だけを再学習なしに作り直す（[改訂への追従](#改訂への追従)）。
 - **英語と日本語**の商品文を受け付ける。多言語の読み手 1 つで読む。日本語の入力では、どの国でも 6 桁をコアが決める（[日本語での評価](#日本語での評価)）。
-- **動かし方**: Rust の実行ファイル（速い・小さい）と WebAssembly。pip と npm のパッケージは、そのどちらかを包んだもの。さらに **任意の参照コンパニオン（`zeiban-ref.sqlite` `22.2 MB` + 標準ライブラリのみ `py/zeiban_ref.py`）** で USITC 法定注記（117 件）と公開 CBP 裁定例（38,824 件）をオフライン検索できる。
+- **動かし方**: Rust の実行ファイル（速い・小さい）と WebAssembly。pip と npm のパッケージは、そのどちらかを包んだもの。さらに **任意の参照コンパニオン（`zeiban-ref.sqlite` `22.25 MB` + 標準ライブラリのみ `py/zeiban_ref.py`）** で USITC 法定注記（117 件）と公開 CBP 裁定例（38,824 件）をオフライン検索できる。
 
 > **先に知っておいてほしいこと**
 >
@@ -659,7 +659,7 @@ GitHub のランナーで、同じ公開の入力 `64` 件を、実行系ごと�
 | 10 桁の行と、行ごとの 5 段の道筋 | 0.40 | 0.33 |
 | 税率・数量の単位（EU は空） | 0.35 | 0.07 |
 | 行ごとの属性の表（`leaf_attr`） | 0.08 | 0.07 |
-| 「その他」の重み・索引の文書の付け替え | — | 0.15 |
+| 学習済みバイアス（`node.bias`）・無効化済み `doc_leaf` | — | 0.15 |
 | **合計** | **6.34**（`6,344,856` B） | **5.83**（`5,834,484` B） |
 
 （このほか、任意の参照コンパニオン `zeiban-ref.sqlite` が `22.25 MB`・匿名メモリ増分 `RssAnon +0 KB` で別配布されている。）
@@ -728,7 +728,7 @@ GitHub のランナーで、同じ公開の入力 `64` 件を、実行系ごと�
 | データ | 出どころ | ライセンス | 使い方 | 量 |
 |---|---|---|---|---|
 | 関税率表（HTS） | 米国国際貿易委員会（USITC）。学習は 2026HTSRev22、いまの一式は 2026HTSRev24 | 米国政府の著作物 | 木・行の文・税率・数量の単位 | 葉 19,926・節 38,276 |
-| EU の関税表（CN・TARIC） | 英国歳入関税庁（HMRC）の Trade Tariff API の北アイルランド版（EU の CN・TARIC を北アイルランドで使う形）。2026-12-16 に取得 | Open Government Licence v3.0 | EU の小包の木・行の文（学習には使っていない） | 10 桁の行 16,702・8 桁の区分 9,791 |
+| EU の関税表（CN・TARIC） | 英国歳入関税庁（HMRC）の Trade Tariff API の北アイルランド版（EU の CN・TARIC を北アイルランドで使う形）。2026-12-16 に取得 | Open Government Licence v3.0 | EU の小包の木・行の文（EU 8・10 桁節ベクトルの入力文としても使用。コア学習には未使用） | 10 桁の行 16,702・8 桁の区分 9,791 |
 | 判例から作った問いと答え | Hugging Face の `Dayanand314Krishna/cross_rulings_hts_dataset_for_tariffs`（ATLAS のデータセットの複製） | Apache-2.0 | 学習用を学習と索引に。検証用は開発用、テスト用は最後の採点だけ | 学習 18,233 |
 | 税関（CBP）の判例の原文 | Hugging Face の `orlandowhite/hts-cross-rulings` | データセットにライセンスの記載なし。判例そのものは米国政府の文書 | 原文から LLM が商品文に書き直したものだけを、学習と索引に | 書き直し 40,007 行 |
 | 判例から抜き出した品名と説明 | Hugging Face の `fklc/cbp-rulings-past-2012`（2012 年からの判例を、品ごとに抜き出したもの） | MIT | 2025-09 までの判例を学習に。2025-10 からの判例は、学習に入れずに評価用（[新しい判例での評価](#新しい判例での評価)） | 学習 38,815 行・評価用 2,997 行 |
@@ -736,7 +736,7 @@ GitHub のランナーで、同じ公開の入力 `64` 件を、実行系ごと�
 | 通販の商品文 | Amazon の ESCI（Hugging Face の `tasksource/esci`。米・日・西）と、Shopify の `Shopify/product-catalogue` | Apache-2.0 | LLM（Gemini Decision 1）がラベルを付けて学習に | 23,588 品 |
 | 通販の商品名と正解 | Hugging Face の `ATH-MaaS/HSCodeComp` | Apache-2.0 | 評価だけ | 632 |
 | 日本の税関の事前教示回答（品目分類） | 税関ホームページの検索結果の一覧（品名・概要・税番） | 税関ホームページの利用規約（出典を書けば利用できる） | 学習（70%）と、日本語の評価（テスト用 20%・開発用 10%） | 9,039 行（学習 6,393・テスト用 1,788・開発用 858）。学習の側の 5% は、取り分けて残りを使う |
-| 英国の関税分類の裁定 | 英国歳入関税庁（HMRC）の「Search for Advance Tariff Rulings」の検索結果の一覧（品の説明・商品コード） | Open Government Licence v3.0 | 学習（6 桁までの正解）。取り分けは EU の小包の評価、学習の側は EU の「その他」の重みと確度の係数の当てはめ | 6,172 件（学習 5,874） |
+| 英国の関税分類の裁定 | 英国歳入関税庁（HMRC）の「Search for Advance Tariff Rulings」の検索結果の一覧（品の説明・商品コード） | Open Government Licence v3.0 | 学習（6 桁までの正解）。取り分けは EU の小包の評価、学習の側は EU 小包の 8・10 桁節ベクトル・バイアス・確度係数の学習 | 6,172 件（学習 5,874） |
 | 日本の関税率表の品名 | 関税定率法（明治四十三年法律第五十四号）の別表。e-Gov 法令検索の法令 API（v2）から取得。2026-06-01 施行の版 | 法令は著作権の目的にならない（著作権法第 13 条） | 応答の日本語の品名（6 桁まで）。学習には使っていない | 類 96・項 1,227・号 5,611 |
 
 ### 加工
@@ -757,7 +757,7 @@ GitHub のランナーで、同じ公開の入力 `64` 件を、実行系ごと�
    - 確度の合わせ込みに使う行と同じ判例らしい行（2,157 行）。
    - 2025-10-01 からの判例（2,997 行）。学習よりあとに出た判例として、評価用に取っておく。
    - 第 98・99 類のコードの行と、いまの木で 6 桁も解けない行（18,177 行）。
-9. **英国の裁定。** 一覧から、品の説明と商品コードを取る。正解は、コードの頭 6 桁（6 桁までは国際共通）。説明の最初の文を品名の代わりにして、「品名だけ」と「品名＋説明」の 2 通りの文にする。5% は学習に入れずに取り分けた。LLM は使っていない。
+9. **英国の裁定。** 一覧から、品の説明と商品コードを取る。正解は、コードの頭 6 桁（6 桁までは国際共通）。説明の最初の文を品名の代わりにして、「品名だけ」と「品名＋説明」の 2 通りの文にする。5% は学習に入れずに取り分けた。LLM は使っていない。v0.8.2 では、北アイルランド版と 8・10 桁コードが一致する学習側の裁定を使い、コアを固定したまま EU 小包の 8・10 桁節ベクトル・構造バイアス・`calib2` も学習した。
 10. **一式にまとめる。** 重みを混合 2/4-bit（一部 8-bit）にし、4-bit 節のベクトル・索引・木・行の文・税率と一緒に 1 つのファイルにする。
 11. **日本の関税率表の品名。** e-Gov の JSON の表から、番号（漢数字）ごとに類・項・号の文と、号の上の番号の無い行（HS の 1 段目のまとめ）を取り、`hts/ja/hs6_ja.json` にする（`hts/ja_labels.py`）。日本独自の細分の行は使わず、ふりがなは外す。一式を組み立てるたびに、この表から区画 `label_ja` を作り直す。日本の表に無い番号の行は空にして、組み立ては止めない（米国の版を先にする）。
 
@@ -777,9 +777,9 @@ GitHub のランナーで、同じ公開の入力 `64` 件を、実行系ごと�
 - **版の写しと差分**（`releases/`・`diffs/`）: 2025 年の基本版から現行までの米国の版（`2026HTSRev24` までアーカイブ）と、となり合う差分。EU の表は `releases/eu/`。
 - **型分け**: 差分を 3 つの型に分け、商品の行が変わったとき（B・C）は issue を立てる。
 - **正解の付け替え**（`hts/rev_remap.py`）: 古い版の 10 桁を、新しい版の木に付け替える。番号だけ替わった行は新しい番号へ、分かれた・まとめられた・消えた行は、残っている一番深い桁までに直す。2025 年の基本版から 2026 年の Rev23 までの 55 回を通すと、葉 19,708 のうち 19,525 が同じ 10 桁のまま、179 が 8 桁まで、4 が 6 桁までになる。
-- **再学習なしの小包の作り直し**（`hts/split.py rebuild`・`hts/rev_verify.py pack`）: 改訂のときは、その国の小包だけを作り直し、コアは変えない。米国は下の `rev_update.py` の `blend`（番号で引き継ぎ、増えた行は親と公式の文から）、EU は同じ 6 桁の下の米国の節の平均（番号では引き継がない）。確かめでは、コアがもとのリリースと同じこと、EU では 6 桁の答えと確度がもとの小包と 1 字も違わないこと、実行ファイルと WebAssembly の答えが揃うことを見る。古い版を使った試し（米国 `2026HTSRev24 → 2026HTSRev5`、葉 86 増・179 減）と、同じ EU の表での作り直し（区画のファイルは、もとの小包とバイト列まで同じ）は通った。
+- **再学習なしの小包の作り直し**（`hts/split.py rebuild`・`hts/rev_verify.py pack`）: 改訂のときは、その国の小包だけを作り直し、コアは変えない。米国は下の `rev_update.py` の `blend`（番号で引き継ぎ、増えた行は親と公式の文から）。EU の学習済み小包（`q146` 付き）では、存続・改番節の学習済みベクトル（`alpha8`/`alpha10` 込み）・`node.bias`・`doc_leaf` 無効化・`calib2` をそのまま引き継ぎ、増えた節だけ `blend`（親＋公式文）と学習済み構造事前バイアスで補う（未学習の `v0.8.0` 小包は従来どおり、同じ 6 桁の下の米国節平均で番号引き継ぎなし）。確かめでは、コアがもとのリリースと同じこと、EU では 6 桁の答えと確度がもとの小包と 1 字も違わないこと、実行ファイルと WebAssembly の答えが揃うことを見る。古い版を使った試し（米国 `2026HTSRev24 → 2026HTSRev5`、葉 86 増・179 減）や、同じ EU の表での作り直し（`tariff-eu.bin` がバイト列まで一致）・疑似 CN 改訂での作り直しはすべて通った。
 - **再学習なしのバンドル自動更新**（`hts/rev_update.py`）: 学習済みの読み手・既存節ベクトルはそのまま使い回し、USITC JSON から 5 段木・公式文・税率・数量の単位・BMX・`leaf_attr` を再構築する。新設された葉のベクトルは **`blend`（親ベクトル＋読み手テキストの平均）** でゼロショット初期化する。疑似新設葉 80 葉を白紙から再構成する実験で **`blend` は Top-5 `92.7%` / Top-1 `69.8%` / 6 桁 `81.5%`**（残存葉回帰 `0`、`parent` 単独は `30.5%`）を回復し、実改訂 `Rev22 → Rev23`（型 A）では `16.4 秒` でスコア差 `0.00e+00`、過去の構造変化 `Rev22 → Rev10`（型 C・新設 86 葉）でも `62.7 秒`・Native+WASM 15/15 整合で更新できることを確認した。
-- **改訂の小包をパッケージにも出す**（`.github/workflows/wheels.yml` のジョブ `rev`・`rev-pypi`・`rev-npm`）: 人が下書きのリリース（`<もとの版>-hts-<関税表の版>`）を公開すると、その小包を PyPI の `zeiban-tariff-<国>` に出し（版は `<もとの版>.post<n>`）、npm の `zeiban-tariff-<国>` を承認待ちに置く（版は `<もとの版>-hts.<n>`。持ち主が npm の画面で承認すると公開）。出す前に、小包の sha256 と関税表の版を確かめ、pip と npm のそれぞれに入れて動かす。`pip install -U "zeiban[us]"` は、そのまま新しい小包を入れる。npm は `npm install zeiban-tariff-us@latest` で入る（`package.json` に `^0.8.0` のように範囲を書いていると、npm の決まりで、`-hts.` の付く版には自動では上がらない）。`v0.7.x` の 1 つの一式の改訂は、これまでどおり `zeiban-bundle` と npm の `zeiban` に出す。
+- **改訂の小包をパッケージにも出す**（`.github/workflows/wheels.yml` のジョブ `rev`・`rev-pypi`・`rev-npm`）: 人が下書きのリリース（`<もとの版>-hts-<関税表の版>`）を公開すると、その小包を PyPI の `zeiban-tariff-<国>`（版は `<もとの版>.post<n>`）と npm の `zeiban-tariff-<国>`（版は `<もとの版>-hts.<n>`、Trusted Publishing）に自動で公開する。出す前に、小包の sha256 と関税表の版を確かめ、pip と npm のそれぞれに入れて動かす。`pip install -U "zeiban[us]"` は、そのまま新しい小包を入れる。npm は `npm install zeiban-tariff-us@latest` で入る（`package.json` に `^0.8.0` のように範囲を書いていると、npm の決まりで、`-hts.` の付く版には自動では上がらない）。`v0.7.x` の 1 つの一式の改訂は、これまでどおり `zeiban-bundle` と npm の `zeiban` に出す。
 - **判例の取り消しの見張り**（`.github/workflows/bulletin.yml`、毎週）: 税関の週刊の公報から、判例の取り消し・変更の告示（判例番号・日付・代わりの判例・結論のコード）を抜き出す。判例の本文は残さない。確定した分類の告示の判例が参照データベース `zeiban-ref.sqlite` にあれば、その行を消した版を下書きのリリース（`<もとの版>-ref-<公報の号>`）に作り（`hts/ref_revoke.py`）、人が公開すると、README の取得の行（URL・sha256・件数・サイズ）をその版に合わせて main に push し、告示の issue を閉じる。配布物に影響のない告示の issue は、その場で閉じる。モデル本体と学習の行は、次の学習し直しのときに外す。
 
 - **日本の関税率表の取り直し**（`.github/workflows/ja-labels.yml`、毎週）: e-Gov から関税定率法を取り、関門（類・項・号の数、目録の欄、米国の最新の版の 6 桁で日本語のあるものが減らない）を通って中身が変わったときだけ、`hts/ja/hs6_ja.json` を main にコミットする。次に組み立てる一式から、新しい品名になる。通らなければ issue を立て、表は前のまま。
@@ -852,6 +852,7 @@ python3 hts/rev_diff.py demo
 python3 hts/rev_remap.py demo
 python3 hts/rev_update.py demo
 python3 hts/rev_verify.py demo
+python3 hts/split.py demo
 python3 hts/eu_tree.py demo
 python3 hts/bulletin.py demo
 python3 hts/ja_labels.py demo
@@ -877,7 +878,7 @@ python3 py/zeiban_ref.py demo
 - 語の一致の索引の語彙・語の区切り・節のベクトルの始めの値（と、`v0.2.x` までの一式の読み手の土台）: [`cl-nagoya/ruri-v3-30m`](https://huggingface.co/cl-nagoya/ruri-v3-30m)（Apache-2.0）。その土台は [`sbintuitions/modernbert-ja-30m`](https://huggingface.co/sbintuitions/modernbert-ja-30m)（MIT）。
 - 学習と索引に使ったデータ: “CROSS Rulings HTS Dataset for Tariff Classification by Flexify.AI Inc. (https://www.flexify.ai)”（Apache-2.0。問いの決まり文句を外し、コードを現行の版に付け替えて使った）、Amazon の Shopping Queries Dataset（ESCI、Apache-2.0）、Shopify の product-catalogue（Apache-2.0）、[`fklc/cbp-rulings-past-2012`](https://huggingface.co/datasets/fklc/cbp-rulings-past-2012)（MIT）。
 - 学習と、日本語の評価に使ったデータ: 出典「税関ホームページ（<https://www.customs.go.jp/>）事前教示回答事例（品目分類関係）」。検索結果の一覧を加工して作成した。
-- 学習と、EU の小包の当てはめ・評価に使ったデータ: 英国歳入関税庁（HMRC）の Advance Tariff Rulings（<https://www.tax.service.gov.uk/search-for-advance-tariff-rulings>）。Contains public sector information licensed under the [Open Government Licence v3.0](https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/).
+- 学習と、EU の小包の学習・当てはめ・評価に使ったデータ: 英国歳入関税庁（HMRC）の Advance Tariff Rulings（<https://www.tax.service.gov.uk/search-for-advance-tariff-rulings>）。Contains public sector information licensed under the [Open Government Licence v3.0](https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/).
 - EU の小包（`tariff-eu.json`・`tariff-eu.bin`）と `releases/eu/` の表: 英国歳入関税庁（HMRC）の Trade Tariff（北アイルランド版。<https://www.trade-tariff.service.gov.uk/>）。Contains public sector information licensed under the [Open Government Licence v3.0](https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/).
 - 学習データの一部は、LLM（Anthropic の Claude Haiku 5.5・Google の Gemini Decision 1）の出力から作った。
 - `releases/` の 2025HTSBasic〜2026HTSRev21 の写しは、Budget-Lab-Yale/tariff-rate-tracker のもの（MIT。`releases/LICENSE.Budget-Lab-Yale`）。

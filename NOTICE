@@ -92,9 +92,10 @@ assets, contain the following third-party material.
   (https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/).
   The texts are not redistributed. From v0.8.0, the rulings held out from
   training (those whose 8- and 10-digit codes and descriptions are the same in
-  the UK and Northern Ireland tariffs) are used to evaluate the EU tariff pack,
-  and the rest to fit its weights for "Other" lines and its confidence
-  coefficients.
+  the UK and Northern Ireland tariffs) are used to evaluate the EU tariff pack;
+  from v0.8.2, the training split is used to train the EU pack's 8- and
+  10-digit node vectors, biases, and confidence coefficients (replacing the
+  prior-only `v0.8.0` weights).
 
 From v0.8.0, the EU tariff pack (tariff-eu.json and tariff-eu.bin, distributed
 as release assets, on Hugging Face and in the zeiban-tariff-eu packages) and the archived EU
@@ -105,8 +106,10 @@ Ireland), published by HM Revenue & Customs through the Trade Tariff API
 licensed under the Open Government Licence v3.0
 (https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/).
 The pack keeps the commodity codes and their descriptions, not duty rates or
-units. Its 8- and 10-digit node vectors were not trained on EU data: they are
-the average of the US nodes under the same 6 digits.
+units. From v0.8.2, its 8- and 10-digit node vectors and biases are trained on
+the training split of the UK Advance Tariff Rulings listed above while keeping
+the core frozen and disabling 8- and 10-digit `doc_leaf` lexical remapping (in
+v0.8.0 they were the average of the US nodes under the same 6 digits).
 
 Part of the training data was written or labelled with large language models
 (Anthropic Claude Haiku 5.5 and Google Gemini Decision 1).

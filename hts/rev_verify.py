@@ -229,12 +229,17 @@ def check_pack(a):
     md = [f"# 国の小包 {t} の組み立て直し: {man0['htsRelease']} → {release}", '',
           f"**確かめ: {'通らなかった' if bad else '通った'}**", '',
           f"- 葉の数: {len(leaves0)} → {len(leaves)}（増えた {up.get('born_leaves', '—')}・消えた {up.get('gone_leaves', '—')}。公式の文から作ったベクトルの節 {up.get('zeroshot_nodes', '—')}・そのまま写した節 {up.get('copied_nodes', '—')}）",
-          f"- コアの BMX の文書 {pk.get('docs_mapped', '—')} 件を、この小包の葉 {pk.get('leaves_with_docs', '—')} 個に付けた",
+          ('- コアの BMX（8・10 桁の doc_leaf）は無効のまま引き継いだ'
+           if man.get('q146', {}).get('docLeafDisabled')
+           else f"- コアの BMX の文書 {pk.get('docs_mapped', '—')} 件を、この小包の葉 {pk.get('leaves_with_docs', '—')} 個に付けた"),
           f"- 合成の品 {len(FIXTURES)} 件: {'6 桁の答えと確度はもとの小包と同じ・' if hs6 else ''}実行ファイルと WASM の 1 位の一致 {fmt(agree, '.0%')}・もとの小包から 1 位が保たれた割合 {fmt(keep, '.0%')}・番号の並びが同じ品での点の差の最大 {fmt(diff, '.2e')}",
           f"- コアはもとのリリースのまま（`zeiban.bin` sha256 `{cman['sha256']}`）",
           f"- `tariff-{t}.bin` {man['bytes']} B・sha256 `{man['sha256']}`", f"- `tariff-{t}.json` sha256 `{sha(a.new / f'tariff-{t}.json')}`"]
     md += ['', '## 通らなかった理由', ''] + [f'- {x}' for x in bad] if bad else []
-    md += ['', f"学習はし直していない。Other の重みと確度の係数は、もとの小包のものを引き継いだ（`hts/split.py rebuild`。`{' '.join(stats.get('strategy', []))}`）。"]
+    note = (f"学習はし直していない。存続する 8・10 桁の学習済みベクトル・バイアス・確度の係数（および doc_leaf 無効化）はもとの小包から引き継ぎ、増えた節だけ親と公式の文から補った（`hts/split.py rebuild`。`{' '.join(stats.get('strategy', []))}`）。"
+            if man.get('q146')
+            else f"学習はし直していない。Other の重みと確度の係数は、もとの小包のものを引き継いだ（`hts/split.py rebuild`。`{' '.join(stats.get('strategy', []))}`）。")
+    md += ['', note]
     print('\n'.join(md))
     return 1 if bad else 0
 

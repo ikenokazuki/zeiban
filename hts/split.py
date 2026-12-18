@@ -1,6 +1,7 @@
 """前の 1 つの一式（zeiban.json・zeiban.bin。n_nodes が 5 段）を、コア（2・4・6 桁）と国の小包（8・10 桁）に分ける。
 
 使い方:
+  python hts/split.py demo   （学習済み EU 小包の rebuild を含む自己確認）
   python hts/split.py <一式のフォルダ> <出力のフォルダ> [国の名前（既定 us）]
   python hts/split.py pin <コアのフォルダ> <リリースのタグ>   （小包を取るときに確かめる sha256 をコアの目録に書く）
   python hts/split.py rebuild <もとのリリースのフォルダ（コアと小包）> <国の名前> <新しい木.json.gz> <出力のフォルダ> [版の JSON の置き場（既定 releases/）]
@@ -14,6 +15,7 @@
 コアの BMX の文書は、もとの一式の葉のまま（doc_path に道筋の頭の 3 段）。この国の小包は doc_leaf なし（文書 = 葉）。
 確度の係数（calib・calib2）は、コアにも小包にも置く（6 桁の係数を別に作るまでの間、小包の係数を使う）。
 """
+import collections
 import hashlib
 import json
 import os
@@ -24,13 +26,14 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import rev_diff as RD  # noqa: E402
 import rev_update as RU  # noqa: E402
 from rev_update import write_sections  # noqa: E402
 
 NONE = 0xFFFF
 
 FINE_ONLY = {'leaf_path', 'leaves', 'duty', 'leaf_duty', 'units', 'leaf_units', 'leaf_attr', 'doc_leaf'}
-TREE_KEYS = ('htsRelease', 'decode', 'attrSchema', 'calib', 'calibPrefix', 'calib2', 'nodeBias')
+TREE_KEYS = ('htsRelease', 'decode', 'attrSchema', 'calib', 'calibPrefix', 'calib2', 'nodeBias', 'q146')
 
 
 def load(d: Path) -> tuple[dict, dict]:
@@ -241,18 +244,302 @@ def join(core_dir: Path, tariff: str, out: Path) -> dict:
     return {'bytes': mb, 'n_nodes': nn, 'htsRelease': man.get('htsRelease')}
 
 
+def _structure_masks(labels: list[str], lp: np.ndarray, leaves: list[str], n8: int, n10: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """8・10 桁の節について、Other と同じ親の下の最後の枝を示すブールマスク (o8, l8, o10, l10) を返す。"""
+    other = lambda t: t.split(' > ')[-1].startswith('Other')
+    kids = collections.Counter(c[:8] for c in leaves)
+    o8 = np.zeros(n8, bool)
+    o10 = np.zeros(n10, bool)
+    by6_8 = collections.defaultdict(set)
+    by8_10 = collections.defaultdict(set)
+    for i, c in enumerate(leaves):
+        j6, j8, j10 = int(lp[i, 2]), int(lp[i, 3]), int(lp[i, 4])
+        if other(labels[j8]):
+            o8[j8] = True
+        if other(labels[n8 + j10]) and kids[c[:8]] > 1:
+            o10[j10] = True
+        by6_8[j6].add(j8)
+        by8_10[j8].add(j10)
+    l8 = np.zeros(n8, bool)
+    for s in by6_8.values():
+        if len(s) > 1:
+            l8[max(s)] = True
+    l10 = np.zeros(n10, bool)
+    for s in by8_10.values():
+        if len(s) > 1:
+            l10[max(s)] = True
+    return o8, l8, o10, l10
+
+
+def _bias_priors(bias: np.ndarray, o_mask: np.ndarray, l_mask: np.ndarray) -> dict[tuple[bool, bool], float]:
+    """(is_other, is_last) の 4 区分について node.bias の中央値から構造バイアス事前分布を復元する。"""
+    priors = {}
+    for o in (False, True):
+        for l in (False, True):
+            m = (o_mask == o) & (l_mask == l)
+            if m.any():
+                priors[(o, l)] = float(np.median(bias[m]))
+    priors.setdefault((False, False), 0.0)
+    priors.setdefault((False, True), 0.0)
+    priors.setdefault((True, False), 0.0)
+    priors.setdefault((True, True), priors[(True, False)] + priors[(False, True)])
+    return priors
+
+
+def rebuild_trained_pack(
+    base: Path,
+    tariff: str,
+    old_tree: Path,
+    new_tree: Path,
+    out: Path,
+    strategy: str = 'blend',
+    encoder_fn=None,
+) -> dict:
+    """学習済み小包（q146 メタデータ付き）の改訂再構築: コアを変更せず、存続・改番節の学習済みベクトル（alpha スケール込み）・
+    node.bias・doc_leaf 無効化・calib2 を保持し、新設節のみゼロショット（既定 blend）と構造事前バイアスで初期化する。"""
+    assert strategy in ('parent', 'encoder', 'blend'), f'未対応の strategy: {strategy}'
+    cman = json.loads((base / 'zeiban.json').read_text(encoding='utf-8'))
+    pman = json.loads((base / f'tariff-{tariff}.json').read_text(encoding='utf-8'))
+    assert pman['coreTreeId'] == cman['treeId'], '小包がこのコアのものでない'
+    q146 = pman.get('q146')
+    assert q146, 'q146 メタデータが無い小包では使えない'
+
+    craw = (base / cman['file']).read_bytes()
+    praw = (base / pman['file']).read_bytes()
+    get_sec = lambda raw, m: {k: np.frombuffer(raw, s['dtype'], int(np.prod(s['shape'])), s['offset']).reshape(s['shape']) for k, s in m['sections'].items()}
+    core, old_pack = get_sec(craw, cman), get_sec(praw, pman)
+    assert 'doc_leaf' in old_pack, '学習済み小包に doc_leaf 区画が無い'
+    alpha8, alpha10 = float(q146['alpha8']), float(q146['alpha10'])
+    assert q146.get('docLeafDisabled') or bool((old_pack['doc_leaf'] == NONE).all()), 'docLeafDisabled でない学習済み小包は未対応'
+
+    idx2 = {bytes(core['code6'][j]).decode('ascii'): j for j in range(len(core['code6']))}
+    idx0, idx1 = {}, {}
+    for j0, j1, j2 in core['doc_path']:
+        c6 = bytes(core['code6'][int(j2)]).decode('ascii')
+        idx0[c6[:2]] = int(j0)
+        idx1[c6[:4]] = int(j1)
+    assert [len(idx0), len(idx1), len(idx2)] == cman['n_nodes'], 'コアの 2・4・6 桁節数が合わない'
+    core_labels = core['label'].tobytes().decode('utf-8').split('\n')
+    titles = {c2: core_labels[j0] for c2, j0 in idx0.items()}
+
+    old_tr, _ = RU.load_usitc_records(old_tree)
+    new_tr, new_recs = RU.load_usitc_records(new_tree)
+    diff_obj = RD.diff(old_tr, new_tr)
+    new_lv = RU.build_canonical_levels(new_tr, new_recs, titles)
+    new_n8, new_n10 = new_lv['n_nodes'][3], new_lv['n_nodes'][4]
+
+    lp = new_lv['leaf_path'].copy()
+    for t, (d, idx) in enumerate(((2, idx0), (4, idx1), (6, idx2))):
+        lp[:, t] = [idx[c[:d]] for c in new_lv['leaves']]
+
+    old_n8, old_n10 = pman['n_fine']
+    old_leaves = [bytes(r).decode('ascii') for r in old_pack['leaves']]
+    old_lp = old_pack['leaf_path'].astype(np.int64)
+    old_labels = old_pack['label'].tobytes().decode('utf-8').split('\n')
+    old_c8_idx = {}
+    for i, c in enumerate(old_leaves):
+        c8, j8 = c[:8], int(old_lp[i, 3])
+        if c8 in old_c8_idx:
+            assert old_c8_idx[c8] == j8
+        else:
+            old_c8_idx[c8] = j8
+    assert len(old_c8_idx) == old_n8
+    old_c10_idx = {c: int(old_lp[i, 4]) for i, c in enumerate(old_leaves)}
+    assert len(old_c10_idx) == old_n10
+    rename_rev = {info[0]: old_c for old_c, info in diff_obj['remap'].items() if info[2] == '番号だけ替わった'}
+
+    old_q = RU.unpack_node4(old_pack['node4'])
+    old_u = old_q.astype(np.float64) / np.maximum(np.linalg.norm(old_q.astype(np.float64), axis=1, keepdims=True), 1e-12)
+    pool8 = collections.defaultdict(list)
+    for c8, j8 in old_c8_idx.items():
+        for anc in (6, 4, 2):
+            pool8[c8[:anc]].append(old_u[j8])
+    pool10 = collections.defaultdict(list)
+    for c10, j10 in old_c10_idx.items():
+        for anc in (8, 6, 4, 2):
+            pool10[c10[:anc]].append(old_u[old_n8 + j10])
+    global_mean = old_u[old_n8:].mean(axis=0)
+    global_mean = global_mean / max(float(np.linalg.norm(global_mean)), 1e-12)
+
+    def parent_vec_for(lv: int, code: str) -> np.ndarray:
+        if lv == 3:
+            order = ((6, pool8), (4, pool8), (2, pool8), (6, pool10), (4, pool10), (2, pool10))
+        else:
+            order = ((8, pool10), (6, pool10), (4, pool10), (2, pool10), (8, pool8), (6, pool8), (4, pool8), (2, pool8))
+        for anc, pool in order:
+            cand = pool.get(code[:anc])
+            if cand:
+                v = np.mean(cand, axis=0)
+                return v / max(float(np.linalg.norm(v)), 1e-12)
+        return global_mean
+
+    missing = []
+    for j, c8 in enumerate(new_lv['codes'][3]):
+        if c8 not in old_c8_idx:
+            missing.append((3, j, new_lv['texts'][3][j]))
+    for j, c10 in enumerate(new_lv['codes'][4]):
+        src_c = rename_rev.get(c10, c10)
+        if src_c not in old_c10_idx:
+            missing.append((4, j, new_lv['texts'][4][j]))
+
+    enc_vecs = {}
+    if missing and strategy in ('encoder', 'blend'):
+        by_txt = {}
+        if encoder_fn is not None:
+            for _, _, txt in missing:
+                if txt not in by_txt:
+                    by_txt[txt] = np.asarray(encoder_fn(txt), dtype=np.float64)
+        else:
+            py_dir = str(Path(__file__).resolve().parent.parent / 'py')
+            if py_dir not in sys.path:
+                sys.path.insert(0, py_dir)
+            import zeiban as ZB  # noqa: E402
+            z = ZB.Zeiban(base)
+            r = z.base
+            pre = z.g6['text_prefix']
+            for _, _, txt in missing:
+                if txt not in by_txt:
+                    raw = np.asarray(z.gtk.encode(pre + txt).ids, np.int64)
+                    ids = np.searchsorted(z.gid, raw)
+                    q = (r['q_w'].astype(np.float64) @ r['state'](ids) + r['q_b']).reshape(5, 256)
+                    by_txt[txt] = q / np.maximum(np.linalg.norm(q, axis=1, keepdims=True), 1e-12)
+        for lv, j, txt in missing:
+            enc_vecs[(lv, j)] = by_txt[txt][lv]
+
+    new_node4 = np.empty((new_n8 + new_n10, old_pack['node4'].shape[1]), dtype=np.uint8)
+    new_node4_n = np.empty(new_n8 + new_n10, dtype=np.float32)
+    src_pos8, src_pos10 = {}, {}
+    copied = zeroshot = 0
+
+    for j, c8 in enumerate(new_lv['codes'][3]):
+        if c8 in old_c8_idx:
+            oi = old_c8_idx[c8]
+            new_node4[j] = old_pack['node4'][oi]
+            new_node4_n[j] = old_pack['node4.n'][oi]
+            src_pos8[j] = oi
+            copied += 1
+        else:
+            vf = parent_vec_for(3, c8) if strategy == 'parent' else enc_vecs[(3, j)] if strategy == 'encoder' else (0.5 * parent_vec_for(3, c8) + 0.5 * enc_vecs[(3, j)])
+            qv = RU.quant_int4_vec(vf)
+            pr, nr = RU.pack_node4(qv[None, :])
+            new_node4[j] = pr[0]
+            new_node4_n[j] = np.float32(nr[0] * alpha8)
+            zeroshot += 1
+
+    for j, c10 in enumerate(new_lv['codes'][4]):
+        src_c = rename_rev.get(c10, c10)
+        if src_c in old_c10_idx:
+            oi = old_c10_idx[src_c]
+            new_node4[new_n8 + j] = old_pack['node4'][old_n8 + oi]
+            new_node4_n[new_n8 + j] = old_pack['node4.n'][old_n8 + oi]
+            src_pos10[j] = oi
+            copied += 1
+        else:
+            vf = parent_vec_for(4, c10) if strategy == 'parent' else enc_vecs[(4, j)] if strategy == 'encoder' else (0.5 * parent_vec_for(4, c10) + 0.5 * enc_vecs[(4, j)])
+            qv = RU.quant_int4_vec(vf)
+            pr, nr = RU.pack_node4(qv[None, :])
+            new_node4[new_n8 + j] = pr[0]
+            new_node4_n[new_n8 + j] = np.float32(nr[0] * alpha10)
+            zeroshot += 1
+
+    new_labels_fine = new_lv['label_bytes'].decode('utf-8').split('\n')[sum(new_lv['n_nodes'][:3]):]
+    assert len(new_labels_fine) == new_n8 + new_n10
+
+    new_bias = None
+    if 'node.bias' in old_pack:
+        old_o8, old_l8, old_o10, old_l10 = _structure_masks(old_labels, old_lp, old_leaves, old_n8, old_n10)
+        new_o8, new_l8, new_o10, new_l10 = _structure_masks(new_labels_fine, lp, new_lv['leaves'], new_n8, new_n10)
+        old_b = old_pack['node.bias']
+        p8 = _bias_priors(old_b[:old_n8], old_o8, old_l8)
+        p10 = _bias_priors(old_b[old_n8:], old_o10, old_l10)
+        new_bias = np.zeros(new_n8 + new_n10, dtype=np.float32)
+        for j in range(new_n8):
+            nk = (bool(new_o8[j]), bool(new_l8[j]))
+            if j in src_pos8:
+                oi = src_pos8[j]
+                ok = (bool(old_o8[oi]), bool(old_l8[oi]))
+                new_bias[j] = old_b[oi] if nk == ok else np.float32(float(old_b[oi]) - p8[ok] + p8[nk])
+            else:
+                new_bias[j] = np.float32(p8[nk])
+        for j in range(new_n10):
+            nk = (bool(new_o10[j]), bool(new_l10[j]))
+            if j in src_pos10:
+                oi = src_pos10[j]
+                ok = (bool(old_o10[oi]), bool(old_l10[oi]))
+                new_bias[new_n8 + j] = old_b[old_n8 + oi] if nk == ok else np.float32(float(old_b[old_n8 + oi]) - p10[ok] + p10[nk])
+            else:
+                new_bias[new_n8 + j] = np.float32(p10[nk])
+
+    pack = {
+        'node4': new_node4,
+        'node4.n': new_node4_n,
+        'label': np.frombuffer('\n'.join(new_labels_fine).encode('utf-8'), np.uint8),
+        'leaf_path': lp,
+        'leaves': np.frombuffer(''.join(new_lv['leaves']).encode('ascii'), np.uint8).reshape(-1, 10),
+        'duty': np.frombuffer(new_lv['duty_bytes'], np.uint8),
+        'leaf_duty': new_lv['leaf_duty'],
+        'units': np.frombuffer(new_lv['units_bytes'], np.uint8),
+        'leaf_units': new_lv['leaf_units'],
+        'leaf_attr': RU.build_leaf_attr(new_lv),
+        'doc_leaf': np.full(len(core['doc_path']), NONE, np.uint16),
+    }
+    if new_bias is not None and new_bias.any():
+        pack['node.bias'] = new_bias
+
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True)
+    for f in base.iterdir():
+        if f.is_file() and not f.name.startswith('tariff-'):
+            try:
+                os.link(f, out / f.name)
+            except OSError:
+                shutil.copy2(f, out / f.name)
+
+    new_man = {k: pman[k] for k in TREE_KEYS if k in pman and k != 'nodeBias'}
+    new_man['htsRelease'] = new_lv['release']
+    new_man['n_nodes'] = new_lv['n_nodes']
+    pb = write_pack(out, tariff, new_man, pack, cman['treeId'])
+
+    own_list = [p.name[len('tariff-'):-len('.json')] for p in sorted(base.glob('tariff-*.json')) if 'doc_leaf' not in json.loads(p.read_text(encoding='utf-8'))['sections']]
+    return {
+        'tariff': tariff,
+        'own': own_list[0] if len(own_list) == 1 else '',
+        'old': pman['htsRelease'],
+        'strategy': ['--trained-pack', '--strategy', strategy],
+        'update': {
+            'born_leaves': len(diff_obj['born']),
+            'gone_leaves': len(diff_obj['gone']),
+            'copied_nodes': copied,
+            'zeroshot_nodes': zeroshot,
+        },
+        'pack': {'pack_bytes': pb, 'docs_mapped': 0, 'leaves_with_docs': 0, 'leaves': new_n10},
+    }
+
+
 def rebuild(base: Path, tariff: str, new_tree: Path, out: Path, trees: Path = Path(__file__).resolve().parent.parent / 'releases') -> dict:
     """改訂の小包: もとのリリースのコアと小包（base）から、新しい木（new_tree）の tariff の小包を作り、out にコアのファイル（硬いリンク）と一緒に置く。
-    コアを作ったときの国の小包（doc_leaf なし）を join で前の 1 つの一式に戻し、rev_update.py update で新しい木へ移してから pack する。
+    学習済みの小包（q146 と doc_leaf がある EU など）は rebuild_trained_pack で直接引き継ぐ。
+    それ以外はコアを作ったときの国の小包（doc_leaf なし）を join で前の 1 つの一式に戻し、rev_update.py update で新しい木へ移してから pack する。
       同じ国の改訂: --strategy blend（番号で引き継ぎ、増えた節は親と公式の文から）・same_codes。
-      別の国（EU など）: --strategy parent --fresh-levels 8,10 --bmx-hs6 b2（段 131・132 と同じ。番号で引き継がない）。
-    Other の重みと確度の係数は、もとの小包から引き継ぐ。trees は、コアを作ったときの国の版の JSON の置き場。"""
+      未学習の別の国: --strategy parent --fresh-levels 8,10 --bmx-hs6 b2（番号で引き継がない）。
+    Other の重みと確度の係数は、もとの小包から引き継ぐ。trees は、もとの版の JSON の置き場。"""
     import subprocess
     import tempfile
+    pman_path = base / f'tariff-{tariff}.json'
+    assert pman_path.exists(), f'もとのリリースに {tariff} の小包が無い'
+    pman = json.loads(pman_path.read_text(encoding='utf-8'))
+    if pman.get('q146') and 'doc_leaf' in pman['sections']:
+        old_rel = pman['htsRelease']
+        old = trees / tariff / f'{old_rel}.json.gz'
+        if not old.exists():
+            old = trees / f'{old_rel}.json.gz'
+        assert old.exists(), f'{tariff} のもとの版の JSON が無い: {old}'
+        return rebuild_trained_pack(base, tariff, old, new_tree, out)
+
     own = [p.name[len('tariff-'):-len('.json')] for p in sorted(base.glob('tariff-*.json')) if 'doc_leaf' not in json.loads(p.read_text(encoding='utf-8'))['sections']]
     assert len(own) == 1, f'コアを作ったときの国の小包（doc_leaf なし）が 1 つでない: {own}'
     own = own[0]
-    assert (base / f'tariff-{tariff}.json').exists(), f'もとのリリースに {tariff} の小包が無い'
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)
@@ -289,9 +576,181 @@ def pin(core_dir: Path, release: str) -> dict:
     return man['tariffs']
 
 
+def demo() -> None:
+    import gzip
+    import tempfile
+
+    def unit(v: np.ndarray) -> np.ndarray:
+        return v / max(float(np.linalg.norm(v)), 1e-12)
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        base, trees = root / 'base', root / 'trees'
+        base.mkdir()
+        (trees / 'eu').mkdir(parents=True)
+
+        old_recs = [
+            {'htsno': '0101', 'indent': '0', 'description': 'Horses'},
+            {'htsno': '0101.21.00', 'indent': '1', 'description': 'Purebred'},
+            {'htsno': '0101.21.00', 'indent': '2', 'description': 'Mares'},
+            {'htsno': '0101.21.00.10', 'indent': '3', 'description': 'Arabian'},
+            {'htsno': '0101.21.00.90', 'indent': '3', 'description': 'Other'},
+            {'htsno': '0101.21.05.00', 'indent': '2', 'description': 'Other'},
+            {'htsno': '0101.21.10.00', 'indent': '2', 'description': 'Other'},
+            {'htsno': '0201', 'indent': '0', 'description': 'Beef'},
+            {'htsno': '0201.10.00', 'indent': '1', 'description': 'Carcasses'},
+            {'htsno': '0201.10.10', 'indent': '2', 'description': 'Boneless'},
+            {'htsno': '0201.10.10.10', 'indent': '3', 'description': 'Veal'},
+            {'htsno': '0201.10.20', 'indent': '2', 'description': 'Bone-in'},
+            {'htsno': '0201.10.20.10', 'indent': '3', 'description': 'Kept line'},
+            {'htsno': '0201.10.20.20', 'indent': '3', 'description': 'Dropped line'},
+            {'htsno': '0201.10.90.00', 'indent': '2', 'description': 'Other'},
+            {'htsno': '0201.20.00', 'indent': '1', 'description': 'Other cuts'},
+            {'htsno': '0201.20.10.00', 'indent': '2', 'description': 'With bone'},
+            {'htsno': '0201.20.90.00', 'indent': '2', 'description': 'Other'},
+        ]
+        new_recs = [
+            {'htsno': '0101', 'indent': '0', 'description': 'Horses'},
+            {'htsno': '0101.21.00', 'indent': '1', 'description': 'Purebred'},
+            {'htsno': '0101.21.00', 'indent': '2', 'description': 'Mares'},
+            {'htsno': '0101.21.00.10', 'indent': '3', 'description': 'Arabian'},
+            {'htsno': '0101.21.00.20', 'indent': '3', 'description': 'Yearling'},
+            {'htsno': '0101.21.00.90', 'indent': '3', 'description': 'Other'},
+            {'htsno': '0101.21.05.00', 'indent': '2', 'description': 'Other'},
+            {'htsno': '0101.21.10.00', 'indent': '2', 'description': 'Other'},
+            {'htsno': '0101.21.90.00', 'indent': '2', 'description': 'Other'},
+            {'htsno': '0201', 'indent': '0', 'description': 'Beef'},
+            {'htsno': '0201.10.00', 'indent': '1', 'description': 'Carcasses'},
+            {'htsno': '0201.10.10', 'indent': '2', 'description': 'Boneless'},
+            {'htsno': '0201.10.10.15', 'indent': '3', 'description': 'Veal'},
+            {'htsno': '0201.10.20', 'indent': '2', 'description': 'Bone-in'},
+            {'htsno': '0201.10.20.10', 'indent': '3', 'description': 'Kept line'},
+            {'htsno': '0201.10.90.00', 'indent': '2', 'description': 'Other'},
+            {'htsno': '0201.20.00', 'indent': '1', 'description': 'Other cuts'},
+            {'htsno': '0201.20.10.00', 'indent': '2', 'description': 'With bone'},
+            {'htsno': '0201.20.90.00', 'indent': '2', 'description': 'Other'},
+        ]
+        old_tree = trees / 'eu' / 'XI-20261216.json.gz'
+        new_tree = root / 'XI-20270102.json.gz'
+        old_tree.write_bytes(gzip.compress(json.dumps({'release': 'XI-20261216', 'records': old_recs}).encode('utf-8')))
+        new_tree.write_bytes(gzip.compress(json.dumps({'release': 'XI-20270102', 'records': new_recs}).encode('utf-8')))
+
+        titles = {'01': 'Live animals', '02': 'Meat'}
+        tr_old, recs_old = RU.load_usitc_records(old_tree)
+        lv_old = RU.build_canonical_levels(tr_old, recs_old, titles)
+        base_n = sum(lv_old['n_nodes'][:3])
+        n8, n10 = lv_old['n_nodes'][3], lv_old['n_nodes'][4]
+        core_doc_path = lv_old['leaf_path'][:, :3].copy()
+        core_code6 = np.frombuffer(''.join(lv_old['codes'][2]).encode('ascii'), np.uint8).reshape(-1, 6)
+        core_labels = lv_old['label_bytes'].decode('utf-8').split('\n')[:base_n]
+        core_sec = {
+            'code6': core_code6,
+            'doc_path': core_doc_path,
+            'label': np.frombuffer('\n'.join(core_labels).encode('utf-8'), np.uint8),
+        }
+        cs, cb, ch = write_sections(base / 'zeiban.bin', core_sec)
+        tid = tree_id(core_code6, core_doc_path)
+        cman = {'file': 'zeiban.bin', 'bytes': cb, 'sha256': ch, 'n_nodes': lv_old['n_nodes'][:3], 'treeId': tid, 'sections': cs}
+        (base / 'zeiban.json').write_text(json.dumps(cman, indent=1) + '\n', encoding='utf-8')
+
+        rng = np.random.default_rng(7)
+        vecs = rng.normal(size=(n8 + n10, 256))
+        q_old = np.stack([RU.quant_int4_vec(v) for v in vecs])
+        n4_old, n4n_old = RU.pack_node4(q_old)
+        a8, a10 = 0.065, 0.128
+        n4n_old[:n8] *= a8
+        n4n_old[n8:] *= a10
+        n4n_old = n4n_old.astype(np.float32)
+
+        fine_labels = lv_old['label_bytes'].decode('utf-8').split('\n')[base_n:]
+        o8, l8, o10, l10 = _structure_masks(fine_labels, lv_old['leaf_path'], lv_old['leaves'], n8, n10)
+        p8_map = {(False, False): 0.0, (False, True): 0.2, (True, False): 0.9, (True, True): 1.1}
+        p10_map = {(False, False): 0.0, (False, True): 1.4, (True, False): 0.6, (True, True): 2.0}
+        b_old = np.zeros(n8 + n10, dtype=np.float32)
+        for j in range(n8):
+            b_old[j] = np.float32(p8_map[(bool(o8[j]), bool(l8[j]))])
+        for j in range(n10):
+            b_old[n8 + j] = np.float32(p10_map[(bool(o10[j]), bool(l10[j]))])
+        b_old[2] = np.float32(float(b_old[2]) + 0.35)     # 01012110（元 is_last=True）への残差
+        b_old[n8] = np.float32(float(b_old[n8]) - 0.25)   # 0101210010 への残差
+
+        pack_old = {
+            'node4': n4_old,
+            'node4.n': n4n_old,
+            'label': np.frombuffer('\n'.join(fine_labels).encode('utf-8'), np.uint8),
+            'leaf_path': lv_old['leaf_path'],
+            'leaves': np.frombuffer(''.join(lv_old['leaves']).encode('ascii'), np.uint8).reshape(-1, 10),
+            'duty': np.frombuffer(lv_old['duty_bytes'], np.uint8),
+            'leaf_duty': lv_old['leaf_duty'],
+            'units': np.frombuffer(lv_old['units_bytes'], np.uint8),
+            'leaf_units': lv_old['leaf_units'],
+            'leaf_attr': RU.build_leaf_attr(lv_old),
+            'doc_leaf': np.full(len(core_doc_path), NONE, np.uint16),
+            'node.bias': b_old,
+        }
+        pman_old = {
+            'htsRelease': 'XI-20261216',
+            'decode': 'hs6',
+            'nodeBias': {'other8': 6.0, 'other10': 3.5},
+            'q146': {'model': 'demo', 'alpha8': a8, 'alpha10': a10, 'docLeafDisabled': True},
+            'n_nodes': lv_old['n_nodes'],
+        }
+        write_pack(base, 'eu', pman_old, pack_old, tid)
+
+        # 1. 同一木での rebuild: tariff-eu.bin がバイト列まで一致し、q146 を保持・旧 nodeBias を除去
+        out1 = root / 'out1'
+        r1 = rebuild(base, 'eu', old_tree, out1, trees)
+        assert (out1 / 'tariff-eu.bin').read_bytes() == (base / 'tariff-eu.bin').read_bytes()
+        assert r1['update'] == {'born_leaves': 0, 'gone_leaves': 0, 'copied_nodes': n8 + n10, 'zeroshot_nodes': 0}
+        m1 = json.loads((out1 / 'tariff-eu.json').read_text(encoding='utf-8'))
+        assert m1['q146'] == pman_old['q146'] and 'nodeBias' not in m1
+
+        # 2. 差分木での rebuild_trained_pack: 存続・改番・新設・is_last 反転・alpha スケール・doc_leaf 無効化
+        def mock_enc(txt: str) -> np.ndarray:
+            arr = rng.normal(size=(5, 256))
+            return arr / np.maximum(np.linalg.norm(arr, axis=1, keepdims=True), 1e-12)
+
+        out2 = root / 'out2'
+        r2 = rebuild_trained_pack(base, 'eu', old_tree, new_tree, out2, strategy='blend', encoder_fn=mock_enc)
+        assert r2['update']['born_leaves'] == 3 and r2['update']['gone_leaves'] == 2     # 改番先も rev_diff の born に入る
+        assert r2['update']['zeroshot_nodes'] == 3 and r2['pack'] == {'pack_bytes': (out2 / 'tariff-eu.bin').stat().st_size, 'docs_mapped': 0, 'leaves_with_docs': 0, 'leaves': 11}
+        m2 = json.loads((out2 / 'tariff-eu.json').read_text(encoding='utf-8'))
+        assert m2['htsRelease'] == 'XI-20270102' and m2['q146'] == pman_old['q146']
+        raw2 = (out2 / 'tariff-eu.bin').read_bytes()
+        s2 = {k: np.frombuffer(raw2, s['dtype'], int(np.prod(s['shape'])), s['offset']).reshape(s['shape']) for k, s in m2['sections'].items()}
+        assert (s2['doc_leaf'] == NONE).all()
+        nn2 = m2['n_fine']
+        new_c8 = ['01012100', '01012105', '01012110', '01012190', '02011010', '02011020', '02011090', '02012010', '02012090']
+        new_c10 = ['0101210010', '0101210020', '0101210090', '0101210500', '0101211000', '0101219000', '0201101015', '0201102010', '0201109000', '0201201000', '0201209000']
+        assert len(new_c8) == nn2[0] and len(new_c10) == nn2[1]
+        # 存続 8d (01012100 -> 0) は vector, norm, bias すべて不変
+        assert np.array_equal(s2['node4'][0], n4_old[0]) and s2['node4.n'][0] == n4n_old[0] and s2['node.bias'][0] == b_old[0]
+        # 元 last だった 01012110 (old 2 -> new 2) は is_last が外れ、残差 +0.35 を保ったまま last prior が引かれる
+        assert abs(float(s2['node.bias'][2]) - (0.9 + 0.35)) < 1e-5
+        # 新設 8d (01012190 -> new 3) は alpha8 スケールと (Other=True, Last=True) 事前分布
+        q2 = RU.unpack_node4(s2['node4'])
+        un2 = 1.0 / np.maximum(np.sqrt((q2.astype(np.float64) ** 2).sum(1)), 1e-12)
+        assert abs(float(s2['node4.n'][3] / un2[3]) - a8) < 1e-6
+        assert abs(float(s2['node.bias'][3]) - 1.1) < 1e-5
+        # 改番葉 (0201101010 -> 0201101015, new leaf idx 6, old leaf idx 4) はベクトル・norm・bias を継承
+        assert np.array_equal(s2['node4'][nn2[0] + 6], n4_old[n8 + 4])
+        assert s2['node4.n'][nn2[0] + 6] == n4n_old[n8 + 4]
+        assert s2['node.bias'][nn2[0] + 6] == b_old[n8 + 4]
+        # 新設 10d 葉 (0101210020 -> leaf idx 1, 0101219000 -> leaf idx 5) は alpha10 スケール
+        for li in (1, 5):
+            assert abs(float(s2['node4.n'][nn2[0] + li] / un2[nn2[0] + li]) - a10) < 1e-6
+        assert abs(float(s2['node.bias'][nn2[0] + 1]) - 0.0) < 1e-5
+        assert abs(float(s2['node.bias'][nn2[0] + 5]) - 0.0) < 1e-5    # 8d 配下が単一葉なので Other10 対象外
+        # 0101210010 (leaf idx 0) は残差 -0.25 を保持
+        assert np.array_equal(s2['node4'][nn2[0]], n4_old[n8]) and abs(float(s2['node.bias'][nn2[0]]) - (-0.25)) < 1e-5
+    print('demo ok')
+
+
 if __name__ == '__main__':
     a = sys.argv[1:]
-    if a[0] == 'pin':
+    if a[0] == 'demo':
+        demo()
+    elif a[0] == 'pin':
         print(json.dumps(pin(Path(a[1]), a[2])))
     elif a[0] == 'rebuild':
         print(json.dumps(rebuild(Path(a[1]), a[2], Path(a[3]), Path(a[4]), *(Path(x) for x in a[5:6]))))
