@@ -1,0 +1,44 @@
+{
+ "vol": 60,
+ "no": 41,
+ "date": "2026-12-16",
+ "page": "/document/bulletins/customs-bulletin-weekly-vol-60-december-16-2026-no-41",
+ "pdf": "/sites/default/files/2026-12/26_1216_bulletin_vol_60_no_41.pdf",
+ "pdf_sha256": "e74826eb115061f730cdf5c81b3593ab408db023b3415b9353d7f3b39ffec032",
+ "notices": [
+  {
+   "kind": "final",
+   "acts": [
+    "revocation"
+   ],
+   "expected": 3,
+   "title": "REVOCATION OF THREE RULING LETTERS AND REVOCATION OF TREATMENT RELATING TO THE TARIFF CLASSIFICATION OF GLASS COLD BREW COFFEE MAKER AND TEAPOTS WITH STAINLESS STEEL FILTERS OR INFUSERS",
+   "classification": true,
+   "effective": "2027-02-14",
+   "comments_by": "",
+   "rulings": [
+    {
+     "n": "NY G89918",
+     "act": "revoked",
+     "date": ""
+    },
+    {
+     "n": "NY L85069",
+     "act": "revoked",
+     "date": ""
+    },
+    {
+     "n": "NY N296022",
+     "act": "revoked",
+     "date": ""
+    }
+   ],
+   "new_rulings": [
+    "HQ H342148"
+   ],
+   "holding_codes": [
+    "7323.93.00"
+   ]
+  }
+ ]
+}
