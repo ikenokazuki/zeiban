@@ -8,18 +8,18 @@ name: wheels
 # コア・小包・zeiban.wasm は本体のリリース（下の CORE_RELEASE）から取り、リポジトリの releases/zeiban-<タグ>.sha256 と照らしてから詰める（hts/release_files.sh）。
 # 引き金: 本体のリリース（タグ vX.Y.Z。ハイフンの無いもの）を人が画面で公開したとき（release: published）。そのリリースのファイルで組んで確かめ、
 #   PyPI に出す（Trusted Publisher。トークンは置かない。環境は zeiban が `pypi`、zeiban-bundle が `pypi-bundle`、zeiban-tariff-<国> が `pypi-tariff-<国>`）。
-#   npm に「承認待ち」で置く（ジョブ publish-npm。環境 `npm`。zeiban-bin-*・zeiban-tariff-* が先、zeiban が最後）。npmjs.com の Staged Packages で承認すると公開。
+#   npm に出す（ジョブ publish-npm。環境 `npm`。Trusted Publisher の `--allow-publish` で直接公開。zeiban-bin-*・zeiban-tariff-* が先、zeiban が最後）。
 #   Hugging Face に上げて同じ名前のタグを付ける（ジョブ publish-hf。環境 `hf` の secret HF_TOKEN。カードはリポジトリの hf/README.md）。
 #   公開の前に、版（Cargo.toml・pyproject.toml・package.json）がタグと同じかを確かめる。
 # 手でも回せる（workflow_dispatch。下の CORE_RELEASE の版で組む。publish にチェックを入れたときだけ、上の 3 つに出す）。
-# npm の公開元の設定（npmjs.com、または `npm trust github <パッケージ> --file wheels.yml --repo ikenokazuki/zeiban --env npm --allow-stage-publish`）は、
+# npm の公開元の設定（npmjs.com、または `npm trust github <パッケージ> --file wheels.yml --repo ikenokazuki/zeiban --env npm --allow-publish`）は、
 #   作ってから 2 日以内に 1 回公開しないと失効する。設定の無いパッケージ（新しく足したもの）は、リリースを公開する直前に設定する。
 #
 # 改訂の一式（リリース `<もとの版>-hts-<関税表の版>`。watch.yml が下書きで作る）は、下のジョブ rev・rev-pypi・rev-npm が PyPI と npm に出す。
 #   引き金: 人が下書きのリリースを公開したとき（release: published）。または手で、revision にタグを入れて回す（dry_run なら、組んで確かめるだけ。下書きのままでも回せる）。
 #   小包の改訂（リリースに tariff-<国>.json がある。v0.8.0 から）: zeiban-tariff-<国> を PyPI に `<もとの版>.post<n>`（環境 `pypi-tariff-<国>`）、
-#     npm に `<もとの版>-hts.<n>` の「承認待ち」（環境 `npm`）で出す。コア・実行ファイルはもとの版のまま。
-#   1 つの一式の改訂（v0.7.x）: zeiban-bundle を `<もとの版>.post<n>` で出す（環境 `pypi-bundle`）。npm: zeiban を `<もとの版>-hts.<n>` で「承認待ち」に置く（環境 `npm`。npmjs.com で承認すると公開）。
+#     npm に `<もとの版>-hts.<n>`（環境 `npm`）で出す。コア・実行ファイルはもとの版のまま。
+#   1 つの一式の改訂（v0.7.x）: zeiban-bundle を `<もとの版>.post<n>` で出す（環境 `pypi-bundle`）。npm: zeiban を `<もとの版>-hts.<n>`（環境 `npm`）で出す。
 #   版の番号の決まりは hts/rev_pkg.py。このファイルの名前は変えない（PyPI・npm の公開元の登録が、ファイルの名前で結び付いている）。
 on:
   release:
@@ -362,11 +362,12 @@ jobs:
           path: dist
       - run: ls -l dist
       - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
 
-  # npm に「承認待ち」で置く（npm stage publish。トークンは置かない）。zeiban の optionalDependencies が指すので、zeiban-bin-* と小包が先。
-  # npmjs.com の Staged Packages で承認すると公開される（まとめて承認できる）。
+  # npm に OIDC（Trusted Publisher, `--allow-publish`）でトークンなし公開する。zeiban の optionalDependencies が指すので、zeiban-bin-* と小包が先。
   publish-npm:
-    name: Stage the npm packages
+    name: Publish the npm packages
     if: ${{ (github.event_name == 'workflow_dispatch' && inputs.publish && inputs.revision == '') || (github.event_name == 'release' && !contains(github.event.release.tag_name, '-')) }}
     needs: [publish]
     runs-on: ubuntu-latest
@@ -384,11 +385,11 @@ jobs:
         with:
           name: npm-packages
           path: npm-dist
-      - name: npm (staged publishing needs 11.15 or later)
+      - name: npm (Trusted Publishing needs 11.5.1 or later)
         run: |
           npm install -g npm@11
           npm --version
-      - name: Stage
+      - name: Publish
         run: |
           for f in npm-dist/zeiban-bin-*.tgz npm-dist/zeiban-tariff-*.tgz npm-dist/zeiban-[0-9]*.tgz; do
             d="$RUNNER_TEMP/$(basename "$f" .tgz)"
@@ -397,11 +398,11 @@ jobs:
               cd "$d/package"
               n=$(npm pkg get name | tr -d '"'); v=$(npm pkg get version | tr -d '"')
               if npm view "$n@$v" version > /dev/null 2>&1; then echo "$n@$v は npm にもう在る。何もしない"; exit 0; fi
-              npm stage publish --access public
+              npm publish --access public
               echo "- $n@$v" >> "$GITHUB_STEP_SUMMARY"
             )
           done
-          echo "npmjs.com の Staged Packages で承認すると公開される。" >> "$GITHUB_STEP_SUMMARY"
+          echo "npm に公開した。" >> "$GITHUB_STEP_SUMMARY"
 
   # Hugging Face（ikeno-ada/zeiban）に上げて、同じ名前のタグを付ける（hts/hf_upload.py。そのタグがもう在れば何もしない）
   publish-hf:
@@ -623,7 +624,7 @@ jobs:
             echo "| 出す先 | パッケージ | 版 |"
             echo "|---|---|---|"
             echo "| PyPI | ${PY_PKG} | \`${PYPI_V}\` |"
-            echo "| npm | ${PKG} | \`${NPM_V}\`（承認待ちに置く。npmjs.com の Staged Packages で承認すると公開） |"
+            echo "| npm | ${PKG} | \`${NPM_V}\` |"
             echo
             if [ "$DRY" = "true" ]; then echo "dry_run: 組んで確かめただけで、公開していない。"; fi
           } >> "$GITHUB_STEP_SUMMARY"
@@ -654,10 +655,10 @@ jobs:
         with:
           skip-existing: true
 
-  # npm は、トークンなしで「承認待ち」に置く（npm の Trusted Publisher。zeiban・zeiban-tariff-<国> の Settings に、このファイルと環境 `npm` を登録しておく）。
-  # 公開は、持ち主が npmjs.com の Staged Packages で承認したとき。改訂の版は `-hts.` の付く形なので、latest の札を明示して置く。
+  # npm は、トークンなしで OIDC 直接公開する（npm の Trusted Publisher。zeiban・zeiban-tariff-<国> の Settings に、このファイルと環境 `npm`、`--allow-publish` を登録しておく）。
+  # 改訂の版は `-hts.` の付く形なので、latest の札を明示して置く。
   rev-npm:
-    name: Stage the revision bundle on npm
+    name: Publish the revision bundle to npm
     needs: rev
     if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
     runs-on: ubuntu-latest
@@ -675,11 +676,11 @@ jobs:
         with:
           name: rev-npm
           path: pkg
-      - name: npm (staged publishing needs 11.15 or later)
+      - name: npm (Trusted Publishing needs 11.5.1 or later)
         run: |
           npm install -g npm@11
           npm --version
-      - name: Stage
+      - name: Publish
         env:
           NPM_V: ${{ needs.rev.outputs.npm }}
           PKG: ${{ needs.rev.outputs.pkg }}
@@ -687,6 +688,6 @@ jobs:
           cd pkg
           test "$(npm pkg get name | tr -d '"')" = "$PKG"
           if npm view "$PKG@$NPM_V" version > /dev/null 2>&1; then echo "$PKG@$NPM_V は npm にもう在る。何もしない"; exit 0; fi
-          npm stage publish --tag latest --access public
-          echo "npm に $PKG@$NPM_V を承認待ちで置いた。npmjs.com の Staged Packages で承認すると公開される。" >> "$GITHUB_STEP_SUMMARY"
+          npm publish --tag latest --access public
+          echo "npm に $PKG@$NPM_V を公開した。" >> "$GITHUB_STEP_SUMMARY"
 
