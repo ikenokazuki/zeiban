@@ -166,6 +166,64 @@ def entropy(probs):
     return -sum(float(p) * math.log(float(p)) for p in probs if p > 1e-12)
 
 
+def rank_single_h6(wt, pw, code6_fn, shortlist):
+    """単国 Stage 2 の 6 桁候補を合計確率質量降順（同率は 6 桁昇順）で並べ替え、1 位の 6 桁を shortlist 内に保護する。"""
+    reps, by6 = [], {}
+    for i, q in zip(wt, pw):
+        lf = int(i)
+        c6 = code6_fn(lf)
+        if c6 in by6:
+            by6[c6][2] += float(q)
+        else:
+            rec = [c6, lf, float(q)]
+            by6[c6] = rec
+            reps.append(rec)
+    more = len(reps) > shortlist
+    if len(reps) <= 1 or shortlist <= 0:
+        return [], more
+    top1_c6 = reps[0][0]
+    reps.sort(key=lambda r: (-r[2], r[0]))
+    if more:
+        if not any(r[0] == top1_c6 for r in reps[:shortlist]):
+            top1_rec = next(r for r in reps if r[0] == top1_c6)
+            reps[shortlist - 1] = top1_rec
+        reps = reps[:shortlist]
+    return reps, more
+
+
+def rank_multi_h6_maxp(parts, code6_of, shortlist):
+    """複数国の 6 桁確率を max(p_t) 降順（同率は Σ p_t 降順 → 6 桁昇順）で並べ替え、各国の 1 位 6 桁を shortlist 内に保護する。"""
+    by_h = {}
+    for part in parts:
+        for h, q in part['probs']:
+            if h in by_h:
+                if q > by_h[h][1]:
+                    by_h[h][1] = q
+                by_h[h][2] += q
+            else:
+                by_h[h] = [h, q, q]
+    union = list(by_h.values())
+    more = len(union) > shortlist
+    if len(union) <= 1 or shortlist <= 0:
+        return [], more
+    total_max = sum(x[1] for x in union)
+    union.sort(key=lambda x: (-x[1], -x[2], code6_of(x[0])))
+    shown = [list(x) for x in union[:shortlist]]
+    protected = []
+    for part in parts:
+        top1_h = part['top1_h']
+        if not any(x[0] == top1_h for x in shown):
+            cand = next((x for x in union if x[0] == top1_h), None)
+            if cand is not None:
+                for rep_idx in range(len(shown) - 1, -1, -1):
+                    if shown[rep_idx][0] not in protected:
+                        shown[rep_idx] = list(cand)
+                        break
+        if top1_h not in protected and any(x[0] == top1_h for x in shown):
+            protected.append(top1_h)
+    return [(x[0], (x[1] / total_max) if total_max > 0.0 else 0.0) for x in shown], more
+
+
 def diff_labels(seqs):
     """共通する親階層を除いた差分ラベルを返す。"""
     if not seqs:
@@ -715,7 +773,7 @@ class Zeiban:
         return out
 
     # 応答（国の木）-----------------------------------------------------------------------------------------
-    def respond(self, tr, six, top, leaf, wide, cpool, fixed=0, skip=(), ja=False, confirm=False, guided=False, attr_mode='wsoft', asked_attrs=()):
+    def respond(self, tr, six, top, leaf, wide, cpool, fixed=0, skip=(), ja=False, confirm=False, guided=False, attr_mode='wsoft', asked_attrs=(), h6_out=None):
         """上位の候補（葉の番号。点は leaf）→ 応答の欄。fixed は呼び手がもう答えた段の数（prefix の桁 ÷ 2）。wide は質問を作る広い候補、cpool は確度の式の m2 を数える広い候補（calib2 の pool 件）。
         six は、コアの 6 桁の確度（最初の英語の応答で、6 桁を hs6 で決めるとき）。あれば 2・4・6 桁の段の確度はこれにし、8・10 桁の段は 6 桁の確度を超えないようにする。"""
         temp, tau, lp = self.man['temp'], self.man['tau'], tr.leaf_path
@@ -763,6 +821,20 @@ class Zeiban:
             wt = np.asarray(wide)[:int(schema.get('poolSize', 50))]
             pw = soft(wt)
             shortlist = int(schema.get('shortlist', 5))
+            if h6_out is not None and fixed < 3 and len(wt):
+                p6_map = {}
+                for i, q in zip(wt, pw):
+                    h = int(lp[int(i), 2])
+                    p6_map[h] = p6_map.get(h, 0.0) + float(q)
+                probs = list(p6_map.items())
+                top1_h, top1_mass = probs[0]
+                h6_out.append({
+                    'probs': probs,
+                    'top1_h': top1_h,
+                    'conf6': conf[2] if conf else top1_mass,
+                    'ask': (conf[2] < tau or conf[4] < tau) if conf else (top1_mass < tau),
+                    'shortlist': shortlist,
+                })
             emitted = False
             # Stage 1: 属性の質問（最初の 1 回だけ）。skip つき（6 桁の「どれでもない」のあと）は挟まない
             if fixed == 0 and not asked_attrs and not skip and len(wt) > 1:
@@ -776,18 +848,9 @@ class Zeiban:
                     c = conf[4] if conf else float(pw[0])
                     qs.append({'kind': 'attribute', 'attr': d['name'], 'prompt': d['prompt'], 'promptJa': d['promptJa'], 'informationGain': ba['ig'], 'ask': c < tau, 'confidence': c, 'options': options})
                     emitted = True
-            # Stage 2: 6 桁（最大 5 択・差分の文つき）
+            # Stage 2: 6 桁（合計確率質量降順・1 位保護・最大 5 択・差分の文つき）
             if not emitted and fixed < 3:
-                reps, by6, more = [], {}, False                                       # more: 候補に、5 択に入りきらない 6 桁が残っているか
-                for i, q in zip(wt, pw):
-                    c6 = code(int(i))[:6]
-                    if c6 in by6:
-                        by6[c6][2] += float(q)
-                    elif len(reps) < shortlist:
-                        by6[c6] = rec = [c6, int(i), float(q)]
-                        reps.append(rec)
-                    else:
-                        more = True
+                reps, more = rank_single_h6(wt, pw, lambda lf: code(lf)[:6], shortlist)
                 if len(reps) > 1:
                     seqs = [[x for x in (label(lf, t) for t in range(3)) if x] for _, lf, _ in reps]
                     seqs_ja = [[x for x in (label_ja(lf, t) for t in range(3)) if x] for _, lf, _ in reps]
@@ -953,6 +1016,8 @@ class Zeiban:
         ja6 = bool(self.core_id) and is_ja(lex, JA6_SHARE)                            # 分けた形の一式への日本語の入力は、どの木でも 6 桁をコアの決め方にする
         o = self.respond6(cand, k, len(prefix) // 2, c6) if not trees else {}
         outs = {}
+        h6_parts = []
+        all_guided = True
         for tr in trees:
             guided, asked_attrs, attr_filters = self.attr_req(item, tr)
             pool_size = max(QN, int(tr.attr_schema.get('poolSize', 50))) if guided else QN
@@ -961,16 +1026,42 @@ class Zeiban:
             hs6 = tr.hs6 or ja6
             top, leaf = self.score(rd, tr, hs6, max(k, pool_size, cal), prefix, skip, attr_filters, attr_mode)
             t = {'codes': [str(tr.codes[i]) for i in top[:k]], 'scores': [float(leaf[i]) for i in top[:k]], 'htsRelease': tr.release}
+            all_guided = all_guided and guided
             t.update(self.respond(tr, c6 if hs6 else None, top[:k], leaf, top[:max(k, pool_size)], top[:cal], len(prefix) // 2, skip, rd['ja'],
-                                  item.get('confirm') is True, guided, attr_mode, asked_attrs))
+                                  item.get('confirm') is True, guided, attr_mode, asked_attrs, h6_out=h6_parts))
             if multi:
                 outs[tr.id] = t
             else:
                 if named or self.core_id:                                             # 国の名前は、要求が挙げたときと分けた形のときに足す
                     t['tariff'] = tr.id
                 o = t
-        if multi:                                                                     # 国ごとの答えと、共通の 6 桁の欄（コアの 1 位と確度）
-            o = {'tariffs': outs}
+        if multi:                                                                     # 国ごとの答えと、共通の 6 桁の欄、および 6 桁確定前の共通質問（U_noattr_maxp。noneOfThese 対応前提）
+            shared_qs = []
+            if len(trees) >= 2 and len(prefix) < 6 and all_guided and len(h6_parts) == len(trees):
+                shortlist = min(p['shortlist'] for p in h6_parts)
+                shown, more = rank_multi_h6_maxp(h6_parts, lambda h: str(self.code6[h]), shortlist)
+                if len(shown) > 1:
+                    seqs = [[x for x in (self.label6(h, t) for t in range(3)) if x] for h, _ in shown]
+                    seqs_ja = [[x for x in (self.label6(h, t, True) for t in range(3)) if x] for h, _ in shown]
+                    with_ja = lambda d, **kv: {**d, **{fk: fv for fk, fv in kv.items() if fv}}
+                    q6 = {
+                        'kind': 'heading6',
+                        'digits': 6,
+                        'prompt': 'Which 6-digit product category best matches?',
+                        'promptJa': '最も近い製品区分（6桁）はどれですか？',
+                        'ask': any(p['ask'] for p in h6_parts),
+                        'confidence': min(p['conf6'] for p in h6_parts),
+                        'options': [
+                            with_ja({'prefix': str(self.code6[h]), 'label': self.label6(h, 2), 'diffLabel': diff, 'probabilityMass': q},
+                                    labelJa=ja_option_label(self.label6(h, 2, True), self.label6(h, 1, True)),
+                                    diffLabelJa=dja if (sja and dja) else None)
+                            for (h, q), diff, sja, dja in zip(shown, diff_labels(seqs), seqs_ja, diff_labels(seqs_ja))
+                        ],
+                    }
+                    if more:
+                        q6['noneOfThese'] = {'label': 'None of these', 'labelJa': 'どれでもない', 'skip': list(skip) + [str(self.code6[h]) for h, _ in shown]}
+                    shared_qs.append(q6)
+            o = {'tariffs': outs, 'questions': shared_qs}
             if len(cand[1]):
                 o['sixDigit'] = str(self.code6[cand[1][0]])
             if c6:
@@ -1042,6 +1133,22 @@ def demo():
     assert list(pick(np.array([1.0, 3.0, 3.0, -np.inf], np.float32), 5, np.array([True, False, True, True]))) == [2, 0]
     lc = level_conf([[0.0, 1.0, 0.0, 0.0, 0.0]] * 5, [0.9, 0.8, 0.7, 0.6, 0.5], None, 0.0, 2)
     assert lc[:2] == [1.0, 1.0] and abs(lc[4] - 0.5) < 1e-9 and lc[2] >= lc[3] >= lc[4]
+    # 6 桁候補の合計確率降順（sum6）と複数国 max_p6 統合・1 位保護
+    s_codes = ['300001', '300002', '300002', '300003', '300003', '300004', '300005', '300006', '300007']
+    s_reps, s_more = rank_single_h6(list(range(len(s_codes))), [0.06, 0.15, 0.15, 0.14, 0.14, 0.10, 0.09, 0.09, 0.08], lambda i: s_codes[i], 5)
+    assert s_more and [r[0] for r in s_reps] == ['300002', '300003', '300004', '300005', '300001'] and abs(s_reps[0][2] - 0.30) < 1e-12
+    assert rank_single_h6([0], [1.0], lambda _: '300001', 5) == ([], False)
+    m_codes = ['100001', '100002', '100003', '100005', '100006', '200001']
+    m_us = {'probs': [(0, 0.30), (1, 0.24), (2, 0.24), (3, 0.14), (4, 0.08)], 'top1_h': 0}
+    m_eu = {'probs': [(1, 0.31), (2, 0.31), (5, 0.30), (4, 0.08)], 'top1_h': 5}
+    m_shown, m_more = rank_multi_h6_maxp([m_us, m_eu], lambda h: m_codes[h], 5)
+    assert m_more and [m_codes[h] for h, _ in m_shown] == ['100002', '100003', '100001', '200001', '100005']
+    assert all(0.0 < q <= 1.0 for _, q in m_shown) and sum(q for _, q in m_shown) <= 1.0 + 1e-12
+    m2_codes = ['111111', '222222', '100001', '100002', '100003', '100004', '100005']
+    m2_us = {'probs': [(0, 0.05), (2, 0.20), (3, 0.20), (4, 0.19), (5, 0.18), (6, 0.18)], 'top1_h': 0}
+    m2_eu = {'probs': [(1, 0.05), (2, 0.20), (3, 0.20), (4, 0.19), (5, 0.18), (6, 0.18)], 'top1_h': 1}
+    m2_shown, m2_more = rank_multi_h6_maxp([m2_us, m2_eu], lambda h: m2_codes[h], 5)
+    assert m2_more and {'111111', '222222'}.issubset({m2_codes[h] for h, _ in m2_shown})
     print('demo ok')
 
 

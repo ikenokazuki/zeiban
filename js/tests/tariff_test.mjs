@@ -79,6 +79,25 @@ for (const engine of ['native', 'wasm']) {
   const m = await z.classifyAsync({ ...ITEM, tariff: names });
   assert.deepEqual(Object.keys(m.tariffs).sort(), names);
   assert.ok(Object.values(m.tariffs).every((t) => t.sixDigit === m.sixDigit));
+  assert.ok(Array.isArray(m.questions), engine);
+  const m2 = z.classify({ name: 'plastic container', tariff: names });
+  assert.equal(m2.questions.length, 1, engine);
+  const q = m2.questions[0];
+  assert.ok(q.kind === 'heading6' && q.digits === 6 && q.options.length >= 2 && q.options.length <= 5, engine);
+  assert.ok(q.options.every((o) => /^\d{6}$/.test(o.prefix) && 'label' in o && 'diffLabel' in o && o.probabilityMass > 0 && o.probabilityMass <= 1 && !('dutyRate' in o)), engine);
+  assert.ok(q.options.reduce((s, o) => s + o.probabilityMass, 0) <= 1.0 + 1e-9, engine);
+  if (q.noneOfThese) {
+    const skipped = new Set(q.noneOfThese.skip);
+    const mSkip = z.classify({ name: 'plastic container', tariff: names, skip: [...skipped] });
+    if (mSkip.questions.length > 0) {
+      assert.ok(mSkip.questions[0].options.every((o) => !skipped.has(o.prefix)), engine);
+    }
+  }
+  const mPfx = z.classify({ name: 'plastic container', tariff: names, prefix: q.options[0].prefix });
+  assert.deepEqual(mPfx.questions, [], engine);
+  assert.deepEqual(Object.keys(mPfx.tariffs).sort(), names, engine);
+  assert.deepEqual(z.classify({ name: 'plastic container', tariff: [names[0]] }).questions, [], engine);
+  assert.deepEqual(z.classify({ name: 'plastic container', tariff: names, questionMode: 'prefix' }).questions, [], engine);
   await rejects(() => z.classify(ITEM), (e) => assert.ok(!e.missingTariff && /2 つ以上/.test(e.message), e.message)); // 小包が 2 つ以上: 国を選ぶ
   z.close();
 

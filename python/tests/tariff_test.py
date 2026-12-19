@@ -53,6 +53,23 @@ with tempfile.TemporaryDirectory() as tmp:
         assert r['tariff'] == names[0] and len(r['hsCode']['code']) == 10, r
         m = z.classify({**ITEM, 'tariff': names})
         assert sorted(m['tariffs']) == names and all(t['sixDigit'] == m['sixDigit'] for t in m['tariffs'].values()), sorted(m)
+        assert 'questions' in m and isinstance(m['questions'], list), m
+        m2 = z.classify({'name': 'plastic container', 'tariff': names})
+        assert len(m2['questions']) == 1, m2
+        q = m2['questions'][0]
+        opts = q['options']
+        assert q['kind'] == 'heading6' and q['digits'] == 6 and 2 <= len(opts) <= 5, q
+        assert all(len(o['prefix']) == 6 and o['prefix'].isdigit() and 'label' in o and 'diffLabel' in o and 0.0 < o['probabilityMass'] <= 1.0 and 'dutyRate' not in o for o in opts), q
+        assert sum(o['probabilityMass'] for o in opts) <= 1.0 + 1e-9, q
+        if 'noneOfThese' in q:
+            skipped = set(q['noneOfThese']['skip'])
+            m_skip = z.classify({'name': 'plastic container', 'tariff': names, 'skip': list(skipped)})
+            if m_skip['questions']:
+                assert skipped.isdisjoint({o['prefix'] for o in m_skip['questions'][0]['options']}), m_skip['questions']
+        m_pfx = z.classify({'name': 'plastic container', 'tariff': names, 'prefix': opts[0]['prefix']})
+        assert m_pfx['questions'] == [] and sorted(m_pfx['tariffs']) == names, m_pfx
+        assert z.classify({'name': 'plastic container', 'tariff': [names[0]]})['questions'] == []
+        assert z.classify({'name': 'plastic container', 'tariff': names, 'questionMode': 'prefix'})['questions'] == []
         try:
             z.classify(ITEM)                                    # 小包が 2 つ以上: 国を選ぶ
             raise SystemExit('a request without tariff did not raise with two packs')

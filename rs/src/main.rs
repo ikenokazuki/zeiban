@@ -231,6 +231,92 @@ fn ja_option_label<'a>(l2: &'a str, l1: &'a str) -> Option<&'a str> {
     [l2, l1].into_iter().find(|x| !x.is_empty())
 }
 
+struct TariffH6 {
+    probs: Vec<(usize, f64)>,
+    top1_h: usize,
+    conf6: f64,
+    ask: bool,
+    shortlist: usize,
+}
+
+#[derive(Clone, Copy)]
+struct MultiH6Opt {
+    h: usize,
+    max_p: f64,
+    sum_p: f64,
+    prob: f64,
+}
+
+// 単国 Stage 2 の 6 桁候補を合計確率質量降順（同率は 6 桁昇順）で並べ替え、1 位の 6 桁を shortlist 内に保護する
+fn rank_single_h6<'a, F: Fn(usize) -> &'a str>(pool: &[(f32, usize)], pw: &[f64], code6: F, shortlist: usize) -> (Vec<(&'a str, usize, f64)>, bool) {
+    let mut reps: Vec<(&'a str, usize, f64)> = Vec::new();
+    for (x, &q) in pool.iter().zip(pw) {
+        let c6 = code6(x.1);
+        if let Some(entry) = reps.iter_mut().find(|r| r.0 == c6) {
+            entry.2 += q;
+        } else {
+            reps.push((c6, x.1, q));
+        }
+    }
+    let more = reps.len() > shortlist;
+    if reps.len() <= 1 || shortlist == 0 {
+        return (Vec::new(), more);
+    }
+    let top1_c6 = reps[0].0;
+    reps.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(b.0)));
+    if more {
+        if !reps[..shortlist].iter().any(|r| r.0 == top1_c6) {
+            if let Some(pos) = reps.iter().position(|r| r.0 == top1_c6) {
+                reps[shortlist - 1] = reps[pos];
+            }
+        }
+        reps.truncate(shortlist);
+    }
+    (reps, more)
+}
+
+// 複数国の 6 桁確率を max(p_t) 降順（同率は Σ p_t 降順 → 6 桁昇順）で並べ替え、各国の 1 位 6 桁を shortlist 内に保護する
+fn rank_multi_h6_maxp<'a, F: Fn(usize) -> &'a str>(parts: &[TariffH6], code6: F, shortlist: usize) -> (Vec<MultiH6Opt>, bool) {
+    let mut union: Vec<MultiH6Opt> = Vec::new();
+    for part in parts {
+        for &(h, q) in &part.probs {
+            if let Some(e) = union.iter_mut().find(|x| x.h == h) {
+                if q > e.max_p {
+                    e.max_p = q;
+                }
+                e.sum_p += q;
+            } else {
+                union.push(MultiH6Opt { h, max_p: q, sum_p: q, prob: 0.0 });
+            }
+        }
+    }
+    let more = union.len() > shortlist;
+    if union.len() <= 1 || shortlist == 0 {
+        return (Vec::new(), more);
+    }
+    let total_max: f64 = union.iter().map(|x| x.max_p).sum();
+    union.sort_by(|a, b| b.max_p.total_cmp(&a.max_p).then_with(|| b.sum_p.total_cmp(&a.sum_p)).then_with(|| code6(a.h).cmp(code6(b.h))));
+    let mut shown: Vec<MultiH6Opt> = union[..shortlist.min(union.len())].to_vec();
+    let mut protected: Vec<usize> = Vec::new();
+    for part in parts {
+        let top1_h = part.top1_h;
+        if !shown.iter().any(|e| e.h == top1_h) {
+            if let Some(cand) = union.iter().find(|e| e.h == top1_h).copied() {
+                if let Some(rep_idx) = (0..shown.len()).rev().find(|&idx| !protected.contains(&shown[idx].h)) {
+                    shown[rep_idx] = cand;
+                }
+            }
+        }
+        if !protected.contains(&top1_h) && shown.iter().any(|e| e.h == top1_h) {
+            protected.push(top1_h);
+        }
+    }
+    for e in &mut shown {
+        e.prob = if total_max > 0.0 { e.max_p / total_max } else { 0.0 };
+    }
+    (shown, more)
+}
+
 fn diff_labels(seqs: &[Vec<&str>]) -> Vec<String> {
     if seqs.is_empty() {
         return Vec::new();
@@ -1181,8 +1267,8 @@ impl Model {
     // confirm は、自信のある段も飛ばさずに、上の段から順に聞く（呼び手が入力に "confirm": true を足したとき）
     // cpool は、確度の式の m2 を数える広い候補（calib2 の pool 件。calib2 の無い一式・prefix つきの呼び直しでは空）
     // six は、コアの 6 桁の確度（最初の英語の応答で、コアに calib6 があり、この要求の 6 桁を hs6 で決めるとき）。あれば 2・4・6 桁の段の確度はこれにし、8・10 桁の段は 6 桁の確度を超えないようにする
-    fn respond(&self, tr: &Tree, six: Option<[f64; 3]>, top: &[(f32, usize)], wide: &[(f32, usize)], cpool: &[(f32, usize)], leaf: &[f32], fixed: usize, skip: &[String], ja: bool, confirm: bool, guided: bool, attr_mode: AttrMode, asked_attrs: &[usize], o: &mut Value) {
-        let Some(&(best, first)) = top.first() else { return };
+    fn respond(&self, tr: &Tree, six: Option<[f64; 3]>, top: &[(f32, usize)], wide: &[(f32, usize)], cpool: &[(f32, usize)], leaf: &[f32], fixed: usize, skip: &[String], ja: bool, confirm: bool, guided: bool, attr_mode: AttrMode, asked_attrs: &[usize], o: &mut Value) -> Option<TariffH6> {
+        let Some(&(best, first)) = top.first() else { return None };
         let w: Vec<f64> = top.iter().map(|x| ((x.0 as f64 - best as f64) / self.temp).exp()).collect();
         let sum: f64 = w.iter().sum();
         let p: Vec<f64> = w.iter().map(|x| x / sum).collect();
@@ -1249,6 +1335,23 @@ impl Model {
                 let ww: Vec<f64> = pool.iter().map(|x| ((x.0 as f64 - best as f64) / self.temp).exp()).collect();
                 let wsum: f64 = ww.iter().sum();
                 let pw: Vec<f64> = ww.iter().map(|x| x / wsum).collect();
+                let h6_info = if fixed < 3 && !pool.is_empty() {
+                    let mut probs: Vec<(usize, f64)> = Vec::new();
+                    for (x, &q) in pool.iter().zip(&pw) {
+                        let h = tr.leaf_path[x.1 * 5 + 2] as usize;
+                        if let Some(entry) = probs.iter_mut().find(|r| r.0 == h) {
+                            entry.1 += q;
+                        } else {
+                            probs.push((h, q));
+                        }
+                    }
+                    let (top1_h, top1_mass) = probs[0];
+                    let conf6 = conf.map_or(top1_mass, |v| v[2]);
+                    let ask6 = conf.map_or(top1_mass < self.tau, |v| v[2] < self.tau || v[4] < self.tau);
+                    Some(TariffH6 { probs, top1_h, conf6, ask: ask6, shortlist: schema.shortlist })
+                } else {
+                    None
+                };
 
                 // Stage 1: 人間語の属性質問（初回・未回答時のみ最大1回）
                 let mut emitted = false;
@@ -1284,20 +1387,9 @@ impl Model {
                     }
                 }
 
-                // Stage 2: 6桁絞り込み（最大5択・差分ラベル）
+                // Stage 2: 6桁絞り込み（合計確率質量降順・1位保護・最大5択・差分ラベル）
                 if !emitted && fixed < 3 {
-                    let mut reps: Vec<(&str, usize, f64)> = Vec::new();
-                    let mut more = false; // 候補に、5 択に入りきらない 6 桁が残っているか
-                    for (x, &q) in pool.iter().zip(&pw) {
-                        let c6 = &tr.code(x.1)[..6];
-                        if let Some(entry) = reps.iter_mut().find(|r| r.0 == c6) {
-                            entry.2 += q;
-                        } else if reps.len() < schema.shortlist {
-                            reps.push((c6, x.1, q));
-                        } else {
-                            more = true;
-                        }
-                    }
+                    let (reps, more) = rank_single_h6(pool, &pw, |lf| &tr.code(lf)[..6], schema.shortlist);
                     if reps.len() > 1 {
                         let seqs: Vec<Vec<&str>> = reps.iter().map(|&(_, lf, _)| (0..=2).map(|t| self.label(tr, lf, t)).filter(|s| !s.is_empty()).collect()).collect();
                         let diffs = diff_labels(&seqs);
@@ -1413,7 +1505,7 @@ impl Model {
                     }
                 }
                 o["questions"] = json!(qs);
-                return;
+                return h6_info;
             }
         }
         // 質問: 確度が tau より低い最初の段 t0 を聞く（自信のある段は飛ばす）。候補は、1 位と t0 の上まで同じ葉のうち、点の高い QN 葉。その候補の頭の桁が分かれる最初の段が質問になる。
@@ -1452,6 +1544,7 @@ impl Model {
             qs.push(json!({ "digits": d, "ask": c < self.tau, "confidence": c, "options": options }));
         }
         o["questions"] = json!(qs);
+        None
     }
 }
 
@@ -1587,6 +1680,8 @@ fn answer(m: &mut Model, line: &str, k: usize, debug: bool) -> Result<String> {
     // 分けた形の一式への日本語の入力は、どの木でも 6 桁をコアの決め方にする（JA6_SHARE）。前の 1 つの一式は、前の版と同じ
     let ja6 = !m.core_id.is_empty() && is_ja(&lex, JA6_SHARE);
     let mut outs = serde_json::Map::new();
+    let mut h6_parts: Vec<TariffH6> = Vec::new();
+    let mut all_guided = true;
     let mut o = json!({});
     if tis.is_empty() {
         m.respond6(&cand, k, prefix.len() / 2, c6, &mut o);
@@ -1603,7 +1698,10 @@ fn answer(m: &mut Model, line: &str, k: usize, debug: bool) -> Result<String> {
         let codes: Vec<&str> = head.iter().map(|&(_, i)| tr.code(i)).collect();
         let mut t = json!({ "codes": codes, "scores": head.iter().map(|x| x.0).collect::<Vec<_>>(), "htsRelease": tr.release });
         // コアの 6 桁の確度は、6 桁をコアと同じ決め方（hs6）で選ぶときだけに使う。葉の点で決める木（米国の英語の入力）は、前の一式と同じく木の係数のまま
-        m.respond(tr, c6.filter(|_| hs6), head, wide, &top[..top.len().min(cal)], &leaf, prefix.len() / 2, &skip, r.ja, v["confirm"].as_bool().unwrap_or(false), guided, attr_mode, &asked_attrs, &mut t);
+        all_guided &= guided;
+        if let Some(h6) = m.respond(tr, c6.filter(|_| hs6), head, wide, &top[..top.len().min(cal)], &leaf, prefix.len() / 2, &skip, r.ja, v["confirm"].as_bool().unwrap_or(false), guided, attr_mode, &asked_attrs, &mut t) {
+            h6_parts.push(h6);
+        }
         if multi {
             outs.insert(tr.id.clone(), t);
         } else {
@@ -1615,8 +1713,51 @@ fn answer(m: &mut Model, line: &str, k: usize, debug: bool) -> Result<String> {
         }
     }
     if multi {
-        // 国ごとの答えと、共通の 6 桁の欄（コアの 1 位と確度）
-        o = json!({ "tariffs": outs });
+        // 国ごとの答えと、共通の 6 桁の欄（コアの 1 位と確度）、および 6 桁確定前の共通質問（U_noattr_maxp。noneOfThese 対応前提）
+        let mut shared_qs = Vec::new();
+        if tis.len() >= 2 && prefix.len() < 6 && all_guided && h6_parts.len() == tis.len() {
+            let shortlist = h6_parts.iter().map(|p| p.shortlist).min().unwrap_or(5);
+            let code6_ref = |h: usize| m.code6s(h);
+            let (shown, more) = rank_multi_h6_maxp(&h6_parts, code6_ref, shortlist);
+            if shown.len() > 1 {
+                let seqs: Vec<Vec<&str>> = shown.iter().map(|e| (0..=2).map(|t| m.label6(e.h, t, false)).filter(|s| !s.is_empty()).collect()).collect();
+                let diffs = diff_labels(&seqs);
+                let seqs_ja: Vec<Vec<&str>> = shown.iter().map(|e| (0..=2).map(|t| m.label6(e.h, t, true)).filter(|s| !s.is_empty()).collect()).collect();
+                let diffs_ja = diff_labels(&seqs_ja);
+                let options: Vec<Value> = shown
+                    .iter()
+                    .zip(&diffs)
+                    .zip(seqs_ja.iter().zip(&diffs_ja))
+                    .map(|((e, diff), (sja, dja))| {
+                        let mut ov = json!({ "prefix": code6_ref(e.h), "label": m.label6(e.h, 2, false), "diffLabel": diff, "probabilityMass": e.prob });
+                        if let Some(l) = ja_option_label(m.label6(e.h, 2, true), m.label6(e.h, 1, true)) {
+                            ov["labelJa"] = json!(l);
+                        }
+                        if !sja.is_empty() && !dja.is_empty() {
+                            ov["diffLabelJa"] = json!(dja);
+                        }
+                        ov
+                    })
+                    .collect();
+                let ask = h6_parts.iter().any(|p| p.ask);
+                let c = h6_parts.iter().map(|p| p.conf6).fold(f64::INFINITY, f64::min);
+                let mut q6 = json!({
+                    "kind": "heading6",
+                    "digits": 6,
+                    "prompt": "Which 6-digit product category best matches?",
+                    "promptJa": "最も近い製品区分（6桁）はどれですか？",
+                    "ask": ask,
+                    "confidence": c,
+                    "options": options
+                });
+                if more {
+                    let all: Vec<&str> = skip.iter().map(String::as_str).chain(shown.iter().map(|e| code6_ref(e.h))).collect();
+                    q6["noneOfThese"] = json!({ "label": "None of these", "labelJa": "どれでもない", "skip": all });
+                }
+                shared_qs.push(q6);
+            }
+        }
+        o = json!({ "tariffs": outs, "questions": shared_qs });
         if let Some(&(_, h)) = cand.first() {
             o["sixDigit"] = json!(m.code6s(h));
         }
@@ -1942,5 +2083,57 @@ mod tests {
         assert_eq!(best.shown.len(), 5);
         assert_eq!(best.other.len(), 3);
         assert!(best.ig >= schema.ig_min);
+    }
+
+    #[test]
+    fn test_rank_single_h6_sum_and_top1_protect() {
+        let codes = ["300001", "300002", "300002", "300003", "300003", "300004", "300005", "300006", "300007"];
+        let pool: Vec<(f32, usize)> = (0..codes.len()).map(|i| (-(i as f32), i)).collect();
+        let pw = [0.06, 0.15, 0.15, 0.14, 0.14, 0.10, 0.09, 0.09, 0.08];
+        let (reps, more) = rank_single_h6(&pool, &pw, |i| codes[i], 5);
+        assert!(more);
+        assert_eq!(reps.len(), 5);
+        assert_eq!(reps[0].0, "300002");
+        assert_eq!(reps[1].0, "300003");
+        assert!((reps[0].2 - 0.30).abs() < 1e-12);
+        // 葉スコア 1 位（合計確率 0.06 で 6 桁順位では 6 位以下）が 5 択末尾に保護されること
+        assert_eq!(reps[4].0, "300001");
+        let (empty, more1) = rank_single_h6(&[(0.0, 0)], &[1.0], |_| "300001", 5);
+        assert!(empty.is_empty() && !more1);
+    }
+
+    #[test]
+    fn test_rank_multi_h6_maxp_and_top1_protect() {
+        let c6 = ["100001", "100002", "100003", "100005", "100006", "200001"];
+        let us = TariffH6 {
+            probs: vec![(0, 0.30), (1, 0.24), (2, 0.24), (3, 0.14), (4, 0.08)],
+            top1_h: 0,
+            conf6: 0.6,
+            ask: true,
+            shortlist: 5,
+        };
+        let eu = TariffH6 {
+            probs: vec![(1, 0.31), (2, 0.31), (5, 0.30), (4, 0.08)],
+            top1_h: 5,
+            conf6: 0.8,
+            ask: false,
+            shortlist: 5,
+        };
+        let (shown, more) = rank_multi_h6_maxp(&[us, eu], |h| c6[h], 5);
+        assert!(more);
+        let got: Vec<&str> = shown.iter().map(|e| c6[e.h]).collect();
+        // 100005 (max=0.14, sum=0.14) が 100006 (max=0.08, sum=0.16) より優先されること
+        assert_eq!(got, vec!["100002", "100003", "100001", "200001", "100005"]);
+        let psum: f64 = shown.iter().map(|e| e.prob).sum();
+        assert!(shown.iter().all(|e| e.prob > 0.0 && e.prob <= 1.0) && psum <= 1.0 + 1e-12);
+
+        // 両国の 1 位が確率下位でも両方保護されること
+        let c6b = ["111111", "222222", "100001", "100002", "100003", "100004", "100005"];
+        let us2 = TariffH6 { probs: vec![(0, 0.05), (2, 0.20), (3, 0.20), (4, 0.19), (5, 0.18), (6, 0.18)], top1_h: 0, conf6: 0.5, ask: true, shortlist: 5 };
+        let eu2 = TariffH6 { probs: vec![(1, 0.05), (2, 0.20), (3, 0.20), (4, 0.19), (5, 0.18), (6, 0.18)], top1_h: 1, conf6: 0.5, ask: true, shortlist: 5 };
+        let (shown2, more2) = rank_multi_h6_maxp(&[us2, eu2], |h| c6b[h], 5);
+        assert!(more2);
+        let got2: Vec<&str> = shown2.iter().map(|e| c6b[e.h]).collect();
+        assert!(got2.contains(&"111111") && got2.contains(&"222222"), "{got2:?}");
     }
 }

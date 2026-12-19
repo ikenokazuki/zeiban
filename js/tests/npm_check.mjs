@@ -17,6 +17,10 @@ const m = z.classify({ ...ITEM, tariff: ['us', 'eu'] });
 assert.deepEqual(Object.keys(m.tariffs).sort(), ['eu', 'us']);
 assert.ok(m.sixDigit === '610910' && Object.values(m.tariffs).every((t) => t.sixDigit === m.sixDigit && /^[0-9]{10}$/.test(t.hsCode.code)));
 assert.equal(m.tariffs.us.hsCode.code, r.hsCode.code);
+assert.ok(Array.isArray(m.questions));
+const mq = z.classify({ name: 'plastic container', tariff: ['us', 'eu'] });
+assert.ok(mq.questions.length === 1 && mq.questions[0].kind === 'heading6' && mq.questions[0].digits === 6 && mq.questions[0].options.length >= 2 && !('dutyRate' in mq.questions[0].options[0]));
+assert.deepEqual(z.classify({ name: 'plastic container', tariff: ['us', 'eu'], prefix: mq.questions[0].options[0].prefix }).questions, []);
 assert.throws(() => z.classify(ITEM), /2 つ以上/); // 小包が 2 つ: 国を選ぶ
 assert.throws(() => z.classify({ ...ITEM, tariff: 'xx' }), (e) => e.missingTariff === 'xx');
 const ja = z.classify({ name: 'メンズ 半袖 Tシャツ', material: '綿100%', tariff: 'eu' }); // UTF-8 が、どの OS でもそのまま通るか
