@@ -4,11 +4,11 @@
 
 商品の文（品名・素材・説明）から、関税率表の番号を出す小さなモデル。6 桁（HS の号。国際共通）までを 1 つのコアで出し、8・10 桁は国ごとの小包で出す。小包は、米国の関税率表（HTS。10 桁）と EU の関税表（CN 8 桁・TARIC 10 桁）の 2 つ。CPU だけで動き、実行時に LLM もネットワークも使わない。
 
-いまの版は `v0.8.2`。この文書には、いまの版のことだけを書く。版ごとの変更・前の版との比べ・試して入れなかったものは [CHANGELOG.md](CHANGELOG.md) にまとめてある。コアと小包の仕組みは [docs/architecture.md](docs/architecture.md) にある。
+いまの版は `v0.9.0`。この文書には、いまの版のことだけを書く。版ごとの変更・前の版との比べ・試して入れなかったものは [CHANGELOG.md](CHANGELOG.md) にまとめてある。コアと小包の仕組みは [docs/architecture.md](docs/architecture.md) にある。
 
 - **小さい**: コア `75.0 MB`（`zeiban.bin` `74,985,864` バイト）に、要る国の小包を足す（米国 `6.3 MB`・EU `5.8 MB`）。常駐メモリは最大 約 `118 MB`、1 件 中央値 `0.12 秒`（AVX2・p95 `0.45 秒`。[速さと大きさ](#速さと大きさ)）。
 - **国を選べる**: 要求の `"tariff"` で `"us"`・`"eu"` を選ぶ。並べると（`["us", "eu"]`）、1 回の呼び出しで両方の答えを返す。小包を入れなければ、6 桁までを答える（[国と小包](#国と小包)）。
-- **答えの形**: コード・校正済み確度・代わりの候補・基本の税率（米国だけ）に、**確認の質問**を付けて返す。質問は、属性 → 6 桁 → 10 桁（EU は 6 桁のあと 8 桁 → 10 桁。どれも最大 5 択）。質問の文と、6 桁までの品名・選択肢には日本語が付く（日本の関税率表の文。8・10 桁は英語だけ。[日本語の品名](#日本語の品名)）。6 桁の選択肢がどれも合わないときは、「どれでもない」で次の候補に進める（[質問と呼び直し](#質問と呼び直し)）。
+- **答えの形**: コード・校正済み確度・代わりの候補・基本の税率（米国だけ）に、**確認の質問**を付けて返す。質問は、属性 → 6 桁 → 10 桁（EU は 6 桁のあと 8 桁 → 10 桁。どれも最大 5 択。複数国を並べたときは、6 桁確定前にトップレベルの `questions` で統合の 6 桁質問も返す）。質問の文と、6 桁までの品名・選択肢には日本語が付く（日本の関税率表の文。8・10 桁は英語だけ。[日本語の品名](#日本語の品名)）。6 桁の選択肢がどれも合わないときは、「どれでもない」で次の候補に進める（[質問と呼び直し](#質問と呼び直し)）。
 - **改訂に付いていく仕組み**: 米国の版を毎日、EU の表を毎週見張り、版ごとの写しと差分を残している。表（木・行の文・税率・属性）は重みではなくデータとして持ち、改訂のときは、その国の小包だけを再学習なしに作り直す（[改訂への追従](#改訂への追従)）。
 - **英語と日本語**の商品文を受け付ける。多言語の読み手 1 つで読む。日本語の入力では、どの国でも 6 桁をコアが決める（[日本語での評価](#日本語での評価)）。
 - **動かし方**: Rust の実行ファイル（速い・小さい）と WebAssembly。pip と npm のパッケージは、そのどちらかを包んだもの。さらに **任意の参照コンパニオン（`zeiban-ref.sqlite` `22.25 MB` + 標準ライブラリのみ `py/zeiban_ref.py`）** で USITC 法定注記（117 件）と公開 CBP 裁定例（38,824 件）をオフライン検索できる。
@@ -73,7 +73,7 @@ const r = z.classify({ name: 'Mens crew neck t-shirt', material: '100% cotton, k
 
 自分で組み立てる・ファイルを置く場合の動かし方は 2 つある。入力と応答の形は同じ。
 
-- **Rust の実行ファイル**（下の 1〜3）: 速くて小さい。Rust で組み立てるか、[Releases](https://github.com/ikenokazuki/zeiban/releases/tag/v0.8.2) の `zeiban-linux-x86_64` を置く。
+- **Rust の実行ファイル**（下の 1〜3）: 速くて小さい。Rust で組み立てるか、[Releases](https://github.com/ikenokazuki/zeiban/releases/tag/v0.9.0) の `zeiban-linux-x86_64` を置く。
 - **WebAssembly**（[下の節](#webassembly-で使う)）: 組み立てが要らない。JavaScript の実行環境の中で、別のプロセスなしに動く。
 - Python の参照用の実装（`py/zeiban.py`。torch と numpy で同じ計算を書いたもの）も、コアと小包の形と前の 1 つの一式の形の両方を読む（[下の節](#python-で使う)）。
 
@@ -87,7 +87,7 @@ cd zeiban/rs
 cargo build --release
 ```
 
-できるのは `rs/target/release/zeiban`（約 `1.0 MB`、`strip` 後 `1,074,128` B）。x86-64 の Linux で確かめた。ARM64 の Linux と macOS でも、組み立てとテストが通り、動く（GitHub のランナーで確認。[速さと大きさ](#機械と実行系ごと同じ入力で比べる)）。x86-64 で AVX2 のある CPU と、ARM64（NEON）では専用の計算（動的 `int8`・`K=64`）を使い、どちらでもない CPU では素の Rust の計算に自動で切り替わる（`ZEIBAN_PORTABLE=1` で強制可、`ZEIBAN_FP32=1` で FP32 計算）。Linux x86-64（`glibc` 環境）向けのビルド済みバイナリ `zeiban-linux-x86_64` もリリースに添付している（sha256 `d55cea95dda5f27c2fd3060dda57b2e0c5f04af0f9780e402b758765e27e7d87`）。
+できるのは `rs/target/release/zeiban`（約 `1.1 MB`、`strip` 後 `1,098,704` B）。x86-64 の Linux で確かめた。ARM64 の Linux と macOS でも、組み立てとテストが通り、動く（GitHub のランナーで確認。[速さと大きさ](#機械と実行系ごと同じ入力で比べる)）。x86-64 で AVX2 のある CPU と、ARM64（NEON）では専用の計算（動的 `int8`・`K=64`）を使い、どちらでもない CPU では素の Rust の計算に自動で切り替わる（`ZEIBAN_PORTABLE=1` で強制可、`ZEIBAN_FP32=1` で FP32 計算）。Linux x86-64（`glibc` 環境）向けのビルド済みバイナリ `zeiban-linux-x86_64` もリリースに添付している（sha256 `2d082404b0eab820fc1b37f55827d4c6da9f251c3d36b133441c44ef83f5a659`）。
 
 ### 2. 一式を取る
 
@@ -95,14 +95,14 @@ cargo build --release
 
 ```sh
 mkdir -p ../bundle && cd ../bundle
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.8.2/zeiban.bin
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.8.2/zeiban.json
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.8.2/tariff-us.bin    # 米国（要るときだけ）
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.8.2/tariff-us.json
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.8.2/tariff-eu.bin    # EU（要るときだけ）
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.8.2/tariff-eu.json
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.9.0/zeiban.bin
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.9.0/zeiban.json
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.9.0/tariff-us.bin    # 米国（要るときだけ）
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.9.0/tariff-us.json
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.9.0/tariff-eu.bin    # EU（要るときだけ）
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.9.0/tariff-eu.json
 echo "3b7b20e25ae6b5739031153b4f2ac227ade7339c6d1d7c23d17b5be27d7f4be0  zeiban.bin" | sha256sum -c
-echo "f8d246e87c3a530c9e13ef07e39c32be4eb75bcb39269f8159b3de8b1da4dc7e  zeiban.json" | sha256sum -c
+echo "a27de4397c8581a29711e6068eef30a7f75399289cdf924bb6c6fc4b7dde06f3  zeiban.json" | sha256sum -c
 echo "a2283380470beada63974b06710f8a488c165cd73ab9c5fa8d9275348868e77f  tariff-us.bin" | sha256sum -c
 echo "f42fc44f600afc942dd370475957f091533cfb5583f3c50fb03bff22d0f851c5  tariff-us.json" | sha256sum -c
 echo "8a0bdc9c55763548be0eca0731484337ceeaea11e439baf4d06a8517d0609c41  tariff-eu.bin" | sha256sum -c
@@ -120,7 +120,7 @@ echo "8f1df7e80a6ff35fce8a261f6f367b3b4a5615c8c0ee7c1b0659a49e9c68ab90  zeiban-r
 echo "b65971d8da1973f80a7adedc11943916b84ea608c03bf3ff23304866219f5c5a  NOTICE.ref-pack.txt" | sha256sum -c
 ```
 
-前の版（`v0.1.0`〜`v0.7.0`）の 1 つの一式と実行ファイルも、リリースに残してある。前の版の一式は、いまの実行ファイルでそのまま読める（そのときは小包を探さない。`v0.7.0` の一式では、応答が質問の欄も含めて `v0.7.0` の実行ファイルと 1 字も違わないことを、開発用の 4,365 行で確かめた。一式ごとの大きさと sha256 は [CHANGELOG.md](CHANGELOG.md#前の版の一式を使う)）。
+前の版（`v0.1.0`〜`v0.8.2`）の 1 つの一式・コアと小包・実行ファイルも、リリースに残してある。前の版の一式は、いまの実行ファイルでそのまま読める（`v0.7.0` までは小包を探さない。`v0.7.0` の一式では、最初の応答の 1 位・候補・点・確度が `v0.7.0` の実行ファイルと一致する。`v0.9.0` で 6 桁質問の並びだけを合計確率質量順 `sum6` に変更した。一式ごとの大きさと sha256 は [CHANGELOG.md](CHANGELOG.md#前の版の一式を使う)）。
 
 ### 3. 動かす
 
@@ -213,7 +213,7 @@ echo '{"name": "メンズ 半袖 Tシャツ", "material": "綿100% ニット", "
 | `tariff` | 答えた国（`"us"`・`"eu"`） |
 | `codes`・`scores` | 上位 5 件の 10 桁と点（照合用） |
 
-- **国を並べたとき**（`"tariff": ["us", "eu"]`）: 応答は `{"sixDigit", "sixDigitConfidence", "tariffs": {"us": {…}, "eu": {…}}}`。`tariffs` の中は、1 つの国のときの形（`tariff` の欄は無い）。上の段の `sixDigit` はコアの答え。英語の入力では、`us` の中の `sixDigit` が違うことがある（米国の小包は、`v0.7.0` と同じく 10 桁の点で 6 桁も決めるため。[国と小包](#国と小包)）。
+- **国を並べたとき**（`"tariff": ["us", "eu"]`）: 応答は `{"sixDigit", "sixDigitConfidence", "questions": [...], "tariffs": {"us": {…}, "eu": {…}}}`。`tariffs` の中は、1 つの国のときの形（`tariff` の欄は無く、`tariffs.<国>.questions` もそのまま残る）。上の段の `questions` は、`"questionMode": "guided"` で `prefix` が 6 桁未満のときに返す、複数国統合の 6 桁質問（`kind: "heading6"`・`digits: 6`・`noneOfThese`。単国の `code`・`dutyRate` は持たない）。`noneOfThese`（「どれでもない」）を使う前提で、使わない呼び手は `tariffs.<国>.questions` を使う。`prefix` が 6 桁以上に決まるとトップレベルの `questions` は `[]` になるので、以降は `tariffs.<国>.questions` を続ける。上の段の `sixDigit` はコアの答え。英語の入力では、`us` の中の `sixDigit` が違うことがある（米国の小包は、`v0.7.0` と同じく 10 桁の点で 6 桁も決めるため。[国と小包](#国と小包)）。
 - **小包が無いとき**: 6 桁までの答え。`hsCode.code`・`codes` は 6 桁、`confidenceScore` は `sixDigitConfidence` と同じ。`dutyRate`・`units`・`htsRelease`・`tariff` の欄は無い。質問は、木の分かれ目（2・4・6 桁）を聞く形（`"questionMode": "prefix"` と同じ。属性の質問は無い）。
 - **小包の入っていない国**を選ぶと、`{"error": "…", "missingTariff": "eu"}` が返る。
 
@@ -231,7 +231,7 @@ echo '{"name": "メンズ 半袖 Tシャツ", "material": "綿100% ニット", "
 | 8・10 桁 | 学習したもの | 学習したもの（UK 裁定の学習側。質問と併用） |
 | 税率・数量の単位 | あり | なし |
 
-- **英語の米国の答えは `v0.7.0` と同じ。** 開発用の行と質問に答えたあとの呼び直しなどで、米国の応答が `v0.7.0` のリリースと、質問の欄も含めて 1 字も違わないことを確かめてある。
+- **英語の米国の最初の応答は `v0.7.0` と同じ。** 最初の応答の 1 位・候補・6 桁・点・確度は、`v0.7.0` / `v0.8.2` と同じであることを確かめてある（`v0.9.0` で 2 段目の 6 桁質問の並びだけを合計確率質量順 `sum6` に変更し、複数国呼び出し時のトップレベル `questions` を追加した）。
 - **6 桁が国で違うことがある。** コアだけで 6 桁を決めると、英語の米国の品では確度 0.9 以上が付く品が `v0.7.0` の約半分に減った。そこで米国の小包だけは、`v0.7.0` と同じく 8・10 桁の段も使って 6 桁を決める。EU と小包なしはコアが決める。英語の入力で米国と EU を並べると、6 桁が違うことがある（開発用の英語の行で `13.3%`（1,791 行のうち 238 行））。
 - **日本語の入力は、米国でもコアが決める。** かな・漢字が、空白を除いた文字の 2 割以上の入力。日本語ではコアのほうが良い（開発用の日本の税関の品で、6 桁の 1 位 `0.756 → 0.796`。テスト用でも 3 つの入力の形のどれでも上がった: [日本語での評価](#日本語での評価)）。英語の入力は変わらない。
 - **EU の 8・10 桁は、学習側の英国裁定だけで学習している。** コアを固定したまま、EU の公式文の埋め込みに対する共通線形射影・L2 正則化付き節残差（`M2`）および構造バイアス（「その他」と最後の枝）を学習し、8・10 桁の誤対応 BMX（`doc_leaf`）は無効化している。8・10 桁は引き続き質問で確定する前提（[EU での評価](#eu-での評価)）。
@@ -242,7 +242,7 @@ echo '{"name": "メンズ 半袖 Tシャツ", "material": "綿100% ニット", "
 品名だけでは決まらないとき、モデルは「どこで迷っているか」を質問として返す。質問は最大 3 段階（EU は 4 段階）で、どれも最大 5 択。質問の文には英語（`prompt`）と日本語（`promptJa`）が付く。選択肢の名前は、属性と 6 桁の質問では英語（`label`）と日本語（`labelJa`）、8・10 桁の質問では英語だけ（国ごとの区分で、公式の日本語が無い）。
 
 1. **属性の質問（`kind: "attribute"`。最初の 1 回だけ）**: 葉ごとに持っている 7 つの属性（`material`・`construction`・`role`・`gender_age`・`power_type`・`domain_use`・`threshold`）のうち、上位の候補をいちばんよく分ける属性を聞く（6 個目からの値は `isOther: true` の「その他」にまとめる）。答えを `attrs` に入れて呼び直すと、合わない葉が減点される。
-2. **6 桁の質問（`kind: "heading6"`）**: 上位の候補を 6 桁ごとにまとめて、最大 5 択で返す。選択肢には、ほかの選択肢と違う所だけを抜いた文 `diffLabel`（日本語は `diffLabelJa`）と、税率 `dutyRate` が付く。選ばれた選択肢の `prefix` を付けて呼び直す。出した選択肢のほかにも候補が残っているときは、質問に `noneOfThese`（「どれでもない」）が付く。どの選択肢も合わないときは、その `skip` を入力の `skip` に付けて呼び直すと、出した 6 桁を外した次の最大 5 択が返る（属性の質問は挟まない。続けて選べば、外す 6 桁が足されていく）。
+2. **6 桁の質問（`kind: "heading6"`）**: 上位の候補を 6 桁ごとにまとめ、同じ 6 桁に属する 10 桁候補の確率合計の降順（同率は 6 桁コード昇順、1 位の 6 桁は先頭に固定）で最大 5 択を返す（`sum6`）。選択肢には、ほかの選択肢と違う所だけを抜いた文 `diffLabel`（日本語は `diffLabelJa`）と、税率 `dutyRate` が付く。選ばれた選択肢の `prefix` を付けて呼び直す。出した選択肢のほかにも候補が残っているときは、質問に `noneOfThese`（「どれでもない」）が付く。どの選択肢も合わないときは、その `skip` を入力の `skip` に付けて呼び直すと、出した 6 桁を外した次の最大 5 択が返る（属性の質問は挟まない。続けて選べば、外す 6 桁が足されていく）。
 3. **10 桁の質問（`kind: "leaf10"`）**: 残った 10 桁の行から、最大 5 択を `diffLabel`・`dutyRate` つきで返す（米国。`v0.7.0` と同じ）。
 
 EU の小包では、6 桁が決まったあと（確度が高いか、6 桁を答えたあと）の質問が次の形になる。
@@ -251,6 +251,8 @@ EU の小包では、6 桁が決まったあと（確度が高いか、6 桁を�
 - **10 桁の質問（`kind: "leaf10"`）**: 決まった 6 桁（8 桁を答えたあとは 8 桁）の下の 10 桁から、最大 5 択を返す。
 - 候補は、決まった頭の桁の下の行の全部。選択肢に出しきれないときは、6 桁の質問と同じく `noneOfThese` が付く。
 - 米国でも 8 桁を先に聞く形を試したが、3 問までだと 10 桁の当たりが下がったので（開発用の品で `0.720 → 0.681`）、米国は `v0.7.0` の形のままにした。
+
+**複数国を並べたときの質問（トップレベル `questions`）**: `"tariff": ["us", "eu"]` のように 2 か国以上を指定し、`questionMode` が `"guided"`・`prefix` が 6 桁未満のときは、国固有の属性の質問を省き、各国の上位 6 桁候補の確率合計を `max_p`（最大値）で統合した 6 桁質問 1 問をトップレベルの `questions` に返す（全要求国の 1 位 6 桁を 5 択内に残し、`ask` は各国の論理和、`confidence` は最小値、品名・差分文はコアの `label6`・`labelJa`・`diffLabelJa`。単国の `code`・`dutyRate` は持たず、`noneOfThese` 付き）。`prefix` が 6 桁以上・単一要素配列・`"questionMode": "prefix"` のときは `[]` になり、6 桁確定後は各国の `tariffs.<国>.questions` へ進む。開発用での測定（`v0.8.2` 基準、`noneOfThese` 使用時）では、6 桁確定までの US+EU 合計質問数が `57%〜63%` 減り、EU 10 桁 `+5.8%〜+8.3%`・US 10 桁 `+0.2%〜+0.7%` となった（ただし `noneOfThese` を使わないと米国 10 桁が `-3.7%` 下がるため、トップレベル `questions` は `noneOfThese` と併用する前提。使わない場合は従来の `tariffs.<国>.questions` を使う）。
 
 ```sh
 echo '{"name": "Mens crew neck t-shirt", "tariff": "us", "attrs": {"material": "textile_cotton"}}' | ../rs/target/release/zeiban .
@@ -329,12 +331,12 @@ with ZeibanRef("bundle/zeiban-ref.sqlite") as ref:
 
 ### WebAssembly で使う
 
-実行ファイルと同じ計算を、WebAssembly（`zeiban.wasm`、`646,604` B・SIMD128 対応）としても配っている。Node・Bun・Deno・ブラウザなど、WebAssembly を動かせる所で、そのプロセスの中で動く。外からの取り込みが無いモジュールなので、ファイルにも通信にも触れない（一式の中身は、呼び手が読んで渡す）。
+実行ファイルと同じ計算を、WebAssembly（`zeiban.wasm`、`673,247` B・SIMD128 対応）としても配っている。Node・Bun・Deno・ブラウザなど、WebAssembly を動かせる所で、そのプロセスの中で動く。外からの取り込みが無いモジュールなので、ファイルにも通信にも触れない（一式の中身は、呼び手が読んで渡す）。
 
 ```sh
 # リポジトリの直下で。bundle/ は、上の「2. 一式を取る」で作ったもの
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.8.2/zeiban.wasm
-echo "48d56f7368bb16815c0f21e0ff0d76fa84fc11a567cb4865bd0aab8c5632014b  zeiban.wasm" | sha256sum -c
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.9.0/zeiban.wasm
+echo "418b491a7f1f1a686f3a204d15cd025795f3d5a90101c8ce3dd99b6a7df34bb5  zeiban.wasm" | sha256sum -c
 
 echo '{"name": "Womens tote bag", "tariff": "us"}' | node js/zeiban.mjs zeiban.wasm bundle
 ```
@@ -376,9 +378,9 @@ console.log(r.hsCode.code, r.sixDigit, r.dutyRate.general);   // 4202921500 4202
 ```sh
 pip install numpy torch tokenizers
 
-# リポジトリの直下で。v0.8.2 のコア（zeiban.bin・zeiban.json）・米国の小包・語の区切りの定義を 1 つのフォルダに
+# リポジトリの直下で。v0.9.0 のコア（zeiban.bin・zeiban.json）・米国の小包・語の区切りの定義を 1 つのフォルダに
 mkdir -p bundle && cd bundle
-for f in zeiban.bin zeiban.json tariff-us.json tariff-us.bin tokenizer.json bmx-tokenizer.json; do curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.8.2/$f; done
+for f in zeiban.bin zeiban.json tariff-us.json tariff-us.bin tokenizer.json bmx-tokenizer.json; do curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.9.0/$f; done
 cd ..
 
 echo '{"name": "Womens tote bag"}' | python3 py/zeiban.py bundle
@@ -401,7 +403,7 @@ print(r['hsCode']['code'], r['sixDigit'], r['dutyRate']['general'])   # 42029215
 
 ### Hugging Face から取る
 
-`v0.8.2` のコア・米国と EU の小包を、Hugging Face にも置いてある: <https://huggingface.co/ikeno-ada/zeiban>。コア・小包・語の区切りの定義・`zeiban.py` が 1 つのフォルダに入っているので、リポジトリの clone もリリースの取得も要らない。小包が 2 つ入っているので、要求で `tariff` を選ぶ（選ばないとエラーになる）。
+`v0.9.0` のコア・米国と EU の小包を、Hugging Face にも置いてある: <https://huggingface.co/ikeno-ada/zeiban>。コア・小包・語の区切りの定義・`zeiban.py` が 1 つのフォルダに入っているので、リポジトリの clone もリリースの取得も要らない。小包が 2 つ入っているので、要求で `tariff` を選ぶ（選ばないとエラーになる）。
 
 ```sh
 pip install numpy torch tokenizers huggingface_hub
@@ -420,7 +422,7 @@ r = z.classify({'name': 'Womens tote bag', 'material': 'cotton canvas', 'tariff'
 print(r['hsCode']['code'], r['sixDigit'], r['dutyRate']['general'])   # 4202921500 420292 6.3%
 ```
 
-中身はリリース `v0.8.2` と同じ（コアと小包の sha256 が一致）。実行ファイルにも、このフォルダをそのまま渡せる。過去の版はリビジョン `v0.8.0`・`v0.7.0`・`v0.6.2`・`v0.6.1`・`v0.6.0`・`v0.5.1`・`v0.5.0`・`v0.4.0`・`v0.2.1` にある（`v0.7.0` までは 1 つの一式。`v0.3.0` は GitHub のリリースだけ）。
+中身はリリース `v0.9.0` と同じ（コアと小包の sha256 が一致）。実行ファイルにも、このフォルダをそのまま渡せる。過去の版はリビジョン `v0.8.2`・`v0.8.0`・`v0.7.0`・`v0.6.2`・`v0.6.1`・`v0.6.0`・`v0.5.1`・`v0.5.0`・`v0.4.0`・`v0.2.1` にある（`v0.7.0` までは 1 つの一式。`v0.3.0` は GitHub のリリースだけ）。
 
 ## 精度
 
@@ -435,7 +437,7 @@ print(r['hsCode']['code'], r['sixDigit'], r['dutyRate']['general'])   # 42029215
 - **新しい判例**: 学習よりあとに出た判例 2,997 行。半分（1,594 行）は作る途中の比べと確度の当てはめに使い、残りの半分（1,403 行）は、版を固めたあとの採点にだけ使う（[新しい判例での評価](#新しい判例での評価)）。
 - **開発用の品**（ATLAS の検証用の重複なし 134 品・HSCodeComp の残り 210 品・日用品 52 品・税関の回答 858 品）: 学習・確度の当てはめ・形の選び方に使う。
 - **テスト用は、版を固めたあとに 1 回だけ採点する。** 結果を見たあとに、重み・係数・コードは変えない。これまでに `v0.1.0`・`v0.3.0`・`v0.4.0`・`v0.5.0`・`v0.5.1` の 5 回使った（税関のテスト用は 7 回）。どの回も、結果で形や係数を選んでいない。ここに載せた数のうち、質問なしの答え（1 位・上位 5 件）は `v0.4.0` から変わっておらず（品ごとに同じであることを確かめている）、質問の流れは `v0.5.0`、確度は `v0.5.1` で採点したもの。`v0.6.0`・`v0.6.1` は、質問なしの答えと確度が `v0.5.1` と同じなので、テスト用は採点し直していない（`v0.6.0` で足した「どれでもない」は、開発用だけで確かめた）。
-- **`v0.8.0` では、英語のテスト用は採点し直していない。** 米国の小包の英語の応答（1 位・候補・確度・質問）は `v0.7.0` と同じ（開発用の行と質問に答えたあとの呼び直しで、1 字も違わないことを確かめた）。日本語の入力の 6 桁の切り替え（かな・漢字が 2 割以上）にかかる品も無い（英語のテスト用の品と、取っておいた新しい判例の残り半分の、かな・漢字の割合だけを数えた。最大 `3.6%`。答えと正解は見ていない）。日本の税関のテスト用は、日本語の入力の 6 桁の決め方を変えたので、`v0.8.0` で 1 回採点した（税関のテスト用は 8 回目）。
+- **`v0.8.0`〜`v0.9.0` では、英語のテスト用は採点し直していない。** 米国の小包の英語の最初の応答（1 位・候補・6 桁・点・確度）は `v0.7.0` と同じ（`v0.9.0` の 2 段目 `heading6` 並び順 `sum6` と複数国トップレベル `questions` は開発用のみで評価した）。日本語の入力の 6 桁の切り替え（かな・漢字が 2 割以上）にかかる品も無い（英語のテスト用の品と、取っておいた新しい判例の残り半分の、かな・漢字の割合だけを数えた。最大 `3.6%`。答えと正解は見ていない）。日本の税関のテスト用は、日本語の入力の 6 桁の決め方を変えたので、`v0.8.0` で 1 回採点した（税関のテスト用は 8 回目）。
 - 品の数が少ないので、数ポイントの差は違いと言えない。95% 区間は、品を引き直して出した。
 
 ### テスト用での結果
@@ -791,7 +793,7 @@ GitHub のランナーで、同じ公開の入力 `64` 件を、実行系ごと�
 
 ### まだできていないこと
 
-- リリース `v0.8.2` の米国の小包は `2026HTSRev24`、EU の小包は 2026-12-16 に取った表で作った（応答の `htsRelease` は `2026HTSRev24`・`XI-20261216`）。商品の行が変わる版（米国の型 B・C、EU の表の変化）が出ると、`watch.yml` のジョブ `rebuild` が、その国の小包を組み立て直し、確かめを通ったものを下書きのリリースに置く（公開するかどうかは人が決める）。小包の作り直しは、古い版を使った試しでは通っているが、実際の改訂ではまだ動いていない。
+- リリース `v0.9.0` の米国の小包は `2026HTSRev24`、EU の小包は 2026-12-16 に取った表で作った（応答の `htsRelease` は `2026HTSRev24`・`XI-20261216`）。商品の行が変わる版（米国の型 B・C、EU の表の変化）が出ると、`watch.yml` のジョブ `rebuild` が、その国の小包を組み立て直し、確かめを通ったものを下書きのリリースに置く（公開するかどうかは人が決める）。小包の作り直しは、古い版を使った試しでは通っているが、実際の改訂ではまだ動いていない。
 - EU の CN は、2027-01-01 に 2027 年版に変わる（6 桁は 2026 年版と同じ。8 桁は 17 減・35 増）。1 月 2 日の見張りで、EU の小包の作り直しの下書きができる見込み。
 
 ## 利点と限界

@@ -36,7 +36,7 @@ Code, the Rust runtime (`zeiban-linux-x86_64`), the SIMD128 WebAssembly build (`
 > - Even for the US, the top-1 10-digit code is not accurate enough to file a customs entry as is. Use the 6-digit code, calibrated confidence, alternates, and the guided questions (answering them correctly raises main English 10-digit accuracy from `40.8%` to `76.0%` in <=3 turns with ~`4.3` options/turn).
 > - Read the confidence mainly at 6 digits: `sixDigitConfidence >= 0.9` is given to `146` of `720` test items and is right `95.2%` of the time. At 10 digits, `confidenceScore >= 0.9` is given to `20` of `622` items and is right `80.0%` of the time.
 > - This is not legal advice or a customs ruling. Duty rates are the basic columns of the US tariff schedule and do not include additional duties.
-> - The current version is `v0.8.2`. Earlier versions are at revisions `v0.8.0`, `v0.7.0`, `v0.6.2`, `v0.6.1`, `v0.6.0`, `v0.5.1`, `v0.5.0`, `v0.4.0`, and `v0.2.1` (one-file US bundles; `v0.2.1`: `61.0 MB`, `6–36 ms`); `v0.3.0` is on GitHub Releases only.
+> - The current version is `v0.9.0`. Earlier versions are at revisions `v0.8.2`, `v0.8.0`, `v0.7.0`, `v0.6.2`, `v0.6.1`, `v0.6.0`, `v0.5.1`, `v0.5.0`, `v0.4.0`, and `v0.2.1` (one-file US bundles; `v0.2.1`: `61.0 MB`, `6–36 ms`); `v0.3.0` is on GitHub Releases only.
 
 ## Use with Python
 
@@ -88,16 +88,16 @@ print(r_ja["hsCode"]["code"], r_ja["sixDigit"])
 
 Input fields: `name` (required), `material`, `categories` (string or list), `description`, `tariff` (`"us"`, `"eu"`, or a list), `prefix` (2/4/6/8/10 digits), `attrs` (`{"material": "textile_cotton"}`, etc.), `skip` (the `noneOfThese.skip` of a question, to get the next options), `questionMode` (`"guided"` default or `"prefix"`), `attrMode` (`"wsoft"` default / `"soft"` / `"hard"`), and `confirm` (`true` in `"prefix"` mode).
 
-Response fields: `hsCode`, `sixDigit`, `confidenceScore`, `sixDigitConfidence`, `dutyRate`, `units` (units of quantity, in the official wording; US only), `alternates`, `questions`, `htsRelease`, `tariff`, `codes`, `scores`. A list in `tariff` gives `{"sixDigit", "sixDigitConfidence", "tariffs": {"us": {…}, "eu": {…}}}`.
+Response fields: `hsCode`, `sixDigit`, `confidenceScore`, `sixDigitConfidence`, `dutyRate`, `units` (units of quantity, in the official wording; US only), `alternates`, `questions`, `htsRelease`, `tariff`, `codes`, `scores`. A list in `tariff` gives `{"sixDigit", "sixDigitConfidence", "questions": [...], "tariffs": {"us": {…}, "eu": {…}}}`, where top-level `questions` is a unified 6-digit question before `prefix` reaches 6 digits (for `noneOfThese` flows; `[]` once settled, after which follow `tariffs.<name>.questions`).
 
 The Python runtime executes the 24-layer reader in PyTorch (FP32) and the tree/BMX/calibration/guided questions in NumPy. Against the Rust binary with `ZEIBAN_FP32=1`, every field, text and question matched on 200 requests built from 15 development rows (US, EU, both, core only, and the `v0.7.0` bundle; max score difference `8.2e-05`). The default `AVX2 int8` path has up to `~0.2–0.3` score difference from 24-layer dynamic `int8` rounding boundaries. For lower memory and faster inference, use the pip or npm package, or the Rust binary or `zeiban.wasm` (with SIMD128) from the GitHub release with the files of this repository.
 
-## Files (`v0.8.2`)
+## Files (`v0.9.0`)
 
 | File | Bytes | SHA-256 | Content |
 |---|---:|---|---|
 | `zeiban.bin` | 74,985,864 | `3b7b20e25ae6b5739031153b4f2ac227ade7339c6d1d7c23d17b5be27d7f4be0` | Core: 24-layer mixed 2/4-bit reader (`k128_v1`), tree and node vectors up to 6 digits, BMX index, Japanese names for 2, 4 and 6 digits (`label_ja`) |
-| `zeiban.json` | 81,650 | `f8d246e87c3a530c9e13ef07e39c32be4eb75bcb39269f8159b3de8b1da4dc7e` | Core manifest: confidence coefficients, the `treeId` the packs must match, and the packs' sha256 and release |
+| `zeiban.json` | 81,650 | `a27de4397c8581a29711e6068eef30a7f75399289cdf924bb6c6fc4b7dde06f3` | Core manifest: confidence coefficients, the `treeId` the packs must match, and the packs' sha256 and release |
 | `tariff-us.bin` | 6,344,856 | `a2283380470beada63974b06710f8a488c165cd73ab9c5fa8d9275348868e77f` | US pack (`2026HTSRev24`): 8- and 10-digit nodes, row texts, duty rates, units of quantity, 18-bit `leaf_attr` |
 | `tariff-us.json` | 11,756 | `f42fc44f600afc942dd370475957f091533cfb5583f3c50fb03bff22d0f851c5` | US pack manifest: `calib`/`calib2`, `attrSchema` (EN/JA prompts & options) |
 | `tariff-eu.bin` | 5,834,484 | `8a0bdc9c55763548be0eca0731484337ceeaea11e439baf4d06a8517d0609c41` | EU pack (`XI-20261216`): CN 8-digit and TARIC 10-digit trained nodes and row texts (no duty rates or units) |
@@ -109,11 +109,11 @@ The Python runtime executes the 24-layer reader in PyTorch (FP32) and the tree/B
 | `zeiban-ref.sqlite` | — | — | Optional companion DB: `117` USITC legal notes (PD) + MIT CBP rulings (`< 2025-10-01`), without the rulings revoked or modified in the Customs Bulletin. The same file as the latest `-ref-` release on GitHub (replaced here when a new one is published; its release lists the size and SHA-256) |
 | `NOTICE.ref-pack.txt` | 1,567 | `b65971d8da1973f80a7adedc11943916b84ea608c03bf3ff23304866219f5c5a` | Attribution & MIT license text for `zeiban-ref.sqlite` |
 
-The core, packs and tokenizers are the same as the GitHub release `v0.8.2`. The native binary takes this folder as it is.
+The core, packs and tokenizers are the same as the GitHub release `v0.9.0`. The native binary takes this folder as it is.
 
 ## Held-out accuracy
 
-Test items are scored once after a version is frozen. The English US responses of `v0.8.0` are identical to `v0.7.0` (checked character for character, questions included, on the development rows), so the English test items were not scored again; the numbers below are those of `v0.7.0`.
+Test items are scored once after a version is frozen. Turn-0 English US answers and confidence of `v0.8.0`–`v0.9.0` are identical to `v0.7.0` (`v0.9.0` updated Stage-2 `heading6` ordering to `sum6` and added multi-tariff top-level `questions`, evaluated on development sets only), so the English test items were not scored again; the numbers below are those of `v0.7.0`.
 
 | Benchmark | 0-turn 10d | 0-turn 6d | Top-5 (10d / 6d) | Follow `ask`, 3q (avg q) | Always ask, 3q (avg q) |
 |---|---:|---:|---|---:|---:|
@@ -166,4 +166,4 @@ At 10 digits, `confidenceScore >= 0.9` is given to `20` of `622` US test items (
 
 ## 日本語の説明
 
-商品の文（品名・素材・分類・説明）から、関税の番号を出す小さなモデル。1 つのコアが 6 桁（国際共通の HS）までを出し、8・10 桁は国ごとの小包が出す。小包は、米国の関税率表（HTS、10 桁）と EU の関税表（CN 8 桁・TARIC 10 桁）の 2 つ。要求の `tariff` で国を選ぶ（`["us", "eu"]` で両方）。CPU だけで動き、実行時に LLM もネットワークも使わない。コード・校正済み確度・代わりの候補・基本の税率（米国だけ）に、日英の文つきの確認の質問（属性 → 6 桁 → 10 桁。EU は 6 桁のあと 8 桁 → 10 桁。各問 5 択まで。合わないときは「どれでもない」で次の候補へ）を付けて返す。EU の 8・10 桁は、学習側の英国裁定で節ベクトルと重みを学習している（質問なしの 1 位は 8 桁 `48.8%`・10 桁 `47.1%`、上位 5 件 `74.6%` / `72.3%`。質問に正しく答えると必ず 10 桁に届く。平均 1.2 問）。日本語の入力では、どの国でも 6 桁をコアが決める（日本の税関の事前教示のテスト用で、品名だけの 6 桁 `0.695 → 0.740`）。応答には、数量の単位（`units`。米国だけ）と、6 桁までの日本語の品名（関税定率法の別表の文のまま。`descriptionJa`・`labelJa`）も付く。いまの版は `v0.8.2`（`v0.8.0` や `v0.7.0` までの 1 つの一式は、同じ名前のリビジョンにある）。くわしくは <https://github.com/ikenokazuki/zeiban>（版ごとの変更は `CHANGELOG.md`）。
+商品の文（品名・素材・分類・説明）から、関税の番号を出す小さなモデル。1 つのコアが 6 桁（国際共通の HS）までを出し、8・10 桁は国ごとの小包が出す。小包は、米国の関税率表（HTS、10 桁）と EU の関税表（CN 8 桁・TARIC 10 桁）の 2 つ。要求の `tariff` で国を選ぶ（`["us", "eu"]` で両方。6 桁確定前はトップレベルの `questions` に複数国統合の 6 桁質問を返す）。CPU だけで動き、実行時に LLM もネットワークも使わない。コード・校正済み確度・代わりの候補・基本の税率（米国だけ）に、日英の文つきの確認の質問（属性 → 6 桁 → 10 桁。EU は 6 桁のあと 8 桁 → 10 桁。各問 5 択まで。合わないときは「どれでもない」で次の候補へ）を付けて返す。EU の 8・10 桁は、学習側の英国裁定で節ベクトルと重みを学習している（質問なしの 1 位は 8 桁 `48.8%`・10 桁 `47.1%`、上位 5 件 `74.6%` / `72.3%`。質問に正しく答えると必ず 10 桁に届く。平均 1.2 問）。日本語の入力では、どの国でも 6 桁をコアが決める（日本の税関の事前教示のテスト用で、品名だけの 6 桁 `0.695 → 0.740`）。応答には、数量の単位（`units`。米国だけ）と、6 桁までの日本語の品名（関税定率法の別表の文のまま。`descriptionJa`・`labelJa`）も付く。いまの版は `v0.9.0`（`v0.8.2`・`v0.8.0` や `v0.7.0` までの 1 つの一式は、同じ名前のリビジョンにある）。くわしくは <https://github.com/ikenokazuki/zeiban>（版ごとの変更は `CHANGELOG.md`）。

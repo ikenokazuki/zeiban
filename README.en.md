@@ -4,11 +4,11 @@
 
 A small model that predicts tariff codes from a product text (name, material, categories, description). One core gives the code up to 6 digits (the HS subheading, shared internationally); 8 and 10 digits come from a tariff pack per country. There are two packs: the US Harmonized Tariff Schedule (HTS, 10 digits) and the EU tariff (CN 8 digits, TARIC 10 digits). It runs on CPU only and uses no LLM and no network at inference time.
 
-The current version is `v0.8.2`. This file describes the current version only. What changed in each version, comparisons with earlier versions, and experiments that were not adopted are in [CHANGELOG.en.md](CHANGELOG.en.md). How the core and the packs work is in [docs/architecture.en.md](docs/architecture.en.md).
+The current version is `v0.9.0`. This file describes the current version only. What changed in each version, comparisons with earlier versions, and experiments that were not adopted are in [CHANGELOG.en.md](CHANGELOG.en.md). How the core and the packs work is in [docs/architecture.en.md](docs/architecture.en.md).
 
 - **Compact**: a `75.0 MB` core (`zeiban.bin`, `74,985,864` bytes) plus the packs you need (US `6.3 MB`, EU `5.8 MB`); about `118 MB` peak resident memory, `0.12 s` median per item (AVX2; p95 `0.45 s`; see [Speed and size](#speed-and-size)).
 - **Choose the country**: `"tariff"` in the request picks `"us"` or `"eu"`; a list (`["us", "eu"]`) returns both in one call. Without a pack, it answers up to 6 digits ([Countries and packs](#countries-and-packs)).
-- **Answers with its doubts**: the code, calibrated confidence, alternates, the basic duty rate (US only), and **clarifying questions**: attribute → 6 digits → 10 digits (for the EU, 8 digits → 10 digits after the 6), at most 5 options each; the question text, and names up to 6 digits, also come in Japanese (the wording of Japan's tariff schedule; 8 and 10 digits are English only, see [Japanese names](#japanese-names)); when no option fits, "none of these" moves on to the next candidates ([Questions and follow-up calls](#questions-and-follow-up-calls)).
+- **Answers with its doubts**: the code, calibrated confidence, alternates, the basic duty rate (US only), and **clarifying questions**: attribute → 6 digits → 10 digits (for the EU, 8 digits → 10 digits after the 6), at most 5 options each (with several tariffs, the top-level `questions` also offers a unified 6-digit question before the 6 digits are settled); the question text, and names up to 6 digits, also come in Japanese (the wording of Japan's tariff schedule; 8 and 10 digits are English only, see [Japanese names](#japanese-names)); when no option fits, "none of these" moves on to the next candidates ([Questions and follow-up calls](#questions-and-follow-up-calls)).
 - **Follows tariff revisions**: watchers archive every US release (daily) and the EU tariff (weekly) with their diffs. The tables (tree, row texts, duty rates, attributes) are data, not weights; on a revision, only that country's pack is rebuilt, without retraining ([Following tariff revisions](#following-tariff-revisions)).
 - **English and Japanese** product texts, read by one multilingual reader. For Japanese input, the core decides the 6 digits for every country ([Japanese](#japanese)).
 - **Runtimes + optional reference companion**: native Rust binary and WebAssembly (the pip and npm packages wrap one of them), plus an optional stdlib-only SQLite FTS5 companion (**`zeiban-ref.sqlite`**, `22.2 MB`, `py/zeiban_ref.py`) for offline search of USITC legal notes (`117`) and public CBP rulings (`38,824`).
@@ -73,7 +73,7 @@ const r = z.classify({ name: 'Mens crew neck t-shirt', material: '100% cotton, k
 
 To build it yourself or place the files by hand, there are two ways to run it. Input and response have the same form in both.
 
-- **Native Rust binary** (steps 1–3 below): fast and small. Build it with Rust, or take `zeiban-linux-x86_64` from [Releases](https://github.com/ikenokazuki/zeiban/releases/tag/v0.8.2).
+- **Native Rust binary** (steps 1–3 below): fast and small. Build it with Rust, or take `zeiban-linux-x86_64` from [Releases](https://github.com/ikenokazuki/zeiban/releases/tag/v0.9.0).
 - **WebAssembly** ([below](#webassembly)): nothing to build; runs inside a JavaScript runtime without a separate process.
 - The Python reference implementation (`py/zeiban.py`, the same computation in torch and numpy) also reads both the core with its packs and the earlier one-file bundles ([below](#python)).
 
@@ -87,7 +87,7 @@ cd zeiban/rs
 cargo build --release
 ```
 
-This produces `rs/target/release/zeiban` (about `1.0 MB`, `1,074,128` bytes stripped). Checked on x86-64 Linux. It also builds, passes its tests and runs on ARM64 Linux and macOS (checked on GitHub-hosted runners: see [Speed and size](#by-machine-and-runtime-same-inputs)). x86-64 CPUs with AVX2, and ARM64 (NEON), use dedicated dynamic `int8` (`K=64`) kernels; others fall back to plain Rust automatically (`ZEIBAN_PORTABLE=1` forces plain Rust; `ZEIBAN_FP32=1` forces FP32). A prebuilt `zeiban-linux-x86_64` binary (`glibc`) is also attached to the release (sha256 `d55cea95dda5f27c2fd3060dda57b2e0c5f04af0f9780e402b758765e27e7d87`).
+This produces `rs/target/release/zeiban` (about `1.1 MB`, `1,098,704` bytes stripped). Checked on x86-64 Linux. It also builds, passes its tests and runs on ARM64 Linux and macOS (checked on GitHub-hosted runners: see [Speed and size](#by-machine-and-runtime-same-inputs)). x86-64 CPUs with AVX2, and ARM64 (NEON), use dedicated dynamic `int8` (`K=64`) kernels; others fall back to plain Rust automatically (`ZEIBAN_PORTABLE=1` forces plain Rust; `ZEIBAN_FP32=1` forces FP32). A prebuilt `zeiban-linux-x86_64` binary (`glibc`) is also attached to the release (sha256 `2d082404b0eab820fc1b37f55827d4c6da9f251c3d36b133441c44ef83f5a659`).
 
 ### 2. Get the bundle
 
@@ -95,14 +95,14 @@ Put the core (weights, tokenizer, index, and the nodes and names up to 6 digits 
 
 ```sh
 mkdir -p ../bundle && cd ../bundle
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.8.2/zeiban.bin
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.8.2/zeiban.json
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.8.2/tariff-us.bin    # US (if needed)
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.8.2/tariff-us.json
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.8.2/tariff-eu.bin    # EU (if needed)
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.8.2/tariff-eu.json
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.9.0/zeiban.bin
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.9.0/zeiban.json
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.9.0/tariff-us.bin    # US (if needed)
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.9.0/tariff-us.json
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.9.0/tariff-eu.bin    # EU (if needed)
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.9.0/tariff-eu.json
 echo "3b7b20e25ae6b5739031153b4f2ac227ade7339c6d1d7c23d17b5be27d7f4be0  zeiban.bin" | sha256sum -c
-echo "f8d246e87c3a530c9e13ef07e39c32be4eb75bcb39269f8159b3de8b1da4dc7e  zeiban.json" | sha256sum -c
+echo "a27de4397c8581a29711e6068eef30a7f75399289cdf924bb6c6fc4b7dde06f3  zeiban.json" | sha256sum -c
 echo "a2283380470beada63974b06710f8a488c165cd73ab9c5fa8d9275348868e77f  tariff-us.bin" | sha256sum -c
 echo "f42fc44f600afc942dd370475957f091533cfb5583f3c50fb03bff22d0f851c5  tariff-us.json" | sha256sum -c
 echo "8a0bdc9c55763548be0eca0731484337ceeaea11e439baf4d06a8517d0609c41  tariff-eu.bin" | sha256sum -c
@@ -120,7 +120,7 @@ echo "8f1df7e80a6ff35fce8a261f6f367b3b4a5615c8c0ee7c1b0659a49e9c68ab90  zeiban-r
 echo "b65971d8da1973f80a7adedc11943916b84ea608c03bf3ff23304866219f5c5a  NOTICE.ref-pack.txt" | sha256sum -c
 ```
 
-The one-file bundles and binaries of earlier versions (`v0.1.0`–`v0.7.0`) remain in the releases. The current binary reads them as they are (it then looks for no packs; with the `v0.7.0` bundle, the responses match the `v0.7.0` binary character for character, questions included, on 4,365 development rows; sizes and sha256 of each: [CHANGELOG.en.md](CHANGELOG.en.md#using-earlier-bundles)).
+The bundles and binaries of earlier versions (`v0.1.0`–`v0.8.2`) remain in the releases. The current binary reads them as they are (it looks for no packs with one-file bundles up to `v0.7.0`; with the `v0.7.0` bundle, first-turn top-1, alternates, scores and confidence match the `v0.7.0` binary, while `v0.9.0` changed Stage-2 6-digit question ordering to summed probability mass `sum6`; sizes and sha256 of each: [CHANGELOG.en.md](CHANGELOG.en.md#using-earlier-bundles)).
 
 ### 3. Run
 
@@ -208,7 +208,7 @@ Response fields:
 | `tariff` | The country answered (`"us"`, `"eu"`) |
 | `codes`, `scores` | The top 5 codes and scores (for checking) |
 
-- **Several countries** (`"tariff": ["us", "eu"]`): the response is `{"sixDigit", "sixDigitConfidence", "tariffs": {"us": {…}, "eu": {…}}}`; each entry of `tariffs` has the single-country form (without `tariff`). The top-level `sixDigit` is the core's answer. For English input, the `sixDigit` inside `us` can differ (the US pack decides the 6 digits from the 10-digit scores, as in `v0.7.0`; see [Countries and packs](#countries-and-packs)).
+- **Several countries** (`"tariff": ["us", "eu"]`): the response is `{"sixDigit", "sixDigitConfidence", "questions": [...], "tariffs": {"us": {…}, "eu": {…}}}`; each entry of `tariffs` has the single-country form (without `tariff`; `tariffs.<name>.questions` stays intact). The top-level `questions` list returns a unified 6-digit question (`kind: "heading6"`, `digits: 6`, `noneOfThese`, without single-country `code`/`dutyRate`) when `"questionMode"` is `"guided"` and `prefix` has fewer than 6 digits. It expects the caller to use `noneOfThese` (otherwise use `tariffs.<name>.questions`). Once `prefix` reaches 6 digits, top-level `questions` becomes `[]` and you continue with `tariffs.<name>.questions`. The top-level `sixDigit` is the core's answer. For English input, the `sixDigit` inside `us` can differ (the US pack decides the 6 digits from the 10-digit scores, as in `v0.7.0`; see [Countries and packs](#countries-and-packs)).
 - **No pack**: the answer up to 6 digits. `hsCode.code` and `codes` have 6 digits and `confidenceScore` equals `sixDigitConfidence`; there is no `dutyRate`, `units`, `htsRelease` or `tariff`. The question asks the split of the tree (2, 4, 6 digits), as with `"questionMode": "prefix"` (no attribute question).
 - **A country whose pack is missing** gives `{"error": "…", "missingTariff": "eu"}`.
 
@@ -226,7 +226,7 @@ A second argument to the binary changes the number of top answers (default 5).
 | 8 and 10 digits | Trained | Trained (training side of UK rulings; used with questions) |
 | Duty rates, units | Yes | No |
 
-- **English US answers are those of `v0.7.0`.** On the development rows and follow-up calls after answers, the US responses were checked to be identical to the `v0.7.0` release, character for character, including the questions.
+- **English US first-turn answers are those of `v0.7.0`.** First-turn top-1, alternates, `sixDigit`, scores and calibrated confidence match `v0.7.0` / `v0.8.2` (`v0.9.0` changed only Stage-2 `heading6` option ordering to summed 6-digit probability mass `sum6` and added top-level `questions` for multi-tariff calls).
 - **The 6 digits can differ by country.** Deciding the 6 digits with the core alone roughly halved the share of English US items given a confidence of 0.9 or more, compared with `v0.7.0`. So the US pack alone keeps deciding the 6 digits with the 8- and 10-digit levels, as in `v0.7.0`; the EU and the no-pack case use the core. With English input, US and EU can therefore give different 6 digits (`13.3%`, 238 of 1,791 of the English development rows).
 - **For Japanese input the core decides, for the US as well.** Input in which kana and kanji make up at least 20% of the non-space characters. The core is better there (6-digit top-1 `0.756 → 0.796` on the Japan Customs development items; it also rose on the test items for all three input forms, see [Japanese](#japanese)). English input is unchanged.
 - **The EU 8 and 10 digits are trained on the training side of UK rulings only.** With the core frozen, a linear projection + L2-regularized node residuals (`M2`) over the official row embeddings and structure priors ("Other" and last-branch) are trained, and the remapped 8/10-digit `doc_leaf` BMX is disabled. They remain meant to be settled with questions ([EU results](#eu-results)).
@@ -237,7 +237,7 @@ A second argument to the binary changes the number of top answers (default 5).
 When the text alone does not decide the code, the model returns where it is unsure as a question. There are at most 3 steps (4 for the EU), each with at most 5 options. The question text comes in English (`prompt`) and Japanese (`promptJa`). Option names come in English (`label`) and Japanese (`labelJa`) for the attribute and 6-digit questions, and in English only for the 8- and 10-digit questions (country-specific lines with no official Japanese wording).
 
 1. **Attribute (`kind: "attribute"`, first call only)**: asks for the one attribute among seven kept per leaf (`material`, `construction`, `role`, `gender_age`, `power_type`, `domain_use`, `threshold`) that best separates the top candidates (values from the sixth on are merged into one `isOther: true` option). Pass the answer back in `attrs`; leaves that do not match are penalized.
-2. **6 digits (`kind: "heading6"`)**: groups the top candidates by their first 6 digits into at most 5 options. Each option carries `diffLabel` (the part of the wording that differs from the other options; `diffLabelJa` in Japanese) and `dutyRate`. Pass the chosen option's `prefix` back. When more candidates remain beyond the options shown, the question carries `noneOfThese` ("none of these"). If no option fits, call again with its `skip` as the input `skip`: the 6-digit codes already shown are excluded and the next options (at most 5) are returned, without an attribute question in between. Choosing it again adds to the excluded codes.
+2. **6 digits (`kind: "heading6"`)**: groups the top candidates by their first 6 digits into at most 5 options, ranked by summed 6-digit probability mass descending (ties by 6-digit code ascending; the top-1 6-digit code stays first, `sum6`). Each option carries `diffLabel` (the part of the wording that differs from the other options; `diffLabelJa` in Japanese) and `dutyRate`. Pass the chosen option's `prefix` back. When more candidates remain beyond the options shown, the question carries `noneOfThese` ("none of these"). If no option fits, call again with its `skip` as the input `skip`: the 6-digit codes already shown are excluded and the next options (at most 5) are returned, without an attribute question in between. Choosing it again adds to the excluded codes.
 3. **10 digits (`kind: "leaf10"`)**: at most 5 of the remaining 10-digit lines, with `diffLabel` and `dutyRate` (US; as in `v0.7.0`).
 
 With the EU pack, the questions after the 6 digits are settled (by a high confidence or an answer) take this form:
@@ -246,6 +246,8 @@ With the EU pack, the questions after the 6 digits are settled (by a high confid
 - **10 digits (`kind: "leaf10"`)**: at most 5 of the 10-digit lines under the settled 6 digits (or 8 digits once answered).
 - The candidates are all lines under the settled leading digits; when they do not fit in the options, `noneOfThese` is added as on the 6-digit question.
 - Asking 8 digits first was tried for the US as well, but within 3 questions it lowered 10-digit accuracy (`0.720 → 0.681` on development items), so the US keeps the `v0.7.0` form.
+
+**Questions for several countries (top-level `questions`)**: when two or more tariffs are requested (`"tariff": ["us", "eu"]`) with `"questionMode": "guided"` and `prefix` shorter than 6 digits, top-level `questions` skips country-specific attribute questions and returns one unified 6-digit question merged by `max_p` over each country's 6-digit probability sums (keeping every requested country's top-1 6-digit code inside the 5 options; `ask` is the logical OR across countries, `confidence` is the minimum, labels come from the core `label6`/`labelJa`/`diffLabelJa` without single-country `code`/`dutyRate`, with `noneOfThese` when more candidates remain). When `prefix` has 6+ digits, `tariff` has one entry, or `"questionMode": "prefix"`, it returns `[]`, handing off to `tariffs.<name>.questions`. On development sets (vs `v0.8.2`, with `noneOfThese`), total pre-6-digit US+EU questions dropped by `57%–63%`, EU 10-digit rose `+5.8%–+8.3%`, and US 10-digit rose `+0.2%–+0.7%` (without `noneOfThese`, US 10-digit drops `-3.7%`, so use `noneOfThese` with top-level `questions` or fall back to `tariffs.<name>.questions`).
 
 ```sh
 echo '{"name": "Mens crew neck t-shirt", "tariff": "us", "attrs": {"material": "textile_cotton"}}' | ../rs/target/release/zeiban .
@@ -310,12 +312,12 @@ The binary answers one line per input line. Keep it running and feed it lines so
 
 ### WebAssembly
 
-The same computation is distributed as `zeiban.wasm` (`646,604` bytes, SIMD128, zero imports: it touches no files and no network; the caller reads the bundle and passes it in).
+The same computation is distributed as `zeiban.wasm` (`673,247` bytes, SIMD128, zero imports: it touches no files and no network; the caller reads the bundle and passes it in).
 
 ```sh
 # in the repository root; bundle/ is the folder from step 2
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.8.2/zeiban.wasm
-echo "48d56f7368bb16815c0f21e0ff0d76fa84fc11a567cb4865bd0aab8c5632014b  zeiban.wasm" | sha256sum -c
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.9.0/zeiban.wasm
+echo "418b491a7f1f1a686f3a204d15cd025795f3d5a90101c8ce3dd99b6a7df34bb5  zeiban.wasm" | sha256sum -c
 
 echo '{"name": "Womens tote bag", "tariff": "us"}' | node js/zeiban.mjs zeiban.wasm bundle
 ```
@@ -354,9 +356,9 @@ console.log(r.hsCode.code, r.sixDigit, r.dutyRate.general);   // 4202921500 4202
 ```sh
 pip install numpy torch tokenizers
 
-# in the repository root: the v0.8.2 core (zeiban.bin, zeiban.json), the US pack and the tokenizer definitions in one folder
+# in the repository root: the v0.9.0 core (zeiban.bin, zeiban.json), the US pack and the tokenizer definitions in one folder
 mkdir -p bundle && cd bundle
-for f in zeiban.bin zeiban.json tariff-us.json tariff-us.bin tokenizer.json bmx-tokenizer.json; do curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.8.2/$f; done
+for f in zeiban.bin zeiban.json tariff-us.json tariff-us.bin tokenizer.json bmx-tokenizer.json; do curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.9.0/$f; done
 cd ..
 
 echo '{"name": "Womens tote bag"}' | python3 py/zeiban.py bundle
@@ -377,7 +379,7 @@ print(r['hsCode']['code'], r['sixDigit'], r['dutyRate']['general'])   # 42029215
 
 ### Hugging Face
 
-The `v0.8.2` core, the US and EU packs, the tokenizer definitions, and `zeiban.py` are also hosted in one folder at <https://huggingface.co/ikeno-ada/zeiban>. With two packs in the folder, pick one with `tariff` in the request (without it, the request is refused):
+The `v0.9.0` core, the US and EU packs, the tokenizer definitions, and `zeiban.py` are also hosted in one folder at <https://huggingface.co/ikeno-ada/zeiban>. With two packs in the folder, pick one with `tariff` in the request (without it, the request is refused):
 
 ```python
 import sys
@@ -392,7 +394,7 @@ r = z.classify({'name': 'Womens tote bag', 'material': 'cotton canvas', 'tariff'
 print(r['hsCode']['code'], r['sixDigit'], r['dutyRate']['general'])   # 4202921500 420292 6.3%
 ```
 
-The content is the same as GitHub release `v0.8.2` (same sha256 for the core and the packs). The native binary takes this folder as it is. Earlier versions are at revisions `v0.8.0`, `v0.7.0`, `v0.6.2`, `v0.6.1`, `v0.6.0`, `v0.5.1`, `v0.5.0`, `v0.4.0`, and `v0.2.1` (one-file bundles up to `v0.7.0`; `v0.3.0` is on GitHub Releases only).
+The content is the same as GitHub release `v0.9.0` (same sha256 for the core and the packs). The native binary takes this folder as it is. Earlier versions are at revisions `v0.8.2`, `v0.8.0`, `v0.7.0`, `v0.6.2`, `v0.6.1`, `v0.6.0`, `v0.5.1`, `v0.5.0`, `v0.4.0`, and `v0.2.1` (one-file bundles up to `v0.7.0`; `v0.3.0` is on GitHub Releases only).
 
 ## Accuracy
 
@@ -407,7 +409,7 @@ The content is the same as GitHub release `v0.8.2` (same sha256 for the core and
 - **Post-training rulings**: 2,997 rows issued after the training data, from `fklc/cbp-rulings-past-2012`. Half (`1,594` rows) is used during development and to fit the confidence; the other half (`1,403` rows, `910` rulings) is used only to score a frozen version ([Rulings issued after the training data](#rulings-issued-after-the-training-data)).
 - **Development items** (`134` ATLAS without near-duplicates, `210` HSCodeComp, `52` everyday goods, `858` Japan Customs): used for training choices, fitting the confidence, and choosing the design.
 - **Test items are scored once, after a version is frozen.** Weights, coefficients and code are not changed after seeing the result. They have been used five times so far (`v0.1.0`, `v0.3.0`, `v0.4.0`, `v0.5.0`, `v0.5.1`; the Japan Customs test items seven times), and no design or coefficient was ever chosen from a test result. Of the numbers in this file, the answers without questions (top-1, top-5) have not changed since `v0.4.0` (checked item by item), the question flows were scored with `v0.5.0`, and the confidence with `v0.5.1`. `v0.6.0` and `v0.6.1` give the same answers without questions and the same confidence as `v0.5.1`, so the test items were not scored again (the "none of these" added in `v0.6.0` was checked on development items only).
-- **The English test items were not scored again for `v0.8.0`.** The US pack's English responses (top-1, alternates, confidence, questions) are those of `v0.7.0` (checked character for character on the development rows and on follow-up calls after answers). None of them reaches the Japanese 6-digit switch (kana and kanji at least 20%): only the kana/kanji share of the English test items and of the reserved half of the post-training rulings was counted (at most `3.6%`; neither answers nor gold codes were looked at). The Japan Customs test items were scored once with `v0.8.0`, because the way the 6 digits are decided for Japanese input changed (the eighth time for that set).
+- **The English test items were not scored again for `v0.8.0`–`v0.9.0`.** First-turn English US responses (top-1, alternates, `sixDigit`, scores, confidence) are those of `v0.7.0` (`v0.9.0` Stage-2 `heading6` ordering `sum6` and multi-tariff top-level `questions` were evaluated on development sets only). None of them reaches the Japanese 6-digit switch (kana and kanji at least 20%): only the kana/kanji share of the English test items and of the reserved half of the post-training rulings was counted (at most `3.6%`; neither answers nor gold codes were looked at). The Japan Customs test items were scored once with `v0.8.0`, because the way the 6 digits are decided for Japanese input changed (the eighth time for that set).
 - The sets are small, so differences of a few points are not meaningful. Intervals are 95% from item-level bootstrap resamples.
 
 ### Test results
@@ -673,7 +675,7 @@ The watcher (`.github/workflows/watch.yml`: the US releases daily; the EU tariff
 
 The 8- and 10-digit tree, row texts, duty rates and attributes are data in the packs, not weights; the nodes and names up to 6 digits are in the core (an HS revision that changes 6-digit codes needs the core and every pack rebuilt).
 
-The packs of release `v0.8.2` were built from `2026HTSRev24` (US) and the table fetched on 2026-12-16 (EU); responses carry `htsRelease` `2026HTSRev24` and `XI-20261216`. When a release changes product lines (US type B or C, or any change of the EU table), the `rebuild` job in `watch.yml` rebuilds that country's pack and stages it as a draft release once it passes the checks (publishing stays a manual step). Pack rebuilds have passed trials with old releases but have not yet run on a real revision. The EU CN changes to its 2027 edition on 2027-01-01 (6 digits unchanged; 17 8-digit codes removed, 35 added); the January 2 watch is expected to stage a rebuilt EU pack.
+The packs of release `v0.9.0` were built from `2026HTSRev24` (US) and the table fetched on 2026-12-16 (EU); responses carry `htsRelease` `2026HTSRev24` and `XI-20261216`. When a release changes product lines (US type B or C, or any change of the EU table), the `rebuild` job in `watch.yml` rebuilds that country's pack and stages it as a draft release once it passes the checks (publishing stays a manual step). Pack rebuilds have passed trials with old releases but have not yet run on a real revision. The EU CN changes to its 2027 edition on 2027-01-01 (6 digits unchanged; 17 8-digit codes removed, 35 added); the January 2 watch is expected to stage a rebuilt EU pack.
 
 ## Strengths and limits
 

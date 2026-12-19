@@ -45,7 +45,7 @@ permissions:
 env:
   # 本体のリリース（コア・国の小包・zeiban.wasm の取り元）と国の小包。本体のリリースの公開で回るときはそのタグ、手で回すときは右の版。
   # 右の版は、リリースのときに、sha256 の一覧 releases/zeiban-<タグ>.sha256 と一緒に直す
-  CORE_RELEASE: ${{ (github.event_name == 'release' && !contains(github.event.release.tag_name, '-')) && github.event.release.tag_name || 'v0.8.2' }}
+  CORE_RELEASE: ${{ (github.event_name == 'release' && !contains(github.event.release.tag_name, '-')) && github.event.release.tag_name || 'v0.9.0' }}
   TARIFFS: us eu
 
 jobs:
