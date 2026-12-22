@@ -45,6 +45,8 @@ mod enc_g;
 #[cfg(not(target_arch = "wasm32"))]
 mod huff;
 mod tok;
+#[cfg(not(target_arch = "wasm32"))]
+mod vision;
 
 use anyhow::{bail, Context, Result};
 use enc::D;
@@ -1889,6 +1891,22 @@ mod wasm {
 #[cfg(target_arch = "wasm32")]
 fn main() {}
 
+// vision: 標準入力の 224 x 224 の RGB（生の並び。1 枚 150,528 バイト）ごとに、5 段の問いのベクトルを 1 行の JSON で出す（Python の基準との照合用）
+#[cfg(not(target_arch = "wasm32"))]
+fn vision_ref(dir: &Path) -> Result<()> {
+    let man: Value = serde_json::from_slice(&std::fs::read(dir.join("zeiban.json"))?)?;
+    let mut v = vision::Vision::open(dir, man["sha256"].as_str().unwrap_or(""))?;
+    let mut rgb = vec![0u8; vision::SIDE * vision::SIDE * 3];
+    let mut inp = std::io::stdin().lock();
+    while !inp.fill_buf()?.is_empty() {
+        std::io::Read::read_exact(&mut inp, &mut rgb)?;
+        let t = Instant::now();
+        let q = v.embed(&rgb)?;
+        println!("{}", json!({ "ms": t.elapsed().as_secs_f64() * 1e3, "q": q, "hwm_kb": status()[1] }));
+    }
+    Ok(())
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn run() -> Result<()> {
     let t0 = Instant::now();
@@ -1896,6 +1914,9 @@ fn run() -> Result<()> {
     let dir = args.next().context("使い方: zeiban <一式のフォルダ> [k | debug | bench]")?;
     let mode = args.next().unwrap_or_default();
     let k = mode.parse().unwrap_or(5);
+    if mode == "vision" {
+        return vision_ref(Path::new(&dir));
+    }
     let mut m = Model::load(Path::new(&dir))?;
     let (load_ms, st_load) = (t0.elapsed().as_secs_f64() * 1e3, status());
     let mut out = std::io::BufWriter::new(std::io::stdout().lock());

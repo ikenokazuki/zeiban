@@ -69,7 +69,7 @@ pub fn decode(enc: &[u8], out: &mut [u8]) -> Result<()> {
         return Ok(());
     }
     let mut o = out.chunks_exact_mut(q);
-    let mut o: [&mut [u8]; 4] = std::array::from_fn(|_| o.next().unwrap());
+    let o: [&mut [u8]; 4] = std::array::from_fn(|_| o.next().unwrap());
     let (mut at, mut bad) = ([0usize; 4], false);
     // 4 記号（48 ビット以下）ずつ、4 本を並べて進める
     let whole = q / 4 * 4;

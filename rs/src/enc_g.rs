@@ -84,14 +84,22 @@ impl P2K {
 }
 
 // k128_v1 4-bit: [out][inp / 64][32]
-pub struct P4K {
+pub struct P4K<'a> {
     out: usize,
     inp: usize,
-    p: &'static [u8],
-    s: &'static [f32],
+    p: &'a [u8],
+    s: &'a [f32],
 }
 
-impl P4K {
+impl<'a> P4K<'a> {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn new(out: usize, inp: usize, p: &'a [u8], s: &'a [f32]) -> Self {
+        assert!(p.len() == out * inp / 2 && s.len() == out && out % 4 == 0 && inp % 64 == 0, "P4K の形が [{out}, {inp}] でない");
+        Self { out, inp, p, s }
+    }
+}
+
+impl P4K<'static> {
     fn load(b: &'static Bundle, name: &str, out: usize, inp: usize) -> Result<Self> {
         let (p, s) = (b.get::<u8>(name), b.get::<f32>(&format!("{name}.s")));
         if p.len() != out * inp / 2 || s.len() != out || out % 4 != 0 || inp % 64 != 0 {
@@ -104,7 +112,7 @@ impl P4K {
 pub enum Mat {
     Q4(P4),
     Q2(P2),
-    Q4K(P4K),
+    Q4K(P4K<'static>),
     Q2K(P2K),
 }
 
@@ -153,15 +161,15 @@ macro_rules! kernels {
 }
 
 kernels! {
-    fn quantize_x_k64(x: &[f32], n: usize, inp: usize) -> QuantX;
+    pub fn quantize_x_k64(x: &[f32], n: usize, inp: usize) -> QuantX;
     fn linear4(p: &P4, x: &[f32], n: usize, y: &mut [f32]);
     fn linear2(p: &P2, x: &[f32], n: usize, y: &mut [f32]);
     fn linear2_q8(p: &P2K, x: &QuantX, y: &mut [f32]);
-    fn linear4_q8(p: &P4K, rows: usize, x: &QuantX, y: &mut [f32]);
+    pub fn linear4_q8(p: &P4K, rows: usize, x: &QuantX, y: &mut [f32]);
     fn linear2_k_fp32(p: &P2K, x: &[f32], n: usize, y: &mut [f32]);
     fn linear4_k_fp32(p: &P4K, rows: usize, x: &[f32], n: usize, y: &mut [f32]);
     fn rms(x: &[f32], w: &[f32], dim: usize, out: &mut [f32]);
-    fn gelu_mul(a: &[f32], b: &[f32], out: &mut [f32]);
+    pub fn gelu_mul(a: &[f32], b: &[f32], out: &mut [f32]);
     fn attend(q: &[f32], k: &[f32], v: &[f32], n: usize, hd: usize, kv: usize, from: usize, out: &mut [f32]);
     pub fn dots4(q: &[f32], node: &[u8], out: &mut [f32]);
 }
@@ -1890,7 +1898,7 @@ impl Rope {
 
 enum PleProj {
     B16(P4),
-    K64(P4K),
+    K64(P4K<'static>),
 }
 
 struct Layer {
