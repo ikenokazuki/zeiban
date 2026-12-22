@@ -42,6 +42,8 @@
 //   ファイルも標準入出力も使わない: 呼び手が、目録と一式の中身を wasm のメモリに書いて渡す。入力と応答は、上の JSON の 1 行と同じ。スレッドは 1 本。
 mod enc;
 mod enc_g;
+#[cfg(not(target_arch = "wasm32"))]
+mod huff;
 mod tok;
 
 use anyhow::{bail, Context, Result};

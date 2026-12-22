@@ -1,0 +1,154 @@
+// huff8: 重みの無劣化の圧縮の読み手（書き手と形の説明は hts/huff8.py）。
+// 長さの表 256 バイト、4 本の流れのバイト数（u32 LE が 4 つ）、4 本の流れ。壊れた中身は Err にする（範囲の外は読まない）。
+use anyhow::{bail, Result};
+
+const L: usize = 12;
+const HEAD: usize = 256 + 16;
+
+// 下の L ビット → (記号 << 8) | 符号の長さ。どの符号でもない並びは 0
+fn table(lens: &[u8]) -> Result<Vec<u16>> {
+    let mut tab = vec![0u16; 1 << L];
+    let mut code = 0usize;
+    for n in 1..=L {
+        for (i, _) in lens.iter().enumerate().filter(|(_, &x)| x as usize == n) {
+            if code >= 1 << n {
+                bail!("huff8: 符号の長さの表が壊れている");
+            }
+            let mut k = code.reverse_bits() >> (usize::BITS as usize - n);
+            while k < 1 << L {
+                tab[k] = ((i as u16) << 8) | n as u16;
+                k += 1 << n;
+            }
+            code += 1;
+        }
+        code <<= 1;
+    }
+    if lens.iter().any(|&x| x as usize > L) {
+        bail!("huff8: 符号の長さが {L} を超える");
+    }
+    Ok(tab)
+}
+
+// s のビット at からの 57 ビット以上（終わりの先は 0）
+#[inline]
+fn peek(s: &[u8], at: usize) -> u64 {
+    let i = at >> 3;
+    let w = match s.get(i..i + 8) {
+        Some(b) => u64::from_le_bytes(b.try_into().unwrap()),
+        None => {
+            let mut b = [0u8; 8];
+            let r = s.get(i..).unwrap_or(&[]);
+            b[..r.len()].copy_from_slice(r);
+            u64::from_le_bytes(b)
+        }
+    };
+    w >> (at & 7)
+}
+
+/// enc（encode の出力）を out に展開する。out の長さは、もとの長さと同じにしておく
+pub fn decode(enc: &[u8], out: &mut [u8]) -> Result<()> {
+    if enc.len() < HEAD || out.len() % 4 != 0 {
+        bail!("huff8: 長さが合わない");
+    }
+    let tab = table(&enc[..256])?;
+    let tab: &[u16; 1 << L] = tab.as_slice().try_into()?;
+    let mut rest = &enc[HEAD..];
+    let mut st: [&[u8]; 4] = [&[]; 4];
+    for (s, n) in st.iter_mut().zip(enc[256..HEAD].chunks_exact(4)) {
+        let n = u32::from_le_bytes(n.try_into().unwrap()) as usize;
+        if n > rest.len() {
+            bail!("huff8: 流れが途中で切れている");
+        }
+        (*s, rest) = rest.split_at(n);
+    }
+    if !rest.is_empty() {
+        bail!("huff8: 余分な中身がある");
+    }
+    let q = out.len() / 4;
+    if q == 0 {
+        return Ok(());
+    }
+    let mut o = out.chunks_exact_mut(q);
+    let mut o: [&mut [u8]; 4] = std::array::from_fn(|_| o.next().unwrap());
+    let (mut at, mut bad) = ([0usize; 4], false);
+    // 4 記号（48 ビット以下）ずつ、4 本を並べて進める
+    let whole = q / 4 * 4;
+    for i in (0..whole).step_by(4) {
+        for k in 0..4 {
+            let (mut w, mut used) = (peek(st[k], at[k]), 0usize);
+            for x in &mut o[k][i..i + 4] {
+                let e = tab[w as usize & ((1 << L) - 1)];
+                let n = (e & 255) as usize;
+                bad |= n == 0;
+                w >>= n;
+                used += n;
+                *x = (e >> 8) as u8;
+            }
+            at[k] += used;
+        }
+    }
+    for k in 0..4 {
+        for x in &mut o[k][whole..] {
+            let e = tab[peek(st[k], at[k]) as usize & ((1 << L) - 1)];
+            bad |= e == 0;
+            at[k] += (e & 255) as usize;
+            *x = (e >> 8) as u8;
+        }
+        bad |= at[k].div_ceil(8) != st[k].len();
+    }
+    if bad {
+        bail!("huff8: 中身が壊れている");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 書き手 hts/huff8.py が、記号 5・9・0・200 の 12 個を書いた例（`python hts/huff8.py` が出す）
+    fn sample() -> (Vec<u8>, [u8; 12]) {
+        let mut e = vec![0u8; 256];
+        (e[0], e[5], e[9], e[200]) = (3, 1, 2, 3);
+        e.extend([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 25, 28, 2]);
+        (e, [5, 5, 5, 9, 5, 0, 5, 5, 200, 5, 9, 5])
+    }
+
+    #[test]
+    fn test_huff8_reads_the_python_writer() {
+        let (e, want) = sample();
+        let mut out = [0u8; 12];
+        decode(&e, &mut out).unwrap();
+        assert_eq!(out, want);
+    }
+
+    #[test]
+    fn test_huff8_rejects_broken_input() {
+        let (e, _) = sample();
+        let mut out = [0u8; 12];
+        let bad = |f: &dyn Fn(&mut Vec<u8>)| {
+            let mut x = e.clone();
+            f(&mut x);
+            decode(&x, &mut [0u8; 12]).is_err()
+        };
+        assert!(bad(&|x| x.truncate(100)) && bad(&|x| x.truncate(271)), "頭が短い");
+        assert!(bad(&|x| { x.pop(); }) && bad(&|x| x.push(0)), "流れの過不足");
+        assert!(bad(&|x| x[256..260].copy_from_slice(&u32::MAX.to_le_bytes())), "流れの長さが大きすぎる");
+        assert!(bad(&|x| x[..256].fill(1)), "符号が多すぎる");
+        assert!(bad(&|x| x[5] = 13), "長すぎる符号");
+        assert!(bad(&|x| x[..256].fill(0)), "符号が無い");
+        // もとの長さは目録の値を信じる（1 バイトに収まるずれは、ここでは見分けられない）
+        assert!(decode(&e, &mut out[..6]).is_err() && decode(&e, &mut [0u8; 256]).is_err(), "もとの長さが違う");
+        // でたらめな中身で落ちない（結果は問わない）
+        let mut s = 1u64;
+        for _ in 0..2000 {
+            let mut x = e.clone();
+            for _ in 0..3 {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let i = (s >> 33) as usize % x.len();
+                x[i] = (s >> 20) as u8;
+            }
+            let _ = decode(&x, &mut [0u8; 12]);
+        }
+    }
+}
