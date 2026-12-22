@@ -8,6 +8,8 @@
 // 国の小包（8・10 桁）: 一式（コア）は 6 桁まで。国の 8・10 桁は小包 tariff-<国>.json・.bin（npm の zeiban-tariff-<国>）。要求の tariff で国を選ぶ。
 //   open は、要求で初めて名前が出たときに、一式のフォルダ・ZEIBAN_TARIFFS・入れた zeiban-tariff-<国>・取って置いた分から読む。load では addTariff(manifest, bin) で渡す。
 //   小包を取りに行くのは、open(dir, wasm, { download: true }) のときだけ（classifyAsync か ensure(['eu']) で取る。sha256 はコアの目録 tariffs で確かめる）。
+// 写真: 画像パック（npm の zeiban-vision）を入れると、z.classify(req, 5, { image: 'photo.jpg' })（パスか、JPEG・PNG・WebP の中身の Uint8Array）で、写真も合わせて答える。
+//   実行ファイルだけ（WebAssembly では使えない）。image は要求の欄ではなく引数にしてある（外から来た要求で、手元のファイルを読まれないように）。
 // コマンドとして: node js/zeiban.mjs [zeiban.wasm] [一式のフォルダ] [k]   （標準入力に 1 行 1 件の JSON → 標準出力に 1 行 1 件の JSON）
 //   zeiban.wasm を渡すと WebAssembly で動かす。一式のフォルダを省くと、この包みの隣のもの（npm で入れたときは `npx zeiban`。k だけ渡すなら `npx zeiban 3`）
 export async function load(wasm, manifest, bundle) {
@@ -109,7 +111,7 @@ async function packs(man, dir) {
     }
   };
   const base = () => [dir ? String(dir) : here, ...(process.env.ZEIBAN_TARIFFS || '').split(path.delimiter).filter(Boolean), ...(cache ? [cache] : [])];
-  const npmAll = () => nms.flatMap((nm) => ls(nm).filter((f) => /^zeiban-tariff-[a-z0-9]{1,16}$/.test(f)).map((f) => path.join(nm, f)));
+  const npmAll = () => nms.flatMap((nm) => ls(nm).filter((f) => /^zeiban-(tariff-[a-z0-9]{1,16}|vision)$/.test(f)).map((f) => path.join(nm, f)));
   const P = {
     fs,
     path,
@@ -155,10 +157,10 @@ function fetching(api, P, download, have) {
       if (!have(n)) throw new Error(`zeiban: 国 ${n} の小包を読めない`);
     }
   };
-  api.classifyAsync = async (r, k) => {
+  api.classifyAsync = async (r, k, opt) => {
     for (;;) {
       try {
-        return api.classify(r, k);
+        return api.classify(r, k, opt);
       } catch (e) {
         if (!e.missingTariff || !download) throw e;
         await api.ensure([e.missingTariff]);
@@ -166,6 +168,13 @@ function fetching(api, P, download, have) {
     }
   };
   return api;
+}
+
+// image（パスか、画像ファイルの中身）→ 要求の imageBase64
+function withImage(fs, req, image) {
+  if (image == null) return req;
+  if (req?.imageBase64 != null) throw new Error('zeiban: image と imageBase64 は、どちらか一方だけ');
+  return { ...req, imageBase64: Buffer.from(image instanceof Uint8Array ? image : fs.readFileSync(image)).toString('base64') };
 }
 
 // 実行ファイルで動かす: 番をするスレッド（zeiban-native.mjs）が実行ファイルを立てたままにし、classify は Atomics.wait で応答を待つ（同期のまま）。
@@ -201,12 +210,13 @@ async function native(bin, coreDir, P, download) {
   return fetching(
     {
       engine: 'native',
-      /** req → 応答（入力と応答は README の「使い方」と同じ）。k は上位の件数 */
-      classify(req, k = 5) {
-        const o = send(Number(k) || 5, req);
-        // 実行ファイルは、不正な要求に {"error", "missingTariff"?} だけを返す
-        if (typeof o.error === 'string' && Object.keys(o).every((x) => x === 'error' || x === 'missingTariff')) {
-          throw Object.assign(new Error(`zeiban: ${o.error}`), o.missingTariff ? { missingTariff: o.missingTariff } : {});
+      /** req → 応答（入力と応答は README の「使い方」と同じ）。k は上位の件数。image は写真（パスか、JPEG・PNG・WebP の中身の Uint8Array） */
+      classify(req, k = 5, { image } = {}) {
+        const o = send(Number(k) || 5, withImage(P.fs, req, image));
+        // 実行ファイルは、不正な要求に {"error", "missingTariff"?, "missingVision"?} だけを返す
+        if (typeof o.error === 'string' && Object.keys(o).every((x) => ['error', 'missingTariff', 'missingVision'].includes(x))) {
+          const { error, ...why } = o;
+          throw Object.assign(new Error(`zeiban: ${error}`), why);
         }
         return o;
       },
@@ -240,7 +250,8 @@ function withPacks(z, man, P, download) {
     loaded.add(name);
     return true;
   };
-  const classify = (r, k) => {
+  const classify = (r, k, { image } = {}) => {
+    if (image != null) throw new Error('zeiban: 写真は、WebAssembly では使えない（実行ファイルだけ）');
     // tariff の無い要求（実行ファイルと同じ決まり）: 小包が 1 つならそれ、無ければ 6 桁だけ、2 つ以上ならエラー
     if (man.treeId && r?.tariff == null) {
       const names = [...new Set([...loaded, ...P.names()])].sort();

@@ -1,0 +1,24 @@
+{
+  "name": "zeiban-vision",
+  "version": "0.0.0",
+  "description": "Photo pack for zeiban: lets it use a product photo together with the text",
+  "files": [
+    "vision.json",
+    "vision.bin",
+    "NOTICE",
+    "README.md"
+  ],
+  "exports": {
+    "./package.json": "./package.json",
+    "./vision.json": "./vision.json",
+    "./vision.bin": "./vision.bin"
+  },
+  "keywords": ["hts", "hs-code", "tariff", "customs", "classification", "image"],
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ikenokazuki/zeiban.git",
+    "directory": "js-vision"
+  },
+  "homepage": "https://github.com/ikenokazuki/zeiban#readme"
+}

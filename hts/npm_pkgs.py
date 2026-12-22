@@ -1,10 +1,11 @@
 # npm のパッケージを組む（wheels.yml のジョブ npm から呼ぶ。手元でも動く）:
 #   python hts/npm_pkgs.py <wheel のフォルダ> <リリースのファイルのフォルダ> <出す先>
-# 版は js/package.json の version（optionalDependencies の版も同じでないと止まる）。組むものは 3 種類で、npm pack で .tgz にする:
+# 版は js/package.json の version（optionalDependencies の版も同じでないと止まる）。組むものは 4 種類で、npm pack で .tgz にする:
 #   zeiban:                  包み（js/）・コア（zeiban.json・zeiban.bin）・zeiban.wasm
 #   zeiban-bin-<os>-<cpu>:   wheel から取り出した実行ファイル（wheel のフォルダにある OS・CPU の分だけ）。Windows は zeiban-bin-windows-x64
 #                            （npm の os は win32 のまま。名前の win32 は npm のスパム検知に断られた）
 #   zeiban-tariff-<国>:      国の小包（リリースのファイルのフォルダにある tariff-<国>.json・.bin の分だけ）
+#   zeiban-vision:           画像パック（リリースのファイルのフォルダにある vision.json・vision.bin）
 import json
 import shutil
 import subprocess
@@ -76,6 +77,15 @@ def main(wheels, rel, out):
         shutil.copy(R / 'js-tariff/README.md', d)
         shutil.copy(R / 'LICENSE', d)
         pack(d)
+    # 画像パック
+    d = src / 'zeiban-vision'
+    d.mkdir(parents=True)
+    p = json.loads((R / 'js-vision/package.json').read_text(encoding='utf-8'))
+    p['version'] = v
+    (d / 'package.json').write_text(json.dumps(p, indent=2) + '\n', encoding='utf-8')
+    for f in (R / 'js-vision/README.md', R / 'LICENSE', R / 'NOTICE', rel / 'vision.json', rel / 'vision.bin'):
+        shutil.copy(f, d)
+    pack(d)
     # 本体
     d = src / 'zeiban'
     d.mkdir(parents=True)

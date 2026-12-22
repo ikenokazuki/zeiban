@@ -14,8 +14,13 @@ you choose when installing (`pip install "zeiban[us]"`, `"zeiban[us,eu]"`). With
 fetches a missing pack the first time a request names it, and `download_tariff()` fetches one up front.
 Pass a folder (`Zeiban('my-bundle')`) to use another bundle.
 
+A photo of the product can go with the text once the photo pack is installed (`pip install "zeiban[vision]"`):
+
+        r = z.classify({'name': 'Tote bag', 'tariff': 'us'}, image='photo.jpg')     # or the bytes of a JPEG, PNG or WebP file
+
 The request and response fields are the same as the command's (README of https://github.com/ikenokazuki/zeiban).
 """
+import base64
 import hashlib
 import json
 import os
@@ -23,7 +28,7 @@ import subprocess
 import sys
 import sysconfig
 
-__all__ = ['Zeiban', 'MissingTariff', 'find_bin', 'bundle_dir', 'tariff_dirs', 'cache_dir', 'download_tariff']
+__all__ = ['Zeiban', 'MissingTariff', 'MissingVision', 'find_bin', 'bundle_dir', 'tariff_dirs', 'cache_dir', 'download_tariff']
 
 PACK_URL = 'https://github.com/ikenokazuki/zeiban/releases/download/{release}/tariff-{name}.{ext}'
 
@@ -34,6 +39,10 @@ class MissingTariff(ValueError):
     def __init__(self, message, tariff):
         super().__init__(message)
         self.tariff = tariff
+
+
+class MissingVision(ValueError):
+    """A photo was passed but the photo pack is not installed (`pip install "zeiban[vision]"`)."""
 
 
 def find_bin():
@@ -62,7 +71,7 @@ def bundle_dir():
 
 
 def tariff_dirs():
-    """The folders of the installed tariff packs (the zeiban-tariff-<name> packages all put their files in the zeiban_tariffs folder)."""
+    """The folders of the installed packs (the zeiban-tariff-<name> packages and zeiban-vision all put their files in the zeiban_tariffs folder)."""
     try:
         import zeiban_tariffs
     except ImportError:
@@ -147,16 +156,28 @@ class Zeiban:
             raise RuntimeError(f'zeiban exited with code {self._p.wait()} (is the bundle folder right?)')
         return json.loads(line)
 
-    def classify(self, req):
+    def classify(self, req, image=None):
         """req: a dict such as {'name': ..., 'material': ..., 'tariff': 'us'}. Returns the response dict.
-        Raises ValueError for a request the model rejects, and MissingTariff (a ValueError) for a tariff whose pack is not installed."""
+        image: a photo of the product, as a path or as the bytes of a JPEG, PNG or WebP file. It is an argument and not a key of `req`,
+        so a request that came from somewhere else cannot name a file to read. Pass the same photo again when answering a question.
+        Raises ValueError for a request the model rejects, MissingTariff (a ValueError) for a tariff whose pack is not installed,
+        and MissingVision (a ValueError) for a photo without the photo pack."""
+        if image is not None:
+            if req.get('imageBase64') is not None:
+                raise ValueError('pass image or imageBase64, not both')
+            if isinstance(image, (str, os.PathLike)):
+                with open(image, 'rb') as f:
+                    image = f.read()
+            req = {**req, 'imageBase64': base64.b64encode(image).decode('ascii')}
         out = self._send(req)
         if 'missingTariff' in out and self._download:
             download_tariff(out['missingTariff'], self._bundle)
             out = self._send(req)
-        if 'error' in out and set(out) <= {'error', 'missingTariff'}:
+        if 'error' in out and set(out) <= {'error', 'missingTariff', 'missingVision'}:
             if 'missingTariff' in out:
                 raise MissingTariff(out['error'], out['missingTariff'])
+            if 'missingVision' in out:
+                raise MissingVision(out['error'])
             raise ValueError(out['error'])
         return out
 

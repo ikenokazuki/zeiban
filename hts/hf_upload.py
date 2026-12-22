@@ -1,7 +1,7 @@
 """Hugging Face（ikeno-ada/zeiban）に上げる。wheels.yml（本体のリリース）と ref-published.yml（参照データベースのリリース）から呼ぶ。
 
   python hts/hf_upload.py release <タグ> <置き場> [--dry-run]
-      置き場のコア・目録・国の小包（目録の tariffs）・語の区切りの定義と、リポジトリの hf/README.md（カード）・py/zeiban.py・
+      置き場のコア・目録・国の小包（目録の tariffs）・画像パック・語の区切りの定義と、リポジトリの hf/README.md（カード）・py/zeiban.py・
       py/zeiban_ref.py・NOTICE・LICENSE を上げ、同じ名前のタグを付ける。そのタグが Hugging Face にもう在れば何もしない。
       カードに「The current version is `<タグ>`」が無ければ止まる（前の版のカードを上げないため）。
   python hts/hf_upload.py ref <タグ> <置き場> [--dry-run]
@@ -28,6 +28,7 @@ def files(kind, tag, d):
         out = [(n, d / n) for n in ['zeiban.bin', 'zeiban.json', 'tokenizer.json', 'bmx-tokenizer.json']]
         for t in sorted(man.get('tariffs', {})):
             out += [(f'tariff-{t}.{x}', d / f'tariff-{t}.{x}') for x in ('json', 'bin')]
+        out += [(n, d / n) for n in ('vision.json', 'vision.bin')]
         out += [('README.md', ROOT / 'hf/README.md'), ('zeiban.py', ROOT / 'py/zeiban.py'), ('zeiban_ref.py', ROOT / 'py/zeiban_ref.py'),
                 ('NOTICE', ROOT / 'NOTICE'), ('LICENSE', ROOT / 'LICENSE')]
         if f'The current version is `{tag}`' not in (ROOT / 'hf/README.md').read_text():

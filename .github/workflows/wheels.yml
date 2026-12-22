@@ -4,11 +4,12 @@ name: wheels
 #   zeiban:              実行ファイルを入れた wheel（OS・CPU ごと）と sdist
 #   zeiban-bundle:       コア（zeiban.bin・zeiban.json。6 桁まで）だけを入れた wheel（1 つ）
 #   zeiban-tariff-<国>:  国の小包（tariff-<国>.json・.bin。8・10 桁）だけを入れた wheel（国ごとに 1 つ）。`pip install "zeiban[us]"` で入る
-#   npm:                 zeiban（包み・コア・zeiban.wasm）・zeiban-bin-<os>-<cpu>（実行ファイル）・zeiban-tariff-<国>（ジョブ npm・npm-test）
+#   zeiban-vision:       画像パック（vision.json・vision.bin）だけを入れた wheel。`pip install "zeiban[vision]"` で入る
+#   npm:                 zeiban（包み・コア・zeiban.wasm）・zeiban-vision・zeiban-bin-<os>-<cpu>（実行ファイル）・zeiban-tariff-<国>（ジョブ npm・npm-test）
 # コア・小包・zeiban.wasm は本体のリリース（下の CORE_RELEASE）から取り、リポジトリの releases/zeiban-<タグ>.sha256 と照らしてから詰める（hts/release_files.sh）。
 # 引き金: 本体のリリース（タグ vX.Y.Z。ハイフンの無いもの）を人が画面で公開したとき（release: published）。そのリリースのファイルで組んで確かめ、
-#   PyPI に出す（Trusted Publisher。トークンは置かない。環境は zeiban が `pypi`、zeiban-bundle が `pypi-bundle`、zeiban-tariff-<国> が `pypi-tariff-<国>`）。
-#   npm に出す（ジョブ publish-npm。環境 `npm`。Trusted Publisher の `--allow-publish` で直接公開。zeiban-bin-*・zeiban-tariff-* が先、zeiban が最後）。
+#   PyPI に出す（Trusted Publisher。トークンは置かない。環境は zeiban が `pypi`、zeiban-bundle が `pypi-bundle`、zeiban-tariff-<国> が `pypi-tariff-<国>`、zeiban-vision が `pypi-vision`）。
+#   npm に出す（ジョブ publish-npm。環境 `npm`。Trusted Publisher の `--allow-publish` で直接公開。zeiban-bin-*・zeiban-tariff-*・zeiban-vision が先、zeiban が最後）。
 #   Hugging Face に上げて同じ名前のタグを付ける（ジョブ publish-hf。環境 `hf` の secret HF_TOKEN。カードはリポジトリの hf/README.md）。
 #   公開の前に、版（Cargo.toml・pyproject.toml・package.json）がタグと同じかを確かめる。
 # 手でも回せる（workflow_dispatch。下の CORE_RELEASE の版で組む。publish にチェックを入れたときだけ、上の 3 つに出す）。
@@ -138,11 +139,11 @@ jobs:
           grep -qx "version = \"$V\"" rs/Cargo.toml
           grep -qx "version = \"$V\"" python-bundle/pyproject.toml
           test "$(node -p "require('./js/package.json').version")" = "$V"
-      - name: Download the core and the tariff packs
+      - name: Download the core, the tariff packs and the photo pack
         run: |
           hts/release_files.sh "$CORE_RELEASE" python-bundle/zeiban_bundle zeiban.bin zeiban.json
           # shellcheck disable=SC2046
-          hts/release_files.sh "$CORE_RELEASE" rel $(for n in $TARIFFS; do echo "tariff-$n.json tariff-$n.bin"; done)
+          hts/release_files.sh "$CORE_RELEASE" rel vision.json vision.bin $(for n in $TARIFFS; do echo "tariff-$n.json tariff-$n.bin"; done)
           cp LICENSE NOTICE python-bundle/zeiban_bundle/
       - name: Build the data wheels
         run: |
@@ -156,6 +157,12 @@ jobs:
             sed -i "s/NAME/$n/g; s/^version = \"0.0.0\"/version = \"$V\"/" "$d/pyproject.toml" "$d/README.md"
             python -m build --wheel --outdir dist-tariffs "$d"
           done
+          # 画像パックも、小包と同じフォルダ（zeiban_tariffs）に入れる。zeiban は、そこから探す
+          d="$RUNNER_TEMP/vision"
+          cp -r python-vision "$d" && mkdir "$d/zeiban_tariffs" && cp rel/vision.json rel/vision.bin "$d/zeiban_tariffs/"
+          cp LICENSE NOTICE "$d/"
+          sed -i "s/^version = \"0.0.0\"/version = \"$V\"/" "$d/pyproject.toml"
+          python -m build --wheel --outdir dist-tariffs "$d"
           ls -l dist dist-tariffs
       - uses: actions/upload-artifact@v6
         with:
@@ -210,7 +217,7 @@ jobs:
       - name: Tariff packs (two packs, missing packs, opt-in download)
         shell: bash
         run: |
-          python -m pip install --no-index --find-links dist "zeiban[us,eu]"
+          python -m pip install --no-index --find-links dist "zeiban[us,eu,vision]"
           # 入れた 2 つの小包で答える。それから、入れたコアと小包を 1 つのフォルダに集めて、tariff_test に渡す
           python -c "
           import glob, os, shutil, zeiban, zeiban_bundle
@@ -220,9 +227,11 @@ jobs:
           os.makedirs('tsrc')
           for f in ('zeiban.json', 'zeiban.bin'): shutil.copy(os.path.join(zeiban_bundle.path(), f), 'tsrc')
           for d in zeiban.tariff_dirs():
-              for f in glob.glob(os.path.join(d, 'tariff-*')): shutil.copy(f, 'tsrc')
+              for f in glob.glob(os.path.join(d, 'tariff-*')) + glob.glob(os.path.join(d, 'vision.*')): shutil.copy(f, 'tsrc')
           print(sorted(os.listdir('tsrc')))"
-          python python/tests/tariff_test.py "$(python -c 'import zeiban; print(zeiban.find_bin())')" tsrc
+          BIN="$(python -c 'import zeiban; print(zeiban.find_bin())')"
+          python python/tests/tariff_test.py "$BIN" tsrc
+          python python/tests/vision_test.py "$BIN" tsrc
 
   musl-test:
     needs: [linux, bundle]
@@ -256,10 +265,10 @@ jobs:
           pattern: wheels-*
           merge-multiple: true
           path: wheels
-      - name: Download the core, the tariff packs and zeiban.wasm
+      - name: Download the core, the tariff packs, the photo pack and zeiban.wasm
         run: |
           # shellcheck disable=SC2046
-          hts/release_files.sh "$CORE_RELEASE" rel zeiban.json zeiban.bin zeiban.wasm $(for n in $TARIFFS; do echo "tariff-$n.json tariff-$n.bin"; done)
+          hts/release_files.sh "$CORE_RELEASE" rel zeiban.json zeiban.bin zeiban.wasm vision.json vision.bin $(for n in $TARIFFS; do echo "tariff-$n.json tariff-$n.bin"; done)
       - name: Build the npm packages
         run: |
           python3 hts/npm_pkgs.py wheels rel npm-dist
@@ -293,14 +302,16 @@ jobs:
           P=$(node -p "(process.platform === 'win32' ? 'windows' : process.platform) + '-' + process.arch")
           mkdir app && cd app && npm init -y > /dev/null
           # 登録先に繋がない: ほかの OS・CPU の zeiban-bin-* は取れずに飛ばされ、この機械の分は手元の .tgz から入る
-          npm install --registry http://127.0.0.1:9 --fetch-retries=0 "../npm-dist/zeiban-$V.tgz" "../npm-dist/zeiban-bin-$P-$V.tgz" "../npm-dist/zeiban-tariff-us-$V.tgz" "../npm-dist/zeiban-tariff-eu-$V.tgz"
-          cp ../js/tests/npm_check.mjs .
+          npm install --registry http://127.0.0.1:9 --fetch-retries=0 "../npm-dist/zeiban-$V.tgz" "../npm-dist/zeiban-bin-$P-$V.tgz" "../npm-dist/zeiban-tariff-us-$V.tgz" "../npm-dist/zeiban-tariff-eu-$V.tgz" "../npm-dist/zeiban-vision-$V.tgz"
+          cp ../js/tests/npm_check.mjs ../js/tests/vision_check.mjs .
       - name: Check
         shell: bash
         working-directory: app
         run: |
           node npm_check.mjs
           bun npm_check.mjs
+          node vision_check.mjs
+          bun vision_check.mjs
           ZEIBAN_BIN=no-such-zeiban node npm_check.mjs wasm
           echo '{"name": "Womens tote bag", "tariff": "eu"}' | npx zeiban | head -c 80; echo
 
@@ -346,10 +357,28 @@ jobs:
         with:
           skip-existing: true
 
+  publish-vision:
+    name: Publish zeiban-vision to PyPI
+    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.publish && inputs.revision == '') || (github.event_name == 'release' && !contains(github.event.release.tag_name, '-')) }}
+    needs: [publish-bundle]
+    runs-on: ubuntu-latest
+    environment: pypi-vision
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: tariff-wheels
+          path: all
+      - run: mkdir dist && mv all/zeiban_vision-*.whl dist/ && ls -l dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
+
   publish:
     name: Publish zeiban to PyPI
     if: ${{ (github.event_name == 'workflow_dispatch' && inputs.publish && inputs.revision == '') || (github.event_name == 'release' && !contains(github.event.release.tag_name, '-')) }}
-    needs: [publish-bundle, publish-tariffs]
+    needs: [publish-bundle, publish-tariffs, publish-vision]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -391,7 +420,7 @@ jobs:
           npm --version
       - name: Publish
         run: |
-          for f in npm-dist/zeiban-bin-*.tgz npm-dist/zeiban-tariff-*.tgz npm-dist/zeiban-[0-9]*.tgz; do
+          for f in npm-dist/zeiban-bin-*.tgz npm-dist/zeiban-tariff-*.tgz npm-dist/zeiban-vision-*.tgz npm-dist/zeiban-[0-9]*.tgz; do
             d="$RUNNER_TEMP/$(basename "$f" .tgz)"
             mkdir -p "$d" && tar -xzf "$f" -C "$d"
             (
@@ -419,7 +448,7 @@ jobs:
       - name: Download the core, the tariff packs and the tokenizers
         run: |
           # shellcheck disable=SC2046
-          hts/release_files.sh "$CORE_RELEASE" hf zeiban.bin zeiban.json tokenizer.json bmx-tokenizer.json $(for n in $TARIFFS; do echo "tariff-$n.json tariff-$n.bin"; done)
+          hts/release_files.sh "$CORE_RELEASE" hf zeiban.bin zeiban.json tokenizer.json bmx-tokenizer.json vision.json vision.bin $(for n in $TARIFFS; do echo "tariff-$n.json tariff-$n.bin"; done)
       - name: Upload
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
