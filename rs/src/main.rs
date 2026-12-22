@@ -44,6 +44,8 @@ mod enc;
 mod enc_g;
 #[cfg(not(target_arch = "wasm32"))]
 mod huff;
+#[cfg(not(target_arch = "wasm32"))]
+mod image_in;
 mod tok;
 #[cfg(not(target_arch = "wasm32"))]
 mod vision;

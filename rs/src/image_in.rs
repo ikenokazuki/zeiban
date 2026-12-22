@@ -1,0 +1,288 @@
+// 画像の読み取り: 要求の base64 → 画像ファイルの中身（JPEG・PNG・WebP）→ 224 x 224 の RGB。
+// 縮め方は学習のとき（Pillow の thumbnail((256, 256), BICUBIC) → resize((224, 224), BICUBIC)）と同じ手順にする。
+use crate::vision::SIDE;
+use anyhow::{bail, ensure, Context, Result};
+use image::{metadata::Orientation, DynamicImage, ImageDecoder, ImageReader, Limits};
+use std::io::Cursor;
+
+const MAX_BYTES: usize = 20 << 20;
+const MAX_PIXELS: u64 = 25_000_000;
+const THUMB: usize = 256;
+
+/// base64（標準・URL 用のどちらの文字でもよい）→ 中身。`data:image/jpeg;base64,` の頭・空白・改行・終わりの = は読み飛ばす
+pub fn from_base64(s: &str) -> Result<Vec<u8>> {
+    let s = match s.strip_prefix("data:") {
+        Some(r) => r.split_once(";base64,").context("imageBase64: data: の形が base64 でない")?.1,
+        None => s,
+    };
+    ensure!(s.len() / 4 * 3 <= MAX_BYTES + MAX_BYTES / 16, "画像が大きすぎる（上限 {} MB）", MAX_BYTES >> 20);
+    let (mut out, mut acc, mut n, mut end) = (Vec::with_capacity(s.len() / 4 * 3 + 3), 0u32, 0u32, false);
+    for c in s.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b' ' | b'\r' | b'\n' | b'\t' => continue,
+            b'=' => {
+                end = true;
+                continue;
+            }
+            _ => bail!("imageBase64 が base64 でない"),
+        };
+        ensure!(!end, "imageBase64 が base64 でない");
+        acc = acc << 6 | v as u32;
+        n += 6;
+        if n >= 8 {
+            n -= 8;
+            out.push((acc >> n) as u8);
+        }
+    }
+    ensure!(n < 6 && !out.is_empty(), "imageBase64 が base64 でない（途中で切れている）");
+    ensure!(out.len() <= MAX_BYTES, "画像が大きすぎる（上限 {} MB）", MAX_BYTES >> 20);
+    Ok(out)
+}
+
+struct Rgb {
+    w: usize,
+    h: usize,
+    p: Vec<u8>,
+}
+
+/// 画像ファイルの中身 → 224 x 224 の RGB。向きの情報に従って回し、透明な部分は白にする
+pub fn rgb224(bytes: &[u8]) -> Result<Vec<u8>> {
+    // 画像の部品の中の異常（パニック）で、プロセスごと落ちないようにする
+    match std::panic::catch_unwind(|| read(bytes)) {
+        Ok(r) => r,
+        Err(_) => bail!("画像が読めない"),
+    }
+}
+
+fn read(bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut dec = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?.into_decoder().context("画像が読めない（JPEG・PNG・WebP だけ）")?;
+    let (w, h) = dec.dimensions();
+    ensure!(w > 0 && h > 0, "画像の大きさが 0");
+    ensure!(w as u64 * h as u64 <= MAX_PIXELS, "画像の画素が多すぎる（{w} x {h}。上限 {} 万画素）", MAX_PIXELS / 10_000);
+    let mut lim = Limits::default();
+    lim.max_alloc = Some(MAX_PIXELS * 16);
+    dec.set_limits(lim)?;
+    let turn = dec.orientation().unwrap_or(Orientation::NoTransforms);
+    let im = DynamicImage::from_decoder(dec).context("画像が読めない")?;
+    let (w, h) = (w as usize, h as usize);
+    let p = if im.color().has_alpha() {
+        let a = im.into_rgba8();
+        a.as_raw().chunks_exact(4).flat_map(|c| [c[0], c[1], c[2]].map(|v| ((v as u32 * c[3] as u32 + 255 * (255 - c[3] as u32) + 127) / 255) as u8)).collect()
+    } else {
+        im.into_rgb8().into_raw()
+    };
+    // 縮めてから回す（縦横が入れ替わるだけで、結果は回してから縮めるのと同じ）
+    let t = oriented(thumbnail(Rgb { w, h, p }), turn);
+    Ok(resize(&t, SIDE, SIDE, t.w as f64, t.h as f64).p)
+}
+
+fn oriented(im: Rgb, turn: Orientation) -> Rgb {
+    if turn == Orientation::NoTransforms {
+        return im;
+    }
+    let mut d = DynamicImage::ImageRgb8(image::RgbImage::from_raw(im.w as u32, im.h as u32, im.p).expect("大きさは合っている"));
+    d.apply_orientation(turn);
+    Rgb { w: d.width() as usize, h: d.height() as usize, p: d.into_rgb8().into_raw() }
+}
+
+// Pillow の Image.thumbnail((256, 256), BICUBIC, reducing_gap=2.0)
+fn thumbnail(im: Rgb) -> Rgb {
+    if im.w <= THUMB && im.h <= THUMB {
+        return im;
+    }
+    let (w, h, m) = (im.w as f64, im.h as f64, THUMB as f64);
+    let aspect = w / h;
+    // 縦横比がいちばん近くなる整数（切り捨てか切り上げ。同点は切り捨て）
+    let near = |x: f64, d: &dyn Fn(f64) -> f64| if d(x.ceil()) < d(x.floor()) { x.ceil() } else { x.floor() }.max(1.0) as usize;
+    let (tw, th) = if 1.0 >= aspect {
+        (near(m * aspect, &|n| (aspect - n / m).abs()), THUMB)
+    } else {
+        (THUMB, near(m / aspect, &|n| if n == 0.0 { 0.0 } else { (aspect - m / n).abs() }))
+    };
+    // 2 倍より細かい分は、先に整数倍の平均で縮める
+    let f = |a: usize, b: usize| ((a as f64 / b as f64 / 2.0) as usize).max(1);
+    let (fx, fy) = (f(im.w, tw), f(im.h, th));
+    if fx > 1 || fy > 1 {
+        let r = reduce(&im, fx, fy);
+        return resize(&r, tw, th, w / fx as f64, h / fy as f64);
+    }
+    resize(&im, tw, th, w, h)
+}
+
+// fx x fy 個ごとの平均（端の余りは、ある分だけの平均）
+fn reduce(im: &Rgb, fx: usize, fy: usize) -> Rgb {
+    let (w, h) = (im.w.div_ceil(fx), im.h.div_ceil(fy));
+    let mut p = Vec::with_capacity(w * h * 3);
+    let mut sum = vec![0u32; w * 3];
+    for rows in im.p.chunks(im.w * 3 * fy) {
+        sum.fill(0);
+        for r in rows.chunks_exact(im.w * 3) {
+            for (s, b) in sum.chunks_exact_mut(3).zip(r.chunks(fx * 3)) {
+                for c in b.chunks_exact(3) {
+                    s.iter_mut().zip(c).for_each(|(s, c)| *s += *c as u32);
+                }
+            }
+        }
+        let ny = rows.len() / (im.w * 3);
+        for (i, s) in sum.iter().enumerate() {
+            let n = ((im.w - i / 3 * fx).min(fx) * ny) as u32;
+            p.push(((s + n / 2) / n) as u8);
+        }
+    }
+    Rgb { w, h, p }
+}
+
+// 双三次（a = -0.5）。縮めるときは、範囲を倍率の分だけ広げる。先に横、次に縦（間も 8 ビットに丸める。Pillow と同じ）。
+// もとの (0, 0)..(bw, bh) の範囲を w x h にする
+fn resize(im: &Rgb, w: usize, h: usize, bw: f64, bh: f64) -> Rgb {
+    let x = Rgb { w, h: im.h, p: if w == im.w && bw == w as f64 { im.p.clone() } else { pass(&im.p, im.w, 3, im.h, im.w * 3, w, bw) } };
+    let p = if h == im.h && bh == h as f64 { x.p } else { pass(&x.p, x.h, x.w * 3, 1, 0, h, bh) };
+    Rgb { w, h, p }
+}
+
+// 並び p の、間が step の n 個 → m 個。横: 1 画素（3 色）ずつ・行ごと。縦: 1 行（step 個）ずつ
+#[allow(clippy::too_many_arguments)]
+fn pass(p: &[u8], n: usize, step: usize, lines: usize, stride: usize, m: usize, span: f64) -> Vec<u8> {
+    let scale = span / m as f64;
+    let fs = scale.max(1.0);
+    let cubic = |x: f64| {
+        let x = x.abs();
+        if x < 1.0 {
+            (1.5 * x - 2.5) * x * x + 1.0
+        } else if x < 2.0 {
+            ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0
+        } else {
+            0.0
+        }
+    };
+    let coef: Vec<(usize, Vec<f32>)> = (0..m)
+        .map(|i| {
+            let c = (i as f64 + 0.5) * scale;
+            let lo = ((c - 2.0 * fs + 0.5) as isize).max(0) as usize;
+            let hi = ((c + 2.0 * fs + 0.5) as usize).min(n);
+            let w: Vec<f64> = (lo..hi).map(|j| cubic((j as f64 + 0.5 - c) / fs)).collect();
+            let s: f64 = w.iter().sum();
+            (lo, w.iter().map(|x| (x / s) as f32).collect())
+        })
+        .collect();
+    let mut out = Vec::with_capacity(lines * m * step);
+    let mut acc = vec![0f32; step];
+    for l in 0..lines {
+        let line = &p[l * stride..];
+        for (lo, w) in &coef {
+            acc.fill(0.5);
+            for (j, k) in w.iter().enumerate() {
+                let src = &line[(lo + j) * step..][..step];
+                acc.iter_mut().zip(src).for_each(|(a, s)| *a += k * *s as f32);
+            }
+            out.extend(acc.iter().map(|a| *a as u8)); // 負は 0、255 を超えれば 255
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{ImageBuffer, ImageFormat, Rgb as Px, Rgba};
+
+    fn sample(w: usize, h: usize) -> Rgb {
+        let p = (0..w * h).flat_map(|i| { let (x, y) = (i % w, i / w); [((x * 7 + y * 3) % 256) as u8, ((x * x / 50 + y) % 256) as u8, if (x / 9 ^ y / 7) & 1 == 1 { 220 } else { 20 }] }).collect();
+        Rgb { w, h, p }
+    }
+
+    fn file(im: &DynamicImage, f: ImageFormat) -> Vec<u8> {
+        let mut b = Cursor::new(Vec::new());
+        im.write_to(&mut b, f).unwrap();
+        b.into_inner()
+    }
+
+    fn png(im: Rgb) -> Vec<u8> {
+        file(&DynamicImage::ImageRgb8(ImageBuffer::from_raw(im.w as u32, im.h as u32, im.p).unwrap()), ImageFormat::Png)
+    }
+
+    // 期待値は Pillow 12.1.1（thumbnail((256, 256), BICUBIC) → resize((224, 224), BICUBIC)）の、下の 6 か所の値
+    #[test]
+    fn test_resize_matches_pillow() {
+        let at = [(0, 0), (223, 223), (5, 100), (111, 112), (200, 17), (60, 199)];
+        for (w, h, size, want) in [
+            (640, 480, (256, 192), [[9, 1, 20], [18, 170, 77], [251, 219, 212], [132, 223, 235], [14, 205, 0], [184, 137, 99]]),
+            (1500, 1100, (256, 188), [[27, 3, 16], [195, 137, 65], [208, 12, 99], [220, 148, 120], [184, 117, 137], [139, 155, 121]]),
+            (90, 60, (90, 60), [[0, 0, 20], [33, 217, 220], [91, 26, 230], [143, 69, 71], [61, 132, 27], [70, 64, 220]]),
+            (4000, 10, (256, 1), [[82, 6, 113], [93, 120, 120], [155, 203, 120], [127, 128, 120], [128, 134, 118], [143, 139, 122]]),
+            (300, 2100, (37, 256), [[34, 5, 73], [164, 133, 141], [56, 174, 122], [108, 226, 108], [60, 87, 120], [77, 216, 121]]),
+        ] {
+            let t = thumbnail(sample(w, h));
+            assert_eq!((t.w, t.h), size, "{w} x {h}");
+            let got = rgb224(&png(sample(w, h))).unwrap();
+            assert_eq!(got.len(), 224 * 224 * 3);
+            for ((x, y), v) in at.iter().zip(want) {
+                for (c, v) in v.iter().enumerate() {
+                    let g = got[(y * 224 + x) * 3 + c] as i32;
+                    assert!((g - v).abs() <= 2, "{w} x {h} ({x}, {y}) {c}: {g} ≠ {v}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_alpha_becomes_white_and_16_bit_is_read() {
+        let a: ImageBuffer<Rgba<u8>, _> = ImageBuffer::from_fn(300, 200, |x, _| if x < 150 { Rgba([10, 20, 30, 0]) } else { Rgba([10, 20, 30, 255]) });
+        for f in [ImageFormat::Png, ImageFormat::WebP] {
+            let p = rgb224(&file(&DynamicImage::ImageRgba8(a.clone()), f)).unwrap();
+            assert_eq!((&p[..3], &p[223 * 3..224 * 3]), (&[255u8, 255, 255][..], &[10u8, 20, 30][..]), "{f:?}");
+        }
+        let d: ImageBuffer<Px<u16>, _> = ImageBuffer::from_pixel(40, 40, Px([65535, 0, 32896]));
+        assert_eq!(rgb224(&file(&DynamicImage::ImageRgb16(d), ImageFormat::Png)).unwrap()[..3], [255, 0, 128]);
+        let g: ImageBuffer<image::Luma<u8>, _> = ImageBuffer::from_pixel(40, 40, image::Luma([77]));
+        assert_eq!(rgb224(&file(&DynamicImage::ImageLuma8(g), ImageFormat::Jpeg)).unwrap()[..3], [77, 77, 77]);
+    }
+
+    // 向き 6（右に 90 度回して見る）の JPEG: 左が赤・右が青の横長 → 上が赤・下が青
+    #[test]
+    fn test_exif_orientation() {
+        let a: ImageBuffer<Px<u8>, _> = ImageBuffer::from_fn(320, 160, |x, _| if x < 160 { Px([250, 0, 0]) } else { Px([0, 0, 250]) });
+        let j = file(&DynamicImage::ImageRgb8(a), ImageFormat::Jpeg);
+        let exif = [&b"\xff\xe1\x00\x22Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0"[..]].concat();
+        let p = rgb224(&[&j[..2], &exif, &j[2..]].concat()).unwrap();
+        let px = |x: usize, y: usize| (p[(y * 224 + x) * 3] > 200, p[(y * 224 + x) * 3 + 2] > 200);
+        assert_eq!([px(5, 5), px(218, 5), px(5, 218), px(218, 218)], [(true, false), (true, false), (false, true), (false, true)]);
+    }
+
+    #[test]
+    fn test_broken_images_are_errors() {
+        let p = png(sample(400, 300));
+        assert!(rgb224(&p[..p.len() / 2]).is_err() && rgb224(&p[..20]).is_err() && rgb224(b"").is_err() && rgb224(b"GIF89a\x01\0\x01\0\0\0\0").is_err());
+        let mut big = p.clone();
+        big[16..24].copy_from_slice(&[0, 0, 0x40, 0, 0, 0, 0x40, 0]); // 16,384 x 16,384 と偽る（検査の和が合わなくても、大きさで断る前に読まない）
+        assert!(rgb224(&big).is_err());
+        // 途中の 1 バイトを壊しても落ちない（読めることも、エラーになることもある）
+        let j = file(&image::load_from_memory(&p).unwrap(), ImageFormat::Jpeg);
+        let w = file(&image::load_from_memory(&p).unwrap(), ImageFormat::WebP);
+        for f in [&p, &j, &w] {
+            for i in (0..f.len()).step_by(f.len() / 60 + 1) {
+                let mut b = f.to_vec();
+                b[i] ^= 0x5a;
+                let _ = rgb224(&b);
+                let _ = rgb224(&f[..i]);
+            }
+        }
+    }
+
+    #[test]
+    fn test_base64() {
+        for s in ["AAEC/f7/", "data:image/png;base64,AAEC/f7/", "AAEC\r\n_f7_", " AAEC/f7/ "] {
+            assert_eq!(from_base64(s).unwrap(), [0, 1, 2, 253, 254, 255], "{s}");
+        }
+        assert_eq!((from_base64("AAE=").unwrap(), from_base64("AA==").unwrap(), from_base64("AAE").unwrap()), (vec![0, 1], vec![0], vec![0, 1]));
+        for s in ["", "A", "AA*A", "AA=A", "https://example.com/a.jpg", "/etc/hostname.jpg", "data:image/png,AAEC", "data:image/png;base64,"] {
+            assert!(from_base64(s).is_err(), "{s}");
+        }
+        assert!(from_base64(&"A".repeat(30 << 20)).is_err());
+    }
+}
