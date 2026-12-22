@@ -111,6 +111,16 @@ the training split of the UK Advance Tariff Rulings listed above while keeping
 the core frozen and disabling 8- and 10-digit `doc_leaf` lexical remapping (in
 v0.8.0 they were the average of the US nodes under the same 6 digits).
 
+From v0.10.0, the photo pack (vision.json and vision.bin, distributed as
+release assets, on Hugging Face and in the zeiban-vision packages) contains
+weights derived from the vision tower of google/siglip2-base-patch16-224
+(https://huggingface.co/google/siglip2-base-patch16-224, revision 75de2d55),
+distributed under the Apache License, Version 2.0. Changes: the text tower was
+removed, a head that outputs one vector per tariff level was added, the model
+was fine-tuned for tariff classification on product photos and texts from
+Shopify/product-catalogue (listed above, Apache License, Version 2.0), and the
+matrices were quantized to 4 bits. The photos are not redistributed.
+
 Part of the training data was written or labelled with large language models
 (Anthropic Claude Haiku 5.5 and Google Gemini Decision 1).
 

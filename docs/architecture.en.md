@@ -71,6 +71,14 @@ Besides the section table, the manifest (`zeiban.json`) has:
 
 A single bundle from v0.7.x (a `zeiban.bin` whose manifest has no `treeId`) still loads as before; no packs are looked for then.
 
+### Photo pack (`vision.json`, `vision.bin`)
+
+Needed only for photos. It holds the image side of `google/siglip2-base-patch16-224` (12 layers, width 768) and a head that gives one 256-dimensional vector for each of the 2-, 4-, 6-, 8- and 10-digit levels. The matrices are 4-bit and each one is further compressed with a Huffman code (`huff8`: `46.8 MB` to `34.0 MB`, without changing a single value). The other 2.1 MB are per-row scales, biases and normalization.
+
+- Unlike the core it is not memory-mapped. Matrices are read from the file one at a time and unpacked into the same buffer. Unpacking takes about 0.05 s per photo, and resident memory barely grows.
+- It is read only when `coreSha256` in its manifest equals `sha256` in the core's manifest (the photo vectors were trained against that core's vectors).
+- `hts/vision_pack.py` builds it from the training output and checks after writing that every value is the same.
+
 ## From text to answer
 
 1. **Build the text.** The input fields become `title: name | material: material | category: categories | description: description`.
@@ -82,6 +90,15 @@ A single bundle from v0.7.x (a `zeiban.bin` whose manifest has no `treeId`) stil
    - **US** (no `decode`): the leaf with the highest 5-level sum is first, and `sixDigit` is its first 6 digits. This is the v0.7.0 computation. For **Japanese input** (kana and kanji make up at least 20% of the characters), the US uses the EU way (`hs6`) instead.
    - **EU** (`decode: hs6`): the 6 digits are chosen from the 2/4/6-digit levels alone, giving the same 6 digits as the no-pack answer. The 8/10-digit sums are normalized among the leaves of the same 6-digit code, and the best leaf within the chosen 6 digits is first.
 6. **Add confidence, questions and duty rates**, and respond.
+
+### With a photo
+
+1. The photo is scaled to 224 × 224 the way the training did it (long side to 256, then both sides to 224; bicubic). It is turned according to its EXIF orientation, and transparent parts become white.
+2. The image reader gives one vector per level (2, 4, 6, 8 and 10 digits).
+3. The text alone is scored once, and that decides the weight of the photo at each level (0 to 2.5): the more the text hesitates, the larger. In requests that use the US pack, levels where the text alone is already confident ignore the photo.
+4. The weighted photo vector is added to the text vector, the length is set back to 1, and scoring runs again. Questions and confidence then work as they do for text.
+
+The weights come from the scores before `prefix`, `skip` and `attrs` are applied, so answering a question does not change them. The 8- and 10-digit levels of tariffs other than the US are scored with the vector without the photo.
 
 ### Confidence
 

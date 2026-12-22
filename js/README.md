@@ -4,7 +4,7 @@ Predicts HS codes for a product text: the 6-digit HS code, and with a tariff pac
 
 This package is the npm build of [zeiban](https://github.com/ikenokazuki/zeiban): the model data (`zeiban.bin`, 75 MB, and `zeiban.json`), a small wrapper with no dependencies, and two ways to run the model:
 
-- **The native executable** (about 1 MB). npm installs the one for your OS and CPU as an optional dependency (`zeiban-bin-linux-x64`, `-linux-arm64`, `-darwin-x64`, `-darwin-arm64`, `-windows-x64`). It is used when present.
+- **The native executable** (about 2 MB). npm installs the one for your OS and CPU as an optional dependency (`zeiban-bin-linux-x64`, `-linux-arm64`, `-darwin-x64`, `-darwin-arm64`, `-windows-x64`). It is used when present.
 - **WebAssembly** (`zeiban.wasm`, 0.6 MB), the fallback: on other platforms, with `--omit=optional`, and in browsers.
 
 It runs in Node 18+, Bun and Deno, and (WebAssembly only) in browsers.
@@ -20,6 +20,7 @@ The download is about 60 MB, because the model data is included. This gives the 
 ```sh
 npm install zeiban-tariff-us    # US HTS
 npm install zeiban-tariff-eu    # EU CN (8 digits) and TARIC (10 digits)
+npm install zeiban-vision       # product photos (the photo pack, 36 MB)
 ```
 
 ## Use
@@ -37,6 +38,14 @@ console.log(r.hsCode.code, r.sixDigitConfidence, r.units);   // 6109100012 ... [
 - Nothing is downloaded unless you ask for it: with `open(undefined, undefined, { download: true })`, `await z.classifyAsync(request)` (or `await z.ensure(['eu'])`) fetches a missing pack from the GitHub release, checks its SHA-256 against the model data, and keeps it in `ZEIBAN_CACHE` (default `~/.cache/zeiban`).
 - `z.engine` tells which way it runs (`'native'` or `'wasm'`). `open(dir, wasm, { engine: 'wasm' })` forces WebAssembly; `engine: 'native'` fails when there is no executable. `ZEIBAN_BIN` points to an executable of your own. `z.close()` stops the executable (it also stops when your program ends).
 - To use another bundle (for example one built for a newer HTS revision), pass its folder: `open('my-bundle')`.
+
+With `zeiban-vision` installed, pass a photo of the product next to the request, as a path or as a `Uint8Array` with a JPEG, PNG or WebP file:
+
+```js
+const r = z.classify({ name: 'Tote bag', tariff: 'us' }, 5, { image: 'photo.jpg' });
+```
+
+The photo helps when all you have is a short product name (top-1 at 6 digits on 650 held-out e-commerce products: `0.386` → `0.480`). With a good description the gain is small (`0.511` → `0.526`, within the noise), and a photo also breaks some answers that were right. [Details and limits](https://github.com/ikenokazuki/zeiban/blob/main/README.en.md#adding-a-photo). Without the pack this throws an error with `missingVision` set. Photos need the native executable; WebAssembly does not read them.
 
 Where there is no file system (a browser, an edge runtime), pass the three files as `Uint8Array`s instead:
 

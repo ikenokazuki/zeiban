@@ -44,10 +44,12 @@ pip install zeiban              # Python, up to 6 digits: the native binary insi
 pip install "zeiban[us]"        # + US HTS (10 digits)
 pip install "zeiban[eu]"        # + EU CN (8 digits) and TARIC (10 digits)
 pip install "zeiban[us,eu]"     # both
+pip install "zeiban[us,vision]" # US + product photos (the photo pack, 36 MB)
 
 npm install zeiban              # JavaScript, up to 6 digits
 npm install zeiban-tariff-us    # + US
 npm install zeiban-tariff-eu    # + EU
+npm install zeiban-vision       # + product photos (the photo pack)
 ```
 
 ```python
@@ -262,6 +264,37 @@ echo '{"name": "Womens tote bag", "tariff": "us", "skip": ["420292", "420291", "
 `"questionMode": "prefix"` asks the split of the tree directly (a bundle without an attribute table, i.e. one from an earlier version, always answers in this form): going down from the top level, it asks the first level whose confidence is below `0.7`, with up to 30 options. `"confirm": true` asks from the top level without skipping confident levels.
 
 Every call returns an answer and the binary keeps no state. The question is an extra field; it can be ignored if only the top answer is needed.
+
+### Adding a photo
+
+With the photo pack (`vision.json` and `vision.bin`, `36.2 MB` together), zeiban uses a photo of the product together with the text. The photo is read on your CPU and is not sent anywhere.
+
+```python
+r = z.classify({'name': 'Tote bag', 'tariff': 'us'}, image='photo.jpg')   # a path, or the bytes of a JPEG, PNG or WebP file
+```
+
+```js
+const r = z.classify({ name: 'Tote bag', tariff: 'us' }, 5, { image: 'photo.jpg' }); // a path or a Uint8Array
+```
+
+**It helps most when all you have is a short product name.** Measured with the original photos of 650 e-commerce products not used in training (top-1 at 6 digits; the labels were given by a large language model that read **the text only**, not by people):
+
+| Input | Items | Text only | With the photo | Difference in points (95% interval) |
+|---|---|---|---|---|
+| Name only | 218 with a reliable label | `0.601` | **`0.752`** | `+15.1` (`+9.2` to `+21.1`) |
+| Name only | all 650 | `0.386` | **`0.480`** | `+9.4` (`+6.5` to `+12.5`) |
+| Name and description | 218 with a reliable label | `0.771` | `0.835` | `+6.4` (`+0.5` to `+11.9`) |
+| Name and description | all 650 | `0.511` | `0.526` | `+1.5` (`−1.9` to `+4.8`) |
+
+- **With a good description the gain is small**, and over all 650 items it is not clear that there is one.
+- **A photo also breaks some answers.** Of the 218 items, with the name only it fixed `41` and broke `8`; with a description it fixed `30` and broke `16`.
+- With the US pack the photo is used for all ten digits (name only, 10 digits, the 218 items: `0.450` → `0.569`). For other tariffs and without a pack it is used up to 6 digits; its effect on their 8 and 10 digits has not been measured.
+- Japanese product names work too, but the effect has not been measured in Japanese.
+- One photo adds `0.43 s` (median, AVX2, two threads). Peak resident memory is about `115 MB` with 1000 × 1000 photos (`108 MB` with text only). Photos above 10 megapixels take it to about `200 MB` while they are being opened.
+- When you call again to answer a question, pass the same photo again (the last one is remembered and not computed twice).
+- One photo per request, up to `20 MB` and `25` megapixels. The name is still required.
+- In the request JSON the field is `imageBase64` (the base64 of the file). Paths and URLs are not accepted there, so a request from outside cannot make zeiban read a local file. `image` in Python and JavaScript is an argument of the call, not a field of the request.
+- Without the photo pack the answer is `{"error": "…", "missingVision": true}` (`MissingVision` in pip, an error carrying `missingVision` in npm). WebAssembly cannot use photos.
 
 ### Japanese names
 

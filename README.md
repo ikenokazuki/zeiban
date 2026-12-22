@@ -44,10 +44,12 @@ pip install zeiban              # Python。6 桁まで。実行ファイル入�
 pip install "zeiban[us]"        # ＋米国の HTS（10 桁）
 pip install "zeiban[eu]"        # ＋EU の CN（8 桁）・TARIC（10 桁）
 pip install "zeiban[us,eu]"     # 両方
+pip install "zeiban[us,vision]" # 米国＋商品の写真（画像パック 36 MB）
 
 npm install zeiban              # JavaScript。6 桁まで
 npm install zeiban-tariff-us    # ＋米国
 npm install zeiban-tariff-eu    # ＋EU
+npm install zeiban-vision       # ＋商品の写真（画像パック）
 ```
 
 ```python
@@ -147,6 +149,7 @@ echo '{"name": "メンズ 半袖 Tシャツ", "material": "綿100% ニット", "
 | `material` | 素材（任意） |
 | `categories` | 店の付けた分類。文か、文の並び（任意） |
 | `description` | 説明（任意） |
+| `imageBase64` | 商品の写真。JPEG・PNG・WebP のファイルの中身を base64 にしたもの（任意。画像パックが要る。下の「写真を足す」） |
 | `prefix` | もう分かっている頭の桁。2・4・6・8・10 桁の数字（任意。下の「質問と呼び直し」） |
 | `attrs` | 属性の質問への答え（例: `{"material": "textile_cotton"}` や `{"material": ["..."]}`、`null` で飛ばす。任意） |
 | `skip` | 候補から外す頭の桁の並び（2・4・6・8・10 桁の数字）。質問で「どれでもない」を選んだときに、その `noneOfThese.skip` をそのまま渡す（任意） |
@@ -267,6 +270,37 @@ echo '{"name": "Womens tote bag", "tariff": "us", "skip": ["420292", "420291", "
 `"questionMode": "prefix"` を渡すと、木の分かれ目をそのまま聞く形になる（属性表の無い、前の版の一式でもこの形になる）: 頭の桁から順に見て、確度が `0.7` より低い最初の段を、最大 30 択で聞く。`"confirm": true` を足すと、確度の高い段も飛ばさずに頭から聞く。
 
 1 回の呼び出しで必ず答えが返り、実行ファイルは状態を持たない。質問は追加の欄なので、無視して 1 位だけを使ってもよい。
+
+### 写真を足す
+
+画像パック（`vision.json`・`vision.bin`、合わせて `36.2 MB`）を入れると、商品の写真も合わせて答える。写真も手元の CPU だけで読み、外には送らない。
+
+```python
+r = z.classify({'name': 'Tote bag', 'tariff': 'us'}, image='photo.jpg')   # パスか、JPEG・PNG・WebP の中身の bytes
+```
+
+```js
+const r = z.classify({ name: 'Tote bag', tariff: 'us' }, 5, { image: 'photo.jpg' }); // パスか Uint8Array
+```
+
+**短い商品名しか無いときに、よく効く。** 学習に使っていない通販の商品 650 品の、元の写真で測った（6 桁の 1 位。正解は、大きな言語モデルが**文字だけを読んで**付けたラベルで、人が付けたものではない）。
+
+| 入力 | 品 | 文字だけ | 写真も | 差（95% 区間） |
+|---|---|---|---|---|
+| 商品名だけ | ラベルの確かな 218 品 | `0.601` | **`0.752`** | `+15.1`（`+9.2`〜`+21.1`）ポイント |
+| 商品名だけ | 650 品すべて | `0.386` | **`0.480`** | `+9.4`（`+6.5`〜`+12.5`） |
+| 商品名＋説明 | ラベルの確かな 218 品 | `0.771` | `0.835` | `+6.4`（`+0.5`〜`+11.9`） |
+| 商品名＋説明 | 650 品すべて | `0.511` | `0.526` | `+1.5`（`−1.9`〜`+4.8`） |
+
+- **説明が十分にあるときは、効果が小さい。** 650 品すべてでは、良くなったとは言い切れない。
+- **写真で答えが悪くなる品もある。** ラベルの確かな 218 品で、商品名だけでは直った品 `41`・外れた品 `8`、説明つきでは直った品 `30`・外れた品 `16`。
+- 米国の小包では、10 桁まで写真を使う（商品名だけの 10 桁は、218 品で `0.450` → `0.569`）。ほかの国と、小包なしでは、6 桁までに使う（8・10 桁は、写真での効きを測っていない）。
+- 日本語の商品名でも使えるが、日本語での効きは測っていない。
+- 1 枚の写真で、時間は中央値 `0.43 秒` 増える（AVX2・2 スレッド）。常駐メモリの最大は、1000 × 1000 の写真で約 `115 MB`（文字だけで `108 MB`）。1,000 万画素を超える写真では、開く間だけ `200 MB` ほどまで増える。
+- 質問に答えて呼び直すときは、同じ写真をもう一度渡す（直前の 1 枚は覚えているので、計算し直さない）。
+- 写真は 1 件に 1 枚。`20 MB`・`2,500 万画素` まで。商品名は、これまでどおり要る。
+- 要求の JSON に入れるのは `imageBase64` だけ。パスや URL は受けない（要求が外から来ても、手元のファイルを読まれない）。Python・JS の `image` は、要求の中の欄ではなく、呼び出しの引数。
+- 画像パックが無いときは `{"error": "…", "missingVision": true}`（pip は `MissingVision`、npm は `missingVision` の付いたエラー）。WebAssembly では使えない。
 
 ### 日本語の品名
 
@@ -815,6 +849,7 @@ GitHub のランナーで、同じ公開の入力 `64` 件を、実行系ごと�
 - **6 桁の確度が高くても、商品の種類によっては外れやすい。** プラスチック・ゴム、卑金属、機械・電気の品は、6 桁の確度 0.9 以上でも的中率が `0.41〜0.78`（開発用の新しい判例。[確度の当たり具合](#確度の当たり具合)）。説明の無い品名だけの判例の形も `81.4%` に留まる。
 - 判例に近い文の 6 桁は、公開の 6 桁モデル（5.7 億パラメータ）より低い（テスト用で `0.614` 対 `0.731`）。
 - 国の小包は、米国の HTS と EU の CN・TARIC だけ。ほかの国の表には対応していない（6 桁までは、どの国でもコアの答えが使える）。
+- **写真（画像パック）は、短い商品名を補うためのもの。** 説明が十分にある品では効果が小さく、正しかった答えが外れることもある。測ったのは、英語の通販の商品だけ（[写真を足す](#写真を足す)）。
 - 日本の税関の書き方の文は、過去の回答に似た文が無い品では 6 桁 `56%〜78%`（似た文ありでは `80%〜98%`）。
 - 24 層の読み手なので、AVX2 の無い CPU や、1 スレッドの WebAssembly では、1 件 約 1 秒〜数秒かかる。
 - 動的 `int8` 量子化（`K=64`）により、FP32（`ZEIBAN_FP32=1` / Python 参照実装）とは丸め境界で 16 件中 1 件程度 Top-1 が入れ替わる場合がある。
@@ -831,13 +866,13 @@ GitHub のランナーで、同じ公開の入力 `64` 件を、実行系ごと�
 | 場所 | 中身 |
 |---|---|
 | `docs/` | 仕組みの説明（[architecture.md](docs/architecture.md)。コアと国の小包・答えができるまで・実行系とパッケージ・改訂の作り直し） |
-| `rs/` | 実行ファイルのソース（Rust）。`main.rs`（読み込み・採点・応答・WebAssembly の口）・`enc_g.rs`（24 層混合 2/4-bit / 6 層 4-bit 読み手の CPU 推論）・`enc.rs`（前の版の一式用の 3 層エンコーダ）・`tok.rs`（語の区切り）・`build-wasm.sh`（WebAssembly の組み立て） |
+| `rs/` | 実行ファイルのソース（Rust）。`main.rs`（読み込み・採点・応答・WebAssembly の口）・`enc_g.rs`（24 層混合 2/4-bit / 6 層 4-bit 読み手の CPU 推論）・`vision.rs`（画像の読み手）・`image_in.rs`（画像ファイルの読み取りと縮小）・`fuse.rs`（文字と写真の合わせ方）・`huff.rs`（画像パックの重みの展開）・`enc.rs`（前の版の一式用の 3 層エンコーダ）・`tok.rs`（語の区切り）・`build-wasm.sh`（WebAssembly の組み立て） |
 | `js/` | `zeiban.mjs`: `zeiban.wasm` を読む小さな包み（JavaScript。依存なし）と、そのコマンド。npm のパッケージ `zeiban` の中身（`package.json`・`README.md`） |
 | `bench/` | 実行系ごとの速さ・メモリ・答えを、同じ公開の入力で比べる台本（`run.py`）と入力（`inputs.jsonl`） |
 | `py/zeiban.py` | Python の参照用の実装（読み手は torch、残りは numpy） |
 | `pyproject.toml`・`python/` | pip のパッケージ `zeiban`（実行ファイルを入れた wheel と、薄い Python の包み `python/zeiban/`） |
 | `python-bundle/` | pip のパッケージ `zeiban-bundle`（一式だけを入れた wheel。組むときにリリースから一式を取る） |
-| `python-tariff/`・`js-tariff/`・`js-bin/` | 国の小包のパッケージ（pip・npm の `zeiban-tariff-<国>`）と、npm の実行ファイルのパッケージ（`zeiban-bin-<os>-<cpu>`） |
+| `python-tariff/`・`js-tariff/`・`python-vision/`・`js-vision/`・`js-bin/` | 国の小包のパッケージ（pip・npm の `zeiban-tariff-<国>`）・画像パックのパッケージ（`zeiban-vision`）と、npm の実行ファイルのパッケージ（`zeiban-bin-<os>-<cpu>`） |
 | `CHANGELOG.md` | 版ごとの変更・前の版との比べ・試して入れなかったもの |
 | `py/zeiban_ref.py` | 任意の公式根拠参照クライアント/CLI（標準ライブラリのみ。`zeiban-ref.sqlite` を検索） |
 | [Releases](https://github.com/ikenokazuki/zeiban/releases) | コア（`zeiban.bin`）と目録（`zeiban.json`）、国の小包（`tariff-us.*`・`tariff-eu.*`）、Linux 用バイナリ（`zeiban-linux-x86_64`）、WebAssembly（`zeiban.wasm`）、語の区切りの定義（`tokenizer.json`・`bmx-tokenizer.json`。Python の参照実装と、小包の作り直しで使う）、任意の参照データベース（`zeiban-ref.sqlite`・`NOTICE.ref-pack.txt`） |
@@ -855,6 +890,7 @@ python3 hts/rev_remap.py demo
 python3 hts/rev_update.py demo
 python3 hts/rev_verify.py demo
 python3 hts/split.py demo
+python3 hts/huff8.py
 python3 hts/eu_tree.py demo
 python3 hts/bulletin.py demo
 python3 hts/ja_labels.py demo

@@ -9,7 +9,7 @@
 //       1 位は、6 桁ごとの確率の和が最大の 6 桁の中で点が最大の葉。2 位以下は葉の点の順。
 //       コアの 6 桁の確度（目録の calib6）は、この読み方の木だけに使う。decode の無い木（米国の小包）は、6 桁も確度も前の 1 つの一式と同じ。
 //       ただし分けた形の一式では、日本語の入力（かな・漢字が文字の JA6_SHARE 以上）は、decode の無い木でもこの読み方とコアの確度にする。
-// 使い方: zeiban <一式のフォルダ> [k | debug | bench | ids]
+// 使い方: zeiban <一式のフォルダ> [k | debug | bench | ids | vision]
 //   標準入力に 1 行 1 件の JSON。2 通り:
 //     {"name": 品名, "material": 素材, "categories": 分類（文か、文の並び）, "description": 説明}（name のほかは無くてよい）
 //       → モデルに渡す文は「title: 品名 | material: 素材 | category: 分類 | description: 説明」（学習のときの EC の文と同じ形。素材・分類は品名のすぐ後に置く。
@@ -20,6 +20,8 @@
 //     "questionMode": "guided"（既定。属性→6桁→10桁の3段階、差分ラベル diffLabel つき）| "prefix"（従来の桁質問）、
 //     "attrMode": "wsoft"（既定。alpha=0.35）| "soft" | "hard" を指定できる。
 //     "skip": ["610910", ...] で、その頭の桁（2・4・6・8・10 桁）の葉を候補から外せる（prefix の逆。6 桁の質問の noneOfThese が選ばれたあとの呼び直し）。
+//     "imageBase64": 商品の写真（JPEG・PNG・WebP のファイルの中身の base64）も足せる。画像パック（vision.json・vision.bin。小包と同じ場所から探す）が要り、
+//     無ければ {"error", "missingVision": true}。文字だけの採点で写真の重みを決め、問いのベクトルに足して採点し直す（fuse.rs）。パス・URL は受けない。WebAssembly では使えない。
 //   → 標準出力に 1 行 1 件の JSON:
 //     codes・scores: 上位 k 件（既定 5）の 10 桁と葉の点。
 //     hsCode {code, description}・sixDigit・confidenceScore・sixDigitConfidence・dutyRate・units・alternates [{code, description, probabilityMass, dutyRate, units}]・htsRelease。
@@ -34,6 +36,8 @@
 //       選択肢の文（label）は関税表の公式の文。code は「これを選んだらこのコード」。confidence は 1 位の選択肢が正しい確率、ask は、それが目録の tau より低いとき true（聞く目安）。
 //     probabilityMass は、上位 k 件の葉の点の softmax（目録の temp で割る）。候補の中での割合で、合わせ込みをした確率ではない。
 //   debug: トークンの番号（ids）・BMX の上位（bmx: [葉の番号, 点]）・語彙の点の前処理をした文（norm）・計算の経路（path）も出す（Python の基準との照合用）。
+//     写真つきの要求では、段ごとの写真の重み（photoWeights）と写真のベクトル（photoVector）も出す。
+//   vision: 標準入力の 224 x 224 の RGB の生の並びごとに、写真のベクトルを出す（画像の読み手の照合用）。
 //   ids: モデルに渡すトークンの番号だけを出す（モデルは動かさない。語の区切りの照合用）。
 //   bench: 全部の行を読んでから 1 件ずつ時間を測り、1 行の JSON（読み込みの時間・常駐メモリ・スレッドの数・計算の経路・件ごとの [トークン数, マイクロ秒]）を出す。
 // 計算は 2 スレッド（rayon の 2 本の中で全部を動かす）。エンコーダの計算の経路は、CPU に AVX2 と FMA があれば avx2、無ければ portable（どの CPU でも動く。enc.rs）。

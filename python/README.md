@@ -16,6 +16,7 @@ This gives the 6-digit code. For the 8- and 10-digit codes, add the tariff packs
 pip install "zeiban[us]"       # US HTS
 pip install "zeiban[eu]"       # EU CN (8 digits) and TARIC (10 digits)
 pip install "zeiban[us,eu]"    # both
+pip install "zeiban[us,vision]" # US HTS, with product photos (the photo pack, 36 MB)
 ```
 
 ## Use
@@ -34,6 +35,14 @@ with Zeiban() as z:
 - To use another bundle (for example one built for a newer HTS revision), pass its folder: `Zeiban('my-bundle')`.
 - How the core and the packs fit together: [docs/architecture.en.md](https://github.com/ikenokazuki/zeiban/blob/main/docs/architecture.en.md).
 
+With the photo pack installed, pass a photo of the product next to the request, as a path or as the bytes of a JPEG, PNG or WebP file:
+
+```python
+r = z.classify({'name': 'Tote bag', 'tariff': 'us'}, image='photo.jpg')
+```
+
+The photo helps when all you have is a short product name (top-1 at 6 digits on 650 held-out e-commerce products: `0.386` → `0.480`). With a good description the gain is small (`0.511` → `0.526`, within the noise), and a photo also breaks some answers that were right. [Details and limits](https://github.com/ikenokazuki/zeiban/blob/main/README.en.md#adding-a-photo). Without the pack this raises `MissingVision` (a `ValueError`).
+
 `Zeiban` starts the binary once (about 20 ms) and keeps it running; each `classify` call sends one request. A request the model rejects (no `name`, a `prefix` of the wrong length) raises `ValueError`, and the next call still works.
 
 From the command line, one JSON object per line in, one per line out:
@@ -48,7 +57,7 @@ The `zeiban` executable itself is installed too; it takes the bundle folder as i
 
 - **Input, response and questions**: see the [README](https://github.com/ikenokazuki/zeiban/blob/main/README.en.md), which also covers measured accuracy and the limits. The model proposes a code and, when it is unsure, a question with up to five options. The answers are a reference for classification: they are not legal advice and not a decision of a customs authority, and the duty rates are the basic columns of the tariff schedule (additional duties are not included).
 - **Speed**: on x86-64 with AVX2 the median was about 0.10 s per item (64 inputs with a median of 78 tokens, on a 4-CPU GitHub-hosted runner). On ARM64 (Linux, macOS) it uses NEON kernels at about 0.3 s per item. On x86-64 without AVX2 it runs a plain Rust path at about 0.9 s per item.
-- **Memory**: about 110 MB resident; the bundle is memory-mapped.
+- **Memory**: about 110 MB resident; the bundle is memory-mapped. A photo adds about 0.4 s and 6 MB (1000 × 1000 pixels).
 
 ## License
 
