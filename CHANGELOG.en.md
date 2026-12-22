@@ -10,6 +10,7 @@ This file is a shorter English version of the Japanese [CHANGELOG.md](CHANGELOG.
 
 | Version | Date | Main change | Bundle (`zeiban.bin`) |
 |---|---|---|---|
+| [v0.10.0](#v0100) | 2026-12-23 | Product photos can be used together with the text (optional photo pack `zeiban-vision`). Answers without a photo are the same as v0.9.0 | Core and packs: same files as v0.9.0, plus the photo pack `36.1 MB` (optional) |
 | [v0.9.0](#v090) | 2026-12-19 | Single-tariff 6-digit question ranked by summed probability mass (`sum6`); multi-tariff top-level unified 6-digit question (`questions`). Core, packs, and Turn-0 predictions unchanged from v0.8.2 | Same core and packs as v0.8.2 (only `zeiban.json` release pin updated) |
 | [v0.8.2](#v082) | 2026-12-18 | Trained the EU pack's 8- and 10-digit nodes (disabled noisy `doc_leaf` BMX + structure priors + linear projection & node residuals + refitted `calib2`). Core, US pack, and 6 digits unchanged | core `75.0 MB` + US `6.3 MB`, EU `5.8 MB` |
 | [npm 0.8.1](#npm-081) | 2026-12-18 | npm only: the Windows executable package is now `zeiban-bin-windows-x64` | Same as v0.8.0 |
@@ -27,11 +28,29 @@ This file is a shorter English version of the Japanese [CHANGELOG.md](CHANGELOG.
 
 ## Using earlier bundles
 
-Earlier bundles (`v0.1.0`–`v0.8.2`) remain in the releases. The `v0.9.0` binary also reads `v0.7.0` (`81.2 MB`, sha256 `d117e9fdf841a69a3303675e3afcf10a898bd80bf135e5a9e162f062501ee6bb`; just `zeiban.bin` and `zeiban.json`, no packs needed), `v0.6.2` and `v0.6.1` (these two share the same bundle files, `80.2 MB`, sha256 `4998c1c7408b69c29f33c69f8d8eeb106fa2fc915703cb2064dd9e6778d51841`, without the Japanese section, so no Japanese fields are returned), `v0.6.0` and `v0.5.1` (these two share the same bundle files, without the units sections, so `units` is not returned), `v0.5.0` (`80.2 MB`; same `zeiban.bin` as `v0.5.1`, manifest without `calib2`), `v0.4.0` (`80.1 MB`, sha256 `0f9f87623057465ff58b2eea96b1e84efbdbd8b87b2c397eaaa6e8ab12b55fc4`), `v0.3.0` (`55.1 MB`, sha256 `5413a838519cb1cf2d27ea4c9043e37d84aef5dcb85735da28628db9dbd919f1`), and `v0.2.1` (`61.0 MB`, `6–36 ms`, sha256 `ba2f7883e9d37315c2c64137bd3fbe8d420eb0d552aa9e808b6e43b78a9653e0`) bundles (automatically falling back to legacy `"prefix"` questions when `leaf_attr` is absent; `v0.9.0` orders Stage-2 `heading6` options by summed probability mass `sum6`). To use one, replace `v0.9.0` in the download URLs of the README with that version and fetch only `zeiban.bin` and `zeiban.json`. A `v0.5.0` binary given a bundle from `v0.5.1` on ignores `calib2` and answers exactly as `v0.5.0` did. Binaries up to `v0.5.1` ignore the input `skip`. Binaries up to `v0.6.0` exit on an invalid line.
+Earlier bundles (`v0.1.0`–`v0.9.0`) remain in the releases. The `v0.10.0` binary also reads `v0.7.0` (`81.2 MB`, sha256 `d117e9fdf841a69a3303675e3afcf10a898bd80bf135e5a9e162f062501ee6bb`; just `zeiban.bin` and `zeiban.json`, no packs needed), `v0.6.2` and `v0.6.1` (these two share the same bundle files, `80.2 MB`, sha256 `4998c1c7408b69c29f33c69f8d8eeb106fa2fc915703cb2064dd9e6778d51841`, without the Japanese section, so no Japanese fields are returned), `v0.6.0` and `v0.5.1` (these two share the same bundle files, without the units sections, so `units` is not returned), `v0.5.0` (`80.2 MB`; same `zeiban.bin` as `v0.5.1`, manifest without `calib2`), `v0.4.0` (`80.1 MB`, sha256 `0f9f87623057465ff58b2eea96b1e84efbdbd8b87b2c397eaaa6e8ab12b55fc4`), `v0.3.0` (`55.1 MB`, sha256 `5413a838519cb1cf2d27ea4c9043e37d84aef5dcb85735da28628db9dbd919f1`), and `v0.2.1` (`61.0 MB`, `6–36 ms`, sha256 `ba2f7883e9d37315c2c64137bd3fbe8d420eb0d552aa9e808b6e43b78a9653e0`) bundles (automatically falling back to legacy `"prefix"` questions when `leaf_attr` is absent; `v0.9.0` orders Stage-2 `heading6` options by summed probability mass `sum6`). To use one, replace `v0.10.0` in the download URLs of the README with that version and fetch only `zeiban.bin` and `zeiban.json`. A `v0.5.0` binary given a bundle from `v0.5.1` on ignores `calib2` and answers exactly as `v0.5.0` did. Binaries up to `v0.5.1` ignore the input `skip`. Binaries up to `v0.6.0` exit on an invalid line.
 
 - The response field `reader` is present (`"ja"`) only when a `v0.2.x` bundle answers with its Japanese second reader. Bundles from `v0.3.0` on never emit it.
 - The Python implementation (`py/zeiban.py`) also loads `v0.3.0` bundles (`8/8` agreement with the native binary) and `v0.2.x` bundles (`Zeiban('bundle', 'zeiban-encoder')`).
-- On Hugging Face, earlier versions are at revisions `v0.8.2`, `v0.8.0`, `v0.7.0`, `v0.6.2`, `v0.6.1`, `v0.6.0`, `v0.5.1`, `v0.5.0`, `v0.4.0`, and `v0.2.1` (`v0.3.0` is on GitHub Releases only).
+- On Hugging Face, earlier versions are at revisions `v0.9.0`, `v0.8.2`, `v0.8.0`, `v0.7.0`, `v0.6.2`, `v0.6.1`, `v0.6.0`, `v0.5.1`, `v0.5.0`, `v0.4.0`, and `v0.2.1` (`v0.3.0` is on GitHub Releases only).
+
+## v0.10.0
+
+2026-12-23. **Product photos can be used together with the text (optional).** Needs the photo pack (`vision.json` and `vision.bin`, `36.1 MB`; `zeiban[vision]` in pip, `zeiban-vision` in npm). The core and the tariff packs are the same files as `v0.9.0`. Answers without a photo are the same as `v0.9.0`, character for character (checked on 4,721 requests: US, EU, 6 digits only, Japanese, and follow-up calls).
+
+- **Use**: add `imageBase64` to the request, `classify(req, image=…)` in Python, or `classify(req, k, { image })` in JavaScript. Native binary only, not WebAssembly ([README](README.en.md#adding-a-photo)).
+- **Effect** (original photos of 650 e-commerce products not used in training; top-1 at 6 digits; labels given by a large language model that read the text only): name only `0.386 → 0.480` (`+9.4` points, 95% interval `+6.5` to `+12.5`). Name and description `0.511 → 0.526` (`+1.5`, `−1.9` to `+4.8`), so it is not clear that it helps. On the 218 items with a reliable label: `0.601 → 0.752` and `0.771 → 0.835`. Some answers become wrong with a photo.
+- **Confidence**: coefficients unchanged. With a photo, accuracy at a 6-digit confidence of 0.9 or more did not drop (reliable labels: US pack `0.92 → 0.95`, no pack `0.89 → 0.93`; the share of such answers went from `17%` to `30%` and from `12%` to `20%`).
+- **Speed and memory**: one photo adds `0.43 s` (median, AVX2, two threads). Peak resident memory is `115 MB` with 1000 × 1000 photos (`108 MB` with text only). The weights of the photo pack are read and unpacked one matrix at a time.
+- **How it was made**: the image side of `google/siglip2-base-patch16-224`, trained on the photos and texts of 12,036 e-commerce products, with every matrix at 4 bits, then compressed losslessly with a Huffman code (`46.8 MB → 34.0 MB`).
+- The binary is now about `2.1 MB` (`1.1 MB` in `v0.9.0`; the rest reads image files and runs the image reader). WebAssembly is `673,231` bytes.
+- **Fixed the Linux binary on the release page.** `zeiban-linux-x86_64` of `v0.8.2` and `v0.9.0` pointed at a path of the machine it was built on and did not start on other Linux systems (the binaries in pip and npm were not affected). From this version it is the same file as in the pip wheel (manylinux).
+
+### Tried and not adopted
+
+- **A 2-bit photo pack** (`30.4 MB`): close to 4 bits for name plus photo (`−2.3` points at 6 digits, interval `−5.5` to `+0.5`), but much weaker at reading the photo itself (`−13.8` points at 6 digits from the photo alone).
+- **Training the 4-bit pack for 20 epochs instead of 8**: no better, and `−5.1` points from the photo alone.
+- **The image part of the existing reader (`embeddinggemma-2`)** instead of `SigLIP-2`: 6 to 13 points lower and about 8 times slower.
 
 ## v0.9.0
 
