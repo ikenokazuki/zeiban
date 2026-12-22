@@ -2,7 +2,7 @@
 // 縮め方は学習のとき（Pillow の thumbnail((256, 256), BICUBIC) → resize((224, 224), BICUBIC)）と同じ手順にする。
 use crate::vision::SIDE;
 use anyhow::{bail, ensure, Context, Result};
-use image::{metadata::Orientation, DynamicImage, ImageDecoder, ImageReader, Limits};
+use image::{metadata::Orientation, ColorType, ImageDecoder, ImageReader, Limits};
 use std::io::Cursor;
 
 const MAX_BYTES: usize = 20 << 20;
@@ -59,35 +59,94 @@ pub fn rgb224(bytes: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
+// JPEG が終わりの印（EOI）まであるか。image は、途中で切れた JPEG の足りない分を灰色で埋めて読めたことにするので、先に確かめる。
+// 区切りを頭からたどるので、中に入っている縮小画像の EOI や、終わりのあとに足された中身には惑わされない
+fn jpeg_is_whole(b: &[u8]) -> bool {
+    let mut i = 2;
+    while i < b.len() {
+        // 圧縮した中身（SOS のあと）では、次の区切りまで進む
+        while i < b.len() && b[i] != 0xff {
+            i += 1;
+        }
+        while i < b.len() && b[i] == 0xff {
+            i += 1;
+        }
+        match b.get(i) {
+            Some(0xd9) => return true,
+            Some(0x00 | 0x01 | 0xd0..=0xd8) => i += 1,
+            Some(_) if i + 2 < b.len() => i += 1 + u16::from_be_bytes([b[i + 1], b[i + 2]]) as usize,
+            _ => return false,
+        }
+    }
+    false
+}
+
 fn read(bytes: &[u8]) -> Result<Vec<u8>> {
+    ensure!(!bytes.starts_with(&[0xff, 0xd8]) || jpeg_is_whole(bytes), "画像が途中で切れている");
     let mut dec = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?.into_decoder().context("画像が読めない（JPEG・PNG・WebP だけ）")?;
     let (w, h) = dec.dimensions();
     ensure!(w > 0 && h > 0, "画像の大きさが 0");
     ensure!(w as u64 * h as u64 <= MAX_PIXELS, "画像の画素が多すぎる（{w} x {h}。上限 {} 万画素）", MAX_PIXELS / 10_000);
     let mut lim = Limits::default();
-    lim.max_alloc = Some(MAX_PIXELS * 16);
+    lim.max_alloc = Some(MAX_PIXELS * 8 + (64 << 20));
     dec.set_limits(lim)?;
-    let turn = dec.orientation().unwrap_or(Orientation::NoTransforms);
-    let im = DynamicImage::from_decoder(dec).context("画像が読めない")?;
-    let (w, h) = (w as usize, h as usize);
-    let p = if im.color().has_alpha() {
-        let a = im.into_rgba8();
-        a.as_raw().chunks_exact(4).flat_map(|c| [c[0], c[1], c[2]].map(|v| ((v as u32 * c[3] as u32 + 255 * (255 - c[3] as u32) + 127) / 255) as u8)).collect()
-    } else {
-        im.into_rgb8().into_raw()
-    };
+    let turn = dec.orientation().unwrap_or(Orientation::NoTransforms).to_exif();
+    let color = dec.color_type();
+    let mut p = vec![0u8; usize::try_from(dec.total_bytes())?];
+    dec.read_image(&mut p).context("画像が読めない")?;
+    let p = to_rgb(p, color)?;
     // 縮めてから回す（縦横が入れ替わるだけで、結果は回してから縮めるのと同じ）
-    let t = oriented(thumbnail(Rgb { w, h, p }), turn);
+    let t = oriented(thumbnail(Rgb { w: w as usize, h: h as usize, p }), turn);
     Ok(resize(&t, SIDE, SIDE, t.w as f64, t.h as f64).p)
 }
 
-fn oriented(im: Rgb, turn: Orientation) -> Rgb {
-    if turn == Orientation::NoTransforms {
+// 画素の並び → RGB。16 ビットは 8 ビットに丸め、白黒は 3 色に広げ、透明な部分は白にする
+// （image の DynamicImage の変換は、色の変換の大きな部品を引き込むので使わない）
+fn to_rgb(p: Vec<u8>, color: ColorType) -> Result<Vec<u8>> {
+    let (gray, alpha, wide) = match color {
+        ColorType::Rgb8 => return Ok(p),
+        ColorType::Rgba8 => (false, true, false),
+        ColorType::L8 => (true, false, false),
+        ColorType::La8 => (true, true, false),
+        ColorType::Rgb16 => (false, false, true),
+        ColorType::Rgba16 => (false, true, true),
+        ColorType::L16 => (true, false, true),
+        ColorType::La16 => (true, true, true),
+        c => bail!("この色の形の画像は読めない（{c:?}）"),
+    };
+    let n = if gray { 1 } else { 3 } + alpha as usize;
+    let at = |c: &[u8], i: usize| if wide { (u16::from_ne_bytes([c[2 * i], c[2 * i + 1]]) as u32 + 128) / 257 } else { c[i] as u32 };
+    let mut out = Vec::with_capacity(p.len() / color.bytes_per_pixel() as usize * 3);
+    for c in p.chunks_exact(color.bytes_per_pixel() as usize) {
+        let a = if alpha { at(c, n - 1) } else { 255 };
+        out.extend([0, 1, 2].map(|i| ((at(c, if gray { 0 } else { i }) * a + 255 * (255 - a) + 127) / 255) as u8));
+    }
+    Ok(out)
+}
+
+// EXIF の向き（1〜8）に従って回す・裏返す
+fn oriented(im: Rgb, turn: u8) -> Rgb {
+    if turn <= 1 {
         return im;
     }
-    let mut d = DynamicImage::ImageRgb8(image::RgbImage::from_raw(im.w as u32, im.h as u32, im.p).expect("大きさは合っている"));
-    d.apply_orientation(turn);
-    Rgb { w: d.width() as usize, h: d.height() as usize, p: d.into_rgb8().into_raw() }
+    let (w, h) = if turn >= 5 { (im.h, im.w) } else { (im.w, im.h) };
+    let (r, b) = (im.w - 1, im.h - 1);
+    let mut p = Vec::with_capacity(im.p.len());
+    for y in 0..h {
+        for x in 0..w {
+            let (sx, sy) = match turn {
+                2 => (r - x, y),
+                3 => (r - x, b - y),
+                4 => (x, b - y),
+                5 => (y, x),
+                6 => (y, b - x),
+                7 => (r - y, b - x),
+                _ => (r - y, x),
+            };
+            p.extend_from_slice(&im.p[(sy * im.w + sx) * 3..][..3]);
+        }
+    }
+    Rgb { w, h, p }
 }
 
 // Pillow の Image.thumbnail((256, 256), BICUBIC, reducing_gap=2.0)
@@ -189,7 +248,7 @@ fn pass(p: &[u8], n: usize, step: usize, lines: usize, stride: usize, m: usize, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::{ImageBuffer, ImageFormat, Rgb as Px, Rgba};
+    use image::{DynamicImage, ImageBuffer, ImageFormat, Rgb as Px, Rgba};
 
     fn sample(w: usize, h: usize) -> Rgb {
         let p = (0..w * h).flat_map(|i| { let (x, y) = (i % w, i / w); [((x * 7 + y * 3) % 256) as u8, ((x * x / 50 + y) % 256) as u8, if (x / 9 ^ y / 7) & 1 == 1 { 220 } else { 20 }] }).collect();
@@ -255,14 +314,32 @@ mod tests {
     }
 
     #[test]
+    fn test_all_orientations_match_the_image_crate() {
+        for turn in 1..=8u8 {
+            let s = sample(7, 4);
+            let mut d = DynamicImage::ImageRgb8(ImageBuffer::from_raw(7, 4, s.p.clone()).unwrap());
+            d.apply_orientation(Orientation::from_exif(turn).unwrap());
+            let o = oriented(s, turn);
+            assert_eq!((o.w as u32, o.h as u32, o.p), (d.width(), d.height(), d.into_rgb8().into_raw()), "向き {turn}");
+        }
+    }
+
+    #[test]
     fn test_broken_images_are_errors() {
         let p = png(sample(400, 300));
         assert!(rgb224(&p[..p.len() / 2]).is_err() && rgb224(&p[..20]).is_err() && rgb224(b"").is_err() && rgb224(b"GIF89a\x01\0\x01\0\0\0\0").is_err());
         let mut big = p.clone();
         big[16..24].copy_from_slice(&[0, 0, 0x40, 0, 0, 0, 0x40, 0]); // 16,384 x 16,384 と偽る（検査の和が合わなくても、大きさで断る前に読まない）
         assert!(rgb224(&big).is_err());
-        // 途中の 1 バイトを壊しても落ちない（読めることも、エラーになることもある）
+        // 途中で切れた JPEG は、灰色で埋めずにエラーにする。終わりのあとの余分と、中の縮小画像（EXIF）の EOI は気にしない
         let j = file(&image::load_from_memory(&p).unwrap(), ImageFormat::Jpeg);
+        for n in [j.len() / 50, j.len() / 2, j.len() - 2] {
+            assert!(rgb224(&j[..n]).is_err(), "{n} / {}", j.len());
+        }
+        assert_eq!(rgb224(&[&j[..], b"trailer"].concat()).unwrap(), rgb224(&j).unwrap());
+        let thumb = [&j[..2], b"\xff\xe1\x00\x08\xff\xd8\xff\xd9ab", &j[2..]].concat();
+        assert!(rgb224(&thumb).is_ok() && rgb224(&thumb[..thumb.len() / 2]).is_err());
+        // 途中の 1 バイトを壊しても落ちない（読めることも、エラーになることもある）
         let w = file(&image::load_from_memory(&p).unwrap(), ImageFormat::WebP);
         for f in [&p, &j, &w] {
             for i in (0..f.len()).step_by(f.len() / 60 + 1) {

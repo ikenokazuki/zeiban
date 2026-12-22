@@ -19,3 +19,13 @@ lto = "fat"
 codegen-units = 1
 strip = true
 panic = "unwind" # 画像の部品の中の異常を受け止める（image_in.rs）
+
+# 画像の部品は、速さより大きさを優先して組み立てる（1 枚の時間のほとんどは、画像の読み手の側）
+[profile.release.package.image]
+opt-level = "s"
+[profile.release.package.image-webp]
+opt-level = "s"
+[profile.release.package.png]
+opt-level = "s"
+[profile.release.package.zune-jpeg]
+opt-level = "s"

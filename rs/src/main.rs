@@ -43,6 +43,9 @@
 mod enc;
 mod enc_g;
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_arch = "wasm32"))]
+mod fuse;
+#[cfg(not(target_arch = "wasm32"))]
 mod huff;
 #[cfg(not(target_arch = "wasm32"))]
 mod image_in;
@@ -63,6 +66,7 @@ use std::{
 #[cfg(target_endian = "big")]
 compile_error!("一式の数はリトルエンディアンで書いてある（マップしたまま読むので、ビッグエンディアンの台では読めない）");
 
+const US: &str = "us"; // 米国の小包の名前。写真は、8・10 桁の段では米国の節だけで学習している
 const NONE: u16 = 0xFFFF; // tok.term: 語彙の点に使わない片
 
 pub struct Bundle {
@@ -512,6 +516,10 @@ struct Model {
     trees: Vec<Tree>,                  // 国ごとの木。前の 1 つの一式では、その一式の木 1 つ。分けた形では、要求で初めて名前が出たときに読む
     #[cfg(not(target_arch = "wasm32"))]
     dir: std::path::PathBuf, // 一式のフォルダ（分けた形の小包 tariff-<国>.json・.bin を探す場所）
+    #[cfg(not(target_arch = "wasm32"))]
+    core_sha: String, // 本体の中身の sha256（目録の値）。画像パックの coreSha256 と照らす
+    #[cfg(not(target_arch = "wasm32"))]
+    vision: Option<vision::Vision>, // 画像パック。写真つきの要求が初めて来たときに読む
 }
 
 type Calib = [[[f64; 4]; 5]; 2];
@@ -542,6 +550,19 @@ impl std::fmt::Display for Missing {
     }
 }
 impl std::error::Error for Missing {}
+
+// 写真つきの要求なのに画像パックが無い（応答は {"error", "missingVision": true}）
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+struct MissingVision;
+#[cfg(not(target_arch = "wasm32"))]
+impl std::fmt::Display for MissingVision {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "画像パック（vision.json・vision.bin。pip・npm の zeiban-vision）が無い")
+    }
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl std::error::Error for MissingVision {}
 
 // 国ごとの木: 8・10 桁の節と葉。前の 1 つの一式では、その一式の後ろの分（コアと同じファイル）。分けた形では、小包 tariff-<国>.json・.bin
 struct Tree {
@@ -643,6 +664,7 @@ struct Read {
     lam: &'static [f32],
     ja: bool,
     s: Vec<f32>, // 2・4・6 桁の節の対数確率
+    q_text: Option<Vec<f32>>, // 写真を 8・10 桁の段にも足したとき、足す前の q。米国以外の木の 8・10 桁の段は、こちらで採点する
 }
 
 // 段の点: s（内積）→ scale × 長さ 1 の内積 + λ × BMX + 事前の重み。norm なら、その段の中で対数確率にする
@@ -749,6 +771,10 @@ impl Model {
             trees: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             dir,
+            #[cfg(not(target_arch = "wasm32"))]
+            core_sha: b.man["sha256"].as_str().unwrap_or("").to_string(),
+            #[cfg(not(target_arch = "wasm32"))]
+            vision: None,
         };
         if m.scale.len() != 5 || m.lam.len() != 5 || m.doc_path.len() != n_docs * m.doc_stride {
             bail!("段の目盛り・BMX の文書の数が目録と合わない");
@@ -1022,7 +1048,12 @@ impl Model {
                 }
             }
         };
-        // 2・4・6 桁の段の点 → 対数確率。節の BMX の点は、その下の文書の点の最大（無ければ 0）
+        let s = self.coarse(&q, &bmx, scale, lam);
+        Read { ids, bmx, q, scale, lam, ja, s, q_text: None }
+    }
+
+    // 2・4・6 桁の段の点 → 対数確率。節の BMX の点は、その下の文書の点の最大（無ければ 0）
+    fn coarse(&self, q: &[f32], bmx: &[(u16, f32)], scale: &[f32], lam: &[f32]) -> Vec<f32> {
         let base: usize = self.n_nodes.iter().sum();
         let (mut s, mut bm) = (vec![0f32; base], vec![0f32; base]);
         let mut at = 0;
@@ -1033,7 +1064,7 @@ impl Model {
             } else {
                 enc_g::dots4(&q[t * D..][..D], &self.node4[at * D / 2..][..n * D / 2], &mut s[at..at + n]);
             }
-            for &(d, v) in &bmx {
+            for &(d, v) in bmx {
                 let j = at + self.doc_path[d as usize * self.doc_stride + t] as usize;
                 bm[j] = bm[j].max(v);
             }
@@ -1041,12 +1072,12 @@ impl Model {
             level_scores(&mut s[at..at + n], &self.node_s[at..at + n], &bm[at..at + n], bias, scale[t], lam[t], true);
             at += n;
         }
-        Read { ids, bmx, q, scale, lam, ja, s }
+        s
     }
 
-    // 国ごとの点: 8・10 桁の段の点 → 葉の点 → 上位の葉（点の高い順に max(k, pool_size) 件）と、葉の点の全部
-    // hs6 は、この要求で 6 桁を 2・4・6 桁の段だけで決めるか（木の decode が hs6、または分けた形の一式への日本語の入力）
-    fn score(&self, r: &Read, tr: &Tree, hs6: bool, k: usize, prefix: &[u8], skip: &[String], filters: &[(usize, Vec<u32>)], attr_mode: AttrMode, pool_size: usize) -> (Vec<(f32, usize)>, Vec<f32>) {
+    // 8・10 桁の段の点。norm なら段の中で対数確率にする
+    fn fine(&self, r: &Read, tr: &Tree, norm: bool) -> Vec<f32> {
+        let q = r.q_text.as_ref().filter(|_| tr.id != US).unwrap_or(&r.q);
         let fine = tr.n_fine[0] + tr.n_fine[1];
         let (mut f, mut bm) = (vec![0f32; fine], vec![0f32; fine]);
         let mut at = 0;
@@ -1054,9 +1085,9 @@ impl Model {
             let t = u + 3;
             let n = tr.n_fine[u];
             if tr.node4.is_empty() {
-                enc::dots(&r.q[t * D..][..D], &tr.node[at * D..][..n * D], &mut f[at..at + n]);
+                enc::dots(&q[t * D..][..D], &tr.node[at * D..][..n * D], &mut f[at..at + n]);
             } else {
-                enc_g::dots4(&r.q[t * D..][..D], &tr.node4[at * D / 2..][..n * D / 2], &mut f[at..at + n]);
+                enc_g::dots4(&q[t * D..][..D], &tr.node4[at * D / 2..][..n * D / 2], &mut f[at..at + n]);
             }
             // 8・10 桁の節の BMX の点: コアの文書 → この木の葉（doc_leaf。無ければ文書 = 葉）→ その葉の道筋の節
             for &(d, v) in &r.bmx {
@@ -1068,10 +1099,16 @@ impl Model {
                 bm[j] = bm[j].max(v);
             }
             let bias = if tr.node_bias.is_empty() { &[][..] } else { &tr.node_bias[at..at + n] };
-            // hs6 では 8・10 桁の段は生の点のまま（下で、同じ 6 桁の葉の中で正規化する）
-            level_scores(&mut f[at..at + n], &tr.node_s[at..at + n], &bm[at..at + n], bias, r.scale[t], r.lam[t], !hs6);
+            level_scores(&mut f[at..at + n], &tr.node_s[at..at + n], &bm[at..at + n], bias, r.scale[t], r.lam[t], norm);
             at += n;
         }
+        f
+    }
+
+    // 国ごとの点: 8・10 桁の段の点 → 葉の点 → 上位の葉（点の高い順に max(k, pool_size) 件）と、葉の点の全部
+    // hs6 は、この要求で 6 桁を 2・4・6 桁の段だけで決めるか（木の decode が hs6、または分けた形の一式への日本語の入力）
+    fn score(&self, r: &Read, tr: &Tree, hs6: bool, k: usize, prefix: &[u8], skip: &[String], filters: &[(usize, Vec<u32>)], attr_mode: AttrMode, pool_size: usize) -> (Vec<(f32, usize)>, Vec<f32>) {
+        let f = self.fine(r, tr, !hs6); // hs6 では 8・10 桁の段は生の点のまま（下で、同じ 6 桁の葉の中で正規化する）
         let offs = [0, self.n_nodes[0], self.n_nodes[0] + self.n_nodes[1]];
         let c = |p: &[u16]| (0..3).fold(0f32, |a, t| a + r.s[offs[t] + p[t] as usize]);
         // 葉の点 = 道の節の対数確率の和。prefix があれば、その頭の桁の葉だけ（質問に答えたあとの呼び直し）
@@ -1222,6 +1259,12 @@ fn level_conf(c: &[[f64; 5]; 5], m: &[f64; 5], m2: Option<&[f64; 5]>, best: f64,
 }
 
 impl Tree {
+    // 上位の候補 cand の確率 pr のうち、1 位と段 t まで同じ節の分（段ごと）
+    fn mass(&self, cand: &[(f32, usize)], pr: &[f64]) -> [f64; 5] {
+        let first = cand[0].1;
+        std::array::from_fn(|t| cand.iter().zip(pr).filter(|(x, _)| self.leaf_path[x.1 * 5 + t] == self.leaf_path[first * 5 + t]).map(|(_, q)| q).sum())
+    }
+
     fn code(&self, leaf: usize) -> &str {
         std::str::from_utf8(&self.leaves[leaf * 10..][..10]).unwrap_or("")
     }
@@ -1241,6 +1284,13 @@ impl Tree {
 }
 
 impl Model {
+    // 候補の葉（点の高い順）の確率: 点 / temp の softmax
+    fn leaf_probs(&self, cand: &[(f32, usize)]) -> Vec<f64> {
+        let w: Vec<f64> = cand.iter().map(|x| ((x.0 as f64 - cand[0].0 as f64) / self.temp).exp()).collect();
+        let sum: f64 = w.iter().sum();
+        w.iter().map(|x| x / sum).collect()
+    }
+
     // 段 t の節の公式の文（親から先の分）。2・4・6 桁の段はコアの文、8・10 桁の段は木の文
     fn label(&self, tr: &Tree, leaf: usize, t: usize) -> &'static str {
         let j = tr.leaf_path[leaf * 5 + t] as usize;
@@ -1275,23 +1325,15 @@ impl Model {
     // six は、コアの 6 桁の確度（最初の英語の応答で、コアに calib6 があり、この要求の 6 桁を hs6 で決めるとき）。あれば 2・4・6 桁の段の確度はこれにし、8・10 桁の段は 6 桁の確度を超えないようにする
     fn respond(&self, tr: &Tree, six: Option<[f64; 3]>, top: &[(f32, usize)], wide: &[(f32, usize)], cpool: &[(f32, usize)], leaf: &[f32], fixed: usize, skip: &[String], ja: bool, confirm: bool, guided: bool, attr_mode: AttrMode, asked_attrs: &[usize], o: &mut Value) -> Option<TariffH6> {
         let Some(&(best, first)) = top.first() else { return None };
-        let w: Vec<f64> = top.iter().map(|x| ((x.0 as f64 - best as f64) / self.temp).exp()).collect();
-        let sum: f64 = w.iter().sum();
-        let p: Vec<f64> = w.iter().map(|x| x / sum).collect();
+        let p = self.leaf_probs(top);
         // 段 t の確度 = 1 位の段 t までが正しい確率: σ(a + b·logit(m) + c·1 位の点 + d·答えた段の数)。m は、候補の確率のうち 1 位と同じ節の分（係数を合わせたときと同じ式）。
         // 上の桁の確度は、下の桁より低くしない。呼び手が答えた段は 1（答えは正しいとして出す）
         // shortcut: 日本語の層の係数はコアのまま（小包の 8・10 桁に合わせていない）。6 桁の係数を作り直すとき（段 4）に見直す
         let calib = if ja { self.alt.as_ref().and_then(|a| a.calib) } else { tr.calib.or(self.calib) };
-        let mass = |cand: &[(f32, usize)], pr: &[f64]| -> [f64; 5] { std::array::from_fn(|t| cand.iter().zip(pr).filter(|(x, _)| tr.leaf_path[x.1 * 5 + t] == tr.leaf_path[first * 5 + t]).map(|(_, q)| q).sum()) };
         let conf = calib.map(|c| {
-            let m = mass(top, &p);
+            let m = tr.mass(top, &p);
             match tr.calib2.or(self.calib2).filter(|_| fixed == 0 && !ja && !cpool.is_empty()) {
-                Some((_, c2)) => {
-                    let pw: Vec<f64> = cpool.iter().map(|x| ((x.0 as f64 - best as f64) / self.temp).exp()).collect();
-                    let psum: f64 = pw.iter().sum();
-                    let pw: Vec<f64> = pw.iter().map(|x| x / psum).collect();
-                    level_conf(&c2, &m, Some(&mass(cpool, &pw)), best as f64, fixed)
-                }
+                Some((_, c2)) => level_conf(&c2, &m, Some(&tr.mass(cpool, &self.leaf_probs(cpool))), best as f64, fixed),
                 None => level_conf(&c[(fixed > 0) as usize].map(|r| [r[0], r[1], r[2], r[3], 0.0]), &m, None, best as f64, fixed),
             }
         });
@@ -1635,6 +1677,54 @@ fn attr_req(v: &Value, tr: &Tree) -> Result<(bool, Vec<usize>, Vec<(usize, Vec<u
     Ok((guided, asked_attrs, attr_filters))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+impl Model {
+    // 写真（base64）→ 5 段の問いのベクトルと、合わせ方の係数。画像パックは、国の小包と同じ場所から探す
+    fn photo(&mut self, b64: &str) -> Result<(Vec<f32>, fuse::Fusion)> {
+        if self.vision.is_none() {
+            let d = self.pack_dirs().into_iter().find(|d| d.join("vision.json").is_file()).ok_or(MissingVision)?;
+            self.vision = Some(vision::Vision::open(&d, &self.core_sha)?);
+        }
+        let v = self.vision.as_mut().context("画像パック")?;
+        let f = fuse::Fusion::new(&v.fusion)?;
+        Ok((v.image(&image_in::from_base64(b64)?, image_in::rgb224)?, f))
+    }
+
+    // 文字を読んだ結果に写真を足す。重みは文字だけの採点（prefix・skip・attrs で絞る前）から決めるので、質問に答えた呼び直しでも変わらない。
+    // us は、この要求で使う米国の木。あれば 5 段とも、無ければ 2・4・6 桁の段だけに足す（ほかの国の 8・10 桁の段は、写真で学習していない）
+    fn fuse(&self, mut r: Read, us: Option<&Tree>, qi: &[f32], f: &fuse::Fusion) -> (Read, Vec<f64>) {
+        let n = self.n_nodes;
+        let coarse = [&r.s[..n[0]], &r.s[n[0]..n[0] + n[1]], &r.s[n[0] + n[1]..]];
+        let cos = |t: usize| fuse::cos(&r.q[t * D..][..D], &qi[t * D..][..D]);
+        let gates: Vec<f64> = match us {
+            Some(tr) => {
+                let s = self.fine(&r, tr, true);
+                // 文字だけの確度: 最初の応答と同じ式。上位の件数は、要求の k によらず 5（係数を 5 で合わせた）
+                let conf = tr.calib2.or(self.calib2).map(|(pool, c2)| {
+                    let (wide, _) = self.score(&r, tr, tr.hs6, 5, b"", &[], &[], AttrMode::WSoft, pool);
+                    let top = &wide[..5.min(wide.len())];
+                    level_conf(&c2, &tr.mass(top, &self.leaf_probs(top)), Some(&tr.mass(&wide, &self.leaf_probs(&wide))), top[0].0 as f64, 0)
+                });
+                (0..5)
+                    .map(|t| {
+                        let lv = if t < 3 { coarse[t] } else if t == 3 { &s[..tr.n_fine[0]] } else { &s[tr.n_fine[0]..] };
+                        let (th, tau) = &f.us[t];
+                        fuse::gate(th, fuse::entropy(lv), cos(t), r.ids.len(), Some((conf.map_or(0.5, |c| c[t]), *tau)))
+                    })
+                    .collect()
+            }
+            None => (0..3).map(|t| fuse::gate(&f.core[t], fuse::entropy(coarse[t]), cos(t), r.ids.len(), None)).collect(),
+        };
+        let text = r.q.clone();
+        for (t, &g) in gates.iter().enumerate() {
+            fuse::add(&mut r.q[t * D..][..D], &qi[t * D..][..D], g);
+        }
+        r.s = self.coarse(&r.q, &r.bmx, r.scale, r.lam);
+        r.q_text = us.map(|_| text);
+        (r, gates)
+    }
+}
+
 // 1 件の入力（JSON の 1 行）→ 応答（JSON の 1 行）
 fn answer(m: &mut Model, line: &str, k: usize, debug: bool) -> Result<String> {
     let v: Value = serde_json::from_str(line)?;
@@ -1679,7 +1769,22 @@ fn answer(m: &mut Model, line: &str, k: usize, debug: bool) -> Result<String> {
         }
         _ => bail!("tariff は国の名前か、名前の並び"),
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    let photo = match &v["imageBase64"] {
+        Value::Null => None,
+        Value::String(b) => Some(m.photo(b)?),
+        _ => bail!("imageBase64 は、画像ファイルの中身の base64（文字）"),
+    };
+    #[cfg(target_arch = "wasm32")]
+    if !v["imageBase64"].is_null() {
+        bail!("写真（imageBase64）は、WebAssembly では使えない（実行ファイルだけ）");
+    }
     let r = m.read(&text, &lex);
+    #[cfg(not(target_arch = "wasm32"))]
+    let (r, gates) = match &photo {
+        Some((qi, f)) => m.fuse(r, tis.iter().map(|&i| &m.trees[i]).find(|t| t.id == US), qi, f),
+        None => (r, Vec::new()),
+    };
     let cand = m.six(&r, prefix.as_bytes(), &skip);
     // shortcut: 6 桁の確度の係数は、最初の英語の応答だけ（日本語の層・prefix つきの呼び直しは、国の木の係数のまま）
     let c6 = if prefix.is_empty() && !r.ja { m.six_conf(&cand) } else { None };
@@ -1779,6 +1884,11 @@ fn answer(m: &mut Model, line: &str, k: usize, debug: bool) -> Result<String> {
         o["bmx"] = json!(r.bmx);
         o["norm"] = json!(m.nfkc.lex_norm(&lex));
         o["path"] = json!(enc::path());
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((qi, _)) = &photo {
+            o["photoWeights"] = json!(gates); // 段ごとの写真の重み
+            o["photoVector"] = json!(qi); // 写真の 5 段の問いのベクトル
+        }
     }
     Ok(o.to_string())
 }
@@ -1953,6 +2063,9 @@ fn run() -> Result<()> {
                 let mut o = json!({ "error": format!("{e:#}") });
                 if let Some(Missing(id)) = e.downcast_ref::<Missing>() {
                     o["missingTariff"] = json!(id);
+                }
+                if e.is::<MissingVision>() {
+                    o["missingVision"] = json!(true);
                 }
                 writeln!(out, "{o}")?
             }
