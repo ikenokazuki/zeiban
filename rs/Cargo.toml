@@ -12,6 +12,7 @@ serde_json = "1"
 # 画像の読み取り（JPEG・PNG・WebP だけ）。WebAssembly には入れない
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+crc32fast = "1" # 画像パックの中身の確かめ（image の PNG の部品も使っている）
 
 [profile.release]
 opt-level = 3

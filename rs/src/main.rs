@@ -47,7 +47,6 @@
 mod enc;
 mod enc_g;
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg(not(target_arch = "wasm32"))]
 mod fuse;
 #[cfg(not(target_arch = "wasm32"))]
 mod huff;
@@ -1686,7 +1685,7 @@ impl Model {
     // 写真（base64）→ 5 段の問いのベクトルと、合わせ方の係数。画像パックは、国の小包と同じ場所から探す
     fn photo(&mut self, b64: &str) -> Result<(Vec<f32>, fuse::Fusion)> {
         if self.vision.is_none() {
-            let d = self.pack_dirs().into_iter().find(|d| d.join("vision.json").is_file()).ok_or(MissingVision)?;
+            let d = self.pack_dirs().into_iter().find(|d| ["vision.json", "vision.bin"].iter().all(|f| d.join(f).is_file())).ok_or(MissingVision)?;
             self.vision = Some(vision::Vision::open(&d, &self.core_sha)?);
         }
         let v = self.vision.as_mut().context("画像パック")?;

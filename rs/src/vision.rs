@@ -27,6 +27,7 @@ struct Section {
     at: u64,
     size: usize,
     raw: usize, // 展開したあとの大きさ（縮めていない区画では size と同じ）
+    crc: u32,   // 中身の CRC-32。読むたびに確かめる（壊れたパックで、黙って違う答えを出さないように）
 }
 
 pub struct Vision {
@@ -60,7 +61,7 @@ impl Vision {
                 _ => bail!("{k}: 知らない形の区画"),
             };
             ensure!(raw <= 1 << 24, "{k}: 区画が大きすぎる");
-            sections.insert(k.clone(), Section { at, size: size as usize, raw: raw as usize });
+            sections.insert(k.clone(), Section { at, size: size as usize, raw: raw as usize, crc: get("crc32")? as u32 });
         }
         Ok(Self { file, sections, fusion: man["fusion"].clone(), enc: Vec::new(), raw: Vec::new(), last: None, hash: RandomState::new() })
     }
@@ -69,7 +70,9 @@ impl Vision {
     fn read(file: &mut File, s: &Section, buf: &mut Vec<u8>) -> Result<()> {
         buf.resize(s.size, 0);
         file.seek(SeekFrom::Start(s.at))?;
-        Ok(file.read_exact(buf)?)
+        file.read_exact(buf)?;
+        ensure!(crc32fast::hash(buf) == s.crc, "画像パック（vision.bin）の中身が壊れている。入れ直す");
+        Ok(())
     }
 
     fn section(&self, name: &str) -> Result<&Section> {

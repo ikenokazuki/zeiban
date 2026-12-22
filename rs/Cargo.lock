@@ -329,6 +329,7 @@ name = "zeiban"
 version = "0.9.0"
 dependencies = [
  "anyhow",
+ "crc32fast",
  "image",
  "memmap2",
  "rayon",

@@ -81,8 +81,50 @@ fn jpeg_is_whole(b: &[u8]) -> bool {
     false
 }
 
+// WebP の区切り（RIFF のチャンク）b を頭からたどり、どれもファイルの中に収まり、中の絵の大きさが外側（frame）と同じかを見る。
+// image-webp は、区切りに書いてある大きさの分だけ先にメモリを取り（4 GB と書いてあれば 4 GB）、中の絵の大きさは展開したあとに比べる。
+// メモリを取れないと、パニックではなくプロセスごと落ちるので、渡す前に断る
+fn webp_is_sound(b: &[u8], mut frame: Option<(u32, u32)>) -> bool {
+    let u24 = |c: &[u8], i: usize| u32::from_le_bytes([c[i], c[i + 1], c[i + 2], 0]) + 1;
+    let mut rest = b;
+    while let Some((head, r)) = rest.split_at_checked(8) {
+        let n = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
+        let Some((c, r)) = r.split_at_checked(n) else { return false };
+        let size = match &head[..4] {
+            b"VP8X" if n >= 10 => {
+                frame = Some((u24(c, 4), u24(c, 7)));
+                None
+            }
+            b"ANMF" if n >= 16 => {
+                let f = (u24(c, 6), u24(c, 9));
+                if !frame.is_some_and(|o| f.0 <= o.0 && f.1 <= o.1) || !webp_is_sound(&c[16..], Some(f)) {
+                    return false;
+                }
+                None
+            }
+            b"VP8 " if n >= 10 => Some((u16::from_le_bytes([c[6], c[7]]) as u32 & 0x3fff, u16::from_le_bytes([c[8], c[9]]) as u32 & 0x3fff)),
+            b"VP8L" if n >= 5 => {
+                let v = u32::from_le_bytes([c[1], c[2], c[3], c[4]]);
+                Some(((v & 0x3fff) + 1, (v >> 14 & 0x3fff) + 1))
+            }
+            b"VP8X" | b"ANMF" | b"VP8 " | b"VP8L" => return false,
+            _ => None,
+        };
+        if size.is_some_and(|s| frame.is_some_and(|f| s != f)) {
+            return false;
+        }
+        rest = r.get(n % 2..).unwrap_or(&[]);
+    }
+    true
+}
+
 fn read(bytes: &[u8]) -> Result<Vec<u8>> {
     ensure!(!bytes.starts_with(&[0xff, 0xd8]) || jpeg_is_whole(bytes), "画像が途中で切れている");
+    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        // RIFF の終わりより後ろに足された中身は見ない
+        let end = (u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize).saturating_add(8).clamp(12, bytes.len());
+        ensure!(webp_is_sound(&bytes[12..end], None), "画像が壊れている");
+    }
     let mut dec = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?.into_decoder().context("画像が読めない（JPEG・PNG・WebP だけ）")?;
     let (w, h) = dec.dimensions();
     ensure!(w > 0 && h > 0, "画像の大きさが 0");
@@ -339,6 +381,22 @@ mod tests {
         assert_eq!(rgb224(&[&j[..], b"trailer"].concat()).unwrap(), rgb224(&j).unwrap());
         let thumb = [&j[..2], b"\xff\xe1\x00\x08\xff\xd8\xff\xd9ab", &j[2..]].concat();
         assert!(rgb224(&thumb).is_ok() && rgb224(&thumb[..thumb.len() / 2]).is_err());
+        // 細工した WebP: 中の区切りの大きさがファイルより大きい（4 GB を取りに行かせる）・外側と中の絵の大きさが違う（画素の上限を抜ける）
+        let vp8 = file(&DynamicImage::ImageRgb8(ImageBuffer::from_pixel(64, 48, Px([9, 9, 9]))), ImageFormat::WebP);
+        let vp8 = &vp8[12..];
+        let chunk = |t: &[u8], d: &[u8]| [t, &(d.len() as u32).to_le_bytes(), d].concat();
+        let riff = |c: &[u8]| [b"RIFF", &(c.len() as u32 + 4).to_le_bytes()[..], b"WEBP", c].concat();
+        let head = |flags: u8, w: u8, h: u8| chunk(b"VP8X", &[flags, 0, 0, 0, w - 1, 0, 0, h - 1, 0, 0]);
+        assert!(rgb224(&riff(&[&head(0, 64, 48)[..], vp8].concat())).is_ok());
+        assert!(rgb224(&riff(&[&head(0, 16, 16)[..], vp8].concat())).unwrap_err().to_string().contains("壊れている"));
+        let huge = [&head(8, 64, 48)[..], vp8, b"EXIF\xf0\xff\xff\xffabcd"].concat();
+        assert!(rgb224(&riff(&huge)).unwrap_err().to_string().contains("壊れている"));
+        let frame = |w: u8, h: u8| chunk(b"ANMF", &[&[0, 0, 0, 0, 0, 0, w - 1, 0, 0, h - 1, 0, 0, 100, 0, 0, 0][..], vp8].concat());
+        let anim = |w: u8, h: u8| riff(&[&head(2, 64, 48)[..], &chunk(b"ANIM", &[0; 6]), &frame(w, h)].concat());
+        assert!(rgb224(&anim(64, 48)).is_ok());
+        for (w, h) in [(8, 8), (65, 48)] {
+            assert!(rgb224(&anim(w, h)).unwrap_err().to_string().contains("壊れている"));
+        }
         // 途中の 1 バイトを壊しても落ちない（読めることも、エラーになることもある）
         let w = file(&image::load_from_memory(&p).unwrap(), ImageFormat::WebP);
         for f in [&p, &j, &w] {

@@ -10,6 +10,7 @@
 import hashlib
 import json
 import sys
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -70,7 +71,7 @@ def build(src: dict, fusion: dict, core: dict, out: Path):
 
     def put(name, data: bytes, dtype, shape, **more):
         blob.extend(b'\0' * (-len(blob) % 64))
-        sec[name] = {'offset': len(blob), 'size': len(data), 'dtype': dtype, 'shape': list(map(int, shape)), **more}
+        sec[name] = {'offset': len(blob), 'size': len(data), 'crc32': zlib.crc32(data), 'dtype': dtype, 'shape': list(map(int, shape)), **more}
         blob.extend(data)
 
     for name, (w, b) in mats.items():
