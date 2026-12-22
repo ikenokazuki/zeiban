@@ -34,6 +34,8 @@ QN = 30                                                # 質問を作る候補�
 
 def build(item):
     """入力の 1 件 → (モデルに渡す文, 語の一致に使う文)。text があればそのまま。無ければ name・material・categories・description から組み立てる。"""
+    if item.get('imageBase64') is not None:
+        raise ValueError('写真（imageBase64）は、この Python の実装では使えない（実行ファイルだけ）')
     if isinstance(item.get('text'), str):
         return item['text'], item['lex'] if isinstance(item.get('lex'), str) else item['text']
     field = lambda k: (item[k].strip() or None) if isinstance(item.get(k), str) else None

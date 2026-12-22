@@ -1,9 +1,10 @@
 // npm で入れた zeiban と zeiban-vision の確かめ（wheels.yml の npm-test から呼ぶ。zeiban・zeiban-tariff-us・zeiban-tariff-eu・zeiban-vision を入れたフォルダに写してから）:
 //   node vision_check.mjs   （bun でも）。写真は、ここで作る合成の画像だけを使う。
 import assert from 'node:assert/strict';
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { crc32, deflateSync } from 'node:zlib';
-import { open } from 'zeiban';
+import { load, open } from 'zeiban';
 
 function png(w, h, f) {
   const raw = Buffer.concat(Array.from({ length: h }, (_, y) => Buffer.from([0, ...Array.from({ length: w }, (_, x) => f(x, y)).flat()])));
@@ -40,4 +41,7 @@ z.close();
 const w = await open(undefined, undefined, { engine: 'wasm' });
 assert.throws(() => w.classify(ITEM, 5, { image: photo }), /WebAssembly/);
 assert.throws(() => w.classify({ ...ITEM, imageBase64: photo.toString('base64') }), /WebAssembly/);
+const [m, b, x] = ['zeiban.json', 'zeiban.bin', 'zeiban.wasm'].map((f) => readFileSync(fileURLToPath(import.meta.resolve(`zeiban/${f}`))));
+const l = await load(x, m, b);
+assert.throws(() => l.classify({ name: 'Tote' }, 5, { image: photo }), /WebAssembly/);
 console.log('vision check ok');

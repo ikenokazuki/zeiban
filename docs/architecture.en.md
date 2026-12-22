@@ -76,6 +76,7 @@ A single bundle from v0.7.x (a `zeiban.bin` whose manifest has no `treeId`) stil
 Needed only for photos. It holds the image side of `google/siglip2-base-patch16-224` (12 layers, width 768) and a head that gives one 256-dimensional vector for each of the 2-, 4-, 6-, 8- and 10-digit levels. The matrices are 4-bit and each one is further compressed with a Huffman code (`huff8`: `46.8 MB` to `34.0 MB`, without changing a single value). The other 2.1 MB are per-row scales, biases and normalization.
 
 - Unlike the core it is not memory-mapped. Matrices are read from the file one at a time and unpacked into the same buffer. Unpacking takes about 0.05 s per photo, and resident memory barely grows.
+- The manifest has a CRC-32 for every section, checked on every read. A damaged pack gives an error instead of an answer.
 - It is read only when `coreSha256` in its manifest equals `sha256` in the core's manifest (the photo vectors were trained against that core's vectors).
 - `hts/vision_pack.py` builds it from the training output and checks after writing that every value is the same.
 

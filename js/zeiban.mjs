@@ -37,7 +37,8 @@ export async function load(wasm, manifest, bundle) {
       give(ex.zb_load_tariff, m, b);
     },
     /** req: {name, material?, categories?, description?, prefix?, skip?, confirm?, attrs?, questionMode?, attrMode?} → 応答。k は上位の件数（確度は 5 で合わせてある） */
-    classify(req, k = 5) {
+    classify(req, k = 5, { image } = {}) {
+      if (image != null) throw new Error('zeiban: 写真は、WebAssembly では使えない（実行ファイルだけ）');
       const b = enc.encode(JSON.stringify(req));
       const p = put(b);
       const rc = ex.zb_classify(p, b.length, k);
@@ -250,8 +251,7 @@ function withPacks(z, man, P, download) {
     loaded.add(name);
     return true;
   };
-  const classify = (r, k, { image } = {}) => {
-    if (image != null) throw new Error('zeiban: 写真は、WebAssembly では使えない（実行ファイルだけ）');
+  const classify = (r, k, opt) => {
     // tariff の無い要求（実行ファイルと同じ決まり）: 小包が 1 つならそれ、無ければ 6 桁だけ、2 つ以上ならエラー
     if (man.treeId && r?.tariff == null) {
       const names = [...new Set([...loaded, ...P.names()])].sort();
@@ -259,10 +259,10 @@ function withPacks(z, man, P, download) {
       if (names.length === 1) fromDisk(names[0]);
     }
     try {
-      return z.classify(r, k);
+      return z.classify(r, k, opt);
     } catch (e) {
       if (!e.missingTariff || !fromDisk(e.missingTariff)) throw e;
-      return classify(r, k);
+      return classify(r, k, opt);
     }
   };
   return fetching(

@@ -89,7 +89,7 @@ cd zeiban/rs
 cargo build --release
 ```
 
-This produces `rs/target/release/zeiban` (about `1.1 MB`, `1,098,704` bytes stripped). Checked on x86-64 Linux. It also builds, passes its tests and runs on ARM64 Linux and macOS (checked on GitHub-hosted runners: see [Speed and size](#by-machine-and-runtime-same-inputs)). x86-64 CPUs with AVX2, and ARM64 (NEON), use dedicated dynamic `int8` (`K=64`) kernels; others fall back to plain Rust automatically (`ZEIBAN_PORTABLE=1` forces plain Rust; `ZEIBAN_FP32=1` forces FP32). A prebuilt `zeiban-linux-x86_64` binary (`glibc`) is also attached to the release (sha256 `2d082404b0eab820fc1b37f55827d4c6da9f251c3d36b133441c44ef83f5a659`).
+This produces `rs/target/release/zeiban` (about `2.1 MB`, `2,139,128` bytes stripped; about half of it reads product photos). Checked on x86-64 Linux. It also builds, passes its tests and runs on ARM64 Linux and macOS (checked on GitHub-hosted runners: see [Speed and size](#by-machine-and-runtime-same-inputs)). x86-64 CPUs with AVX2, and ARM64 (NEON), use dedicated dynamic `int8` (`K=64`) kernels; others fall back to plain Rust automatically (`ZEIBAN_PORTABLE=1` forces plain Rust; `ZEIBAN_FP32=1` forces FP32). A prebuilt `zeiban-linux-x86_64` binary (`glibc`) is also attached to the release (sha256 `2d082404b0eab820fc1b37f55827d4c6da9f251c3d36b133441c44ef83f5a659`).
 
 ### 2. Get the bundle
 
@@ -144,6 +144,7 @@ Input fields:
 | `material` | Material (optional) |
 | `categories` | Shop categories: a string or a list of strings (optional) |
 | `description` | Description (optional) |
+| `imageBase64` | A photo of the product: the base64 of a JPEG, PNG or WebP file (optional; needs the photo pack, see [Adding a photo](#adding-a-photo)) |
 | `prefix` | Leading digits you already know: 2, 4, 6, 8 or 10 digits (optional; see [Questions and follow-up calls](#questions-and-follow-up-calls)) |
 | `attrs` | Answers to attribute questions, e.g. `{"material": "textile_cotton"}` or `{"material": ["..."]}` (`null` to skip; optional) |
 | `skip` | Leading digits to exclude from the candidates (strings of 2, 4, 6, 8 or 10 digits). After choosing "none of these" on a question, pass its `noneOfThese.skip` as is (optional) |
@@ -290,10 +291,11 @@ const r = z.classify({ name: 'Tote bag', tariff: 'us' }, 5, { image: 'photo.jpg'
 - **A photo also breaks some answers.** Of the 218 items, with the name only it fixed `41` and broke `8`; with a description it fixed `30` and broke `16`.
 - With the US pack the photo is used for all ten digits (name only, 10 digits, the 218 items: `0.450` → `0.569`). For other tariffs and without a pack it is used up to 6 digits; its effect on their 8 and 10 digits has not been measured.
 - Japanese product names work too, but the effect has not been measured in Japanese.
-- One photo adds `0.43 s` (median, AVX2, two threads). Peak resident memory is about `115 MB` with 1000 × 1000 photos (`108 MB` with text only). Photos above 10 megapixels take it to about `200 MB` while they are being opened.
+- One photo adds `0.43 s` (median, AVX2, two threads). Peak resident memory is about `115 MB` with 1000 × 1000 photos (`108 MB` with text only). Large photos need more while they are being opened: about `200 MB` in total above 10 megapixels, and up to `330 MB` at the 25-megapixel limit.
 - When you call again to answer a question, pass the same photo again (the last one is remembered and not computed twice).
 - One photo per request, up to `20 MB` and `25` megapixels. The name is still required.
 - In the request JSON the field is `imageBase64` (the base64 of the file). Paths and URLs are not accepted there, so a request from outside cannot make zeiban read a local file. `image` in Python and JavaScript is an argument of the call, not a field of the request.
+- A damaged or cut-off photo is an error. JPEG has no checksum, so damage in the middle of a JPEG can go unnoticed and give a different answer.
 - Without the photo pack the answer is `{"error": "…", "missingVision": true}` (`MissingVision` in pip, an error carrying `missingVision` in npm). WebAssembly cannot use photos.
 
 ### Japanese names
