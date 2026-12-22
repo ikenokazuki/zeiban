@@ -7,14 +7,20 @@ name: wheels
 #   zeiban-vision:       画像パック（vision.json・vision.bin）だけを入れた wheel。`pip install "zeiban[vision]"` で入る
 #   npm:                 zeiban（包み・コア・zeiban.wasm）・zeiban-vision・zeiban-bin-<os>-<cpu>（実行ファイル）・zeiban-tariff-<国>（ジョブ npm・npm-test）
 # コア・小包・zeiban.wasm は本体のリリース（下の CORE_RELEASE）から取り、リポジトリの releases/zeiban-<タグ>.sha256 と照らしてから詰める（hts/release_files.sh）。
-# 引き金: 本体のリリース（タグ vX.Y.Z。ハイフンの無いもの）を人が画面で公開したとき（release: published）。そのリリースのファイルで組んで確かめ、
-#   PyPI に出す（Trusted Publisher。トークンは置かない。環境は zeiban が `pypi`、zeiban-bundle が `pypi-bundle`、zeiban-tariff-<国> が `pypi-tariff-<国>`、zeiban-vision が `pypi-vision`）。
-#   npm に出す（ジョブ publish-npm。環境 `npm`。Trusted Publisher の `--allow-publish` で直接公開。zeiban-bin-*・zeiban-tariff-*・zeiban-vision が先、zeiban が最後）。
-#   Hugging Face に上げて同じ名前のタグを付ける（ジョブ publish-hf。環境 `hf` の secret HF_TOKEN。カードはリポジトリの hf/README.md）。
-#   公開の前に、版（Cargo.toml・pyproject.toml・package.json）がタグと同じかを確かめる。
-# 手でも回せる（workflow_dispatch。下の CORE_RELEASE の版で組む。publish にチェックを入れたときだけ、上の 3 つに出す）。
+# 本体の版の公開は、タグ vX.Y.Z を push すると、最後まで自動で進む:
+#   1. 前もって、下書きのリリース（タグと同じ名前）に、コア・小包・画像パック・zeiban.wasm などを置いておく（git に入れられない大きさなので）。
+#      その sha256 の一覧 releases/zeiban-<タグ>.sha256 は、タグの付くコミットに入れておく（リリースのファイルではなく、リポジトリの値を信じる）。
+#   2. git push origin main vX.Y.Z → ジョブ files が下書きのファイルを取って照らし、版（Cargo.toml・pyproject.toml・package.json）がタグと同じか、
+#      タグが main の上にあるかを確かめる。全部の OS・CPU で組み、入れて動かす。ここまでで 1 つでも落ちたら、何も公開しない。
+#   3. PyPI の zeiban-vision → GitHub のリリース（下書きを公開。Linux の実行ファイルは、ここで組んだ wheel のものを載せる）→ PyPI の残り → npm と Hugging Face。
+#   PyPI は Trusted Publisher（トークンは置かない。環境は zeiban が `pypi`、zeiban-bundle が `pypi-bundle`、zeiban-tariff-<国> が `pypi-tariff-<国>`、zeiban-vision が `pypi-vision`）。
+#   npm はジョブ publish-npm（環境 `npm`。Trusted Publisher の `--allow-publish`。zeiban-bin-*・zeiban-tariff-*・zeiban-vision が先、zeiban が最後）。
+#   Hugging Face はジョブ publish-hf（環境 `hf` の secret HF_TOKEN。カードはリポジトリの hf/README.md。同じ名前のタグを付ける）。
+#   途中で落ちたときは、直してから、その実行の落ちたジョブだけを回し直す（もう出たものは飛ばす）。
+# 手でも回せる（workflow_dispatch。入力 core の版のファイルで組む。下書きのリリースでもよい。publish にチェックを入れたときだけ公開する）。タグを push する前に、枝で組んで確かめるのに使う。
 # npm の公開元の設定（npmjs.com、または `npm trust github <パッケージ> --file wheels.yml --repo ikenokazuki/zeiban --env npm --allow-publish`）は、
-#   作ってから 2 日以内に 1 回公開しないと失効する。設定の無いパッケージ（新しく足したもの）は、リリースを公開する直前に設定する。
+#   npm に在るパッケージにしか作れず、作ってから 2 日以内に 1 回公開しないと失効する。新しく足したパッケージは、最初の版だけ手で公開し（この流れは、もう在る版を飛ばす）、
+#   次の版のタグを push する直前に設定する。
 #
 # 改訂の一式（リリース `<もとの版>-hts-<関税表の版>`。watch.yml が下書きで作る）は、下のジョブ rev・rev-pypi・rev-npm が PyPI と npm に出す。
 #   引き金: 人が下書きのリリースを公開したとき（release: published）。または手で、revision にタグを入れて回す（dry_run なら、組んで確かめるだけ。下書きのままでも回せる）。
@@ -23,12 +29,18 @@ name: wheels
 #   1 つの一式の改訂（v0.7.x）: zeiban-bundle を `<もとの版>.post<n>` で出す（環境 `pypi-bundle`）。npm: zeiban を `<もとの版>-hts.<n>`（環境 `npm`）で出す。
 #   版の番号の決まりは hts/rev_pkg.py。このファイルの名前は変えない（PyPI・npm の公開元の登録が、ファイルの名前で結び付いている）。
 on:
-  release:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  release:                 # 改訂の一式（`-hts-` のタグ）だけ。本体の版は、上のタグの push で進む
     types: [published]
   workflow_dispatch:
     inputs:
+      core:
+        description: '本体の版（リリースのタグ。下書きでもよい）'
+        type: string
+        default: 'v0.10.0'
       publish:
-        description: '組んだ wheel を PyPI に公開する'
+        description: '組んで確かめたあと、GitHub・PyPI・npm・Hugging Face に公開する'
         type: boolean
         default: false
       revision:
@@ -44,14 +56,42 @@ permissions:
   contents: read
 
 env:
-  # 本体のリリース（コア・国の小包・zeiban.wasm の取り元）と国の小包。本体のリリースの公開で回るときはそのタグ、手で回すときは右の版。
-  # 右の版は、リリースのときに、sha256 の一覧 releases/zeiban-<タグ>.sha256 と一緒に直す
-  CORE_RELEASE: ${{ (github.event_name == 'release' && !contains(github.event.release.tag_name, '-')) && github.event.release.tag_name || 'v0.9.0' }}
+  # 本体の版（コア・国の小包・画像パック・zeiban.wasm の取り元のリリース）
+  CORE_RELEASE: ${{ github.event_name == 'push' && github.ref_name || inputs.core }}
   TARIFFS: us eu
 
 jobs:
+  # リリース（下書きでもよい）のファイルを取り、リポジトリの sha256 と照らして、ほかのジョブに渡す
+  files:
+    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.revision == '') || github.event_name == 'push' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write        # 下書きのリリースのファイルは、書き込みの権限が無いと取れない。ここでは何も書かない
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: The tag is on main and the versions match it
+        if: ${{ github.event_name == 'push' }}
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          V="${CORE_RELEASE#v}"
+          grep -qx "version = \"$V\"" rs/Cargo.toml
+          grep -qx "version = \"$V\"" python-bundle/pyproject.toml
+          test "$(node -p "require('./js/package.json').version")" = "$V"
+          grep -q "The current version is \`$CORE_RELEASE\`" hf/README.md
+      - name: Download the release files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: hts/release_files.sh "$CORE_RELEASE" rel
+      - uses: actions/upload-artifact@v6
+        with:
+          name: release-files
+          path: rel
+          retention-days: 7
+
   linux:
-    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.revision == '') || (github.event_name == 'release' && !contains(github.event.release.tag_name, '-')) }}
+    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.revision == '') || github.event_name == 'push' }}
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
@@ -72,7 +112,7 @@ jobs:
           path: dist
 
   windows:
-    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.revision == '') || (github.event_name == 'release' && !contains(github.event.release.tag_name, '-')) }}
+    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.revision == '') || github.event_name == 'push' }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6
@@ -87,7 +127,7 @@ jobs:
           path: dist
 
   macos:
-    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.revision == '') || (github.event_name == 'release' && !contains(github.event.release.tag_name, '-')) }}
+    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.revision == '') || github.event_name == 'push' }}
     runs-on: ${{ matrix.platform.runner }}
     strategy:
       fail-fast: false
@@ -110,7 +150,7 @@ jobs:
           path: dist
 
   sdist:
-    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.revision == '') || (github.event_name == 'release' && !contains(github.event.release.tag_name, '-')) }}
+    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.revision == '') || github.event_name == 'push' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -125,26 +165,19 @@ jobs:
           path: dist
 
   bundle:
-    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.revision == '') || (github.event_name == 'release' && !contains(github.event.release.tag_name, '-')) }}
+    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.revision == '') || github.event_name == 'push' }}
+    needs: [files]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - name: The versions match the release tag
-        if: ${{ github.event_name == 'release' }}
-        run: |
-          V="${CORE_RELEASE#v}"
-          grep -qx "version = \"$V\"" rs/Cargo.toml
-          grep -qx "version = \"$V\"" python-bundle/pyproject.toml
-          test "$(node -p "require('./js/package.json').version")" = "$V"
-      - name: Download the core, the tariff packs and the photo pack
-        run: |
-          hts/release_files.sh "$CORE_RELEASE" python-bundle/zeiban_bundle zeiban.bin zeiban.json
-          # shellcheck disable=SC2046
-          hts/release_files.sh "$CORE_RELEASE" rel vision.json vision.bin $(for n in $TARIFFS; do echo "tariff-$n.json tariff-$n.bin"; done)
-          cp LICENSE NOTICE python-bundle/zeiban_bundle/
+      - uses: actions/download-artifact@v7
+        with:
+          name: release-files
+          path: rel
+      - run: cp rel/zeiban.bin rel/zeiban.json LICENSE NOTICE python-bundle/zeiban_bundle/
       - name: Build the data wheels
         run: |
           python -m pip install build
@@ -255,8 +288,8 @@ jobs:
 
   # npm のパッケージを組む: 実行ファイルは上で組んだ wheel から取り出す（hts/npm_pkgs.py）。版は js/package.json の version
   npm:
-    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.revision == '') || (github.event_name == 'release' && !contains(github.event.release.tag_name, '-')) }}
-    needs: [linux, windows, macos]
+    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.revision == '') || github.event_name == 'push' }}
+    needs: [files, linux, windows, macos]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -265,10 +298,10 @@ jobs:
           pattern: wheels-*
           merge-multiple: true
           path: wheels
-      - name: Download the core, the tariff packs, the photo pack and zeiban.wasm
-        run: |
-          # shellcheck disable=SC2046
-          hts/release_files.sh "$CORE_RELEASE" rel zeiban.json zeiban.bin zeiban.wasm vision.json vision.bin $(for n in $TARIFFS; do echo "tariff-$n.json tariff-$n.bin"; done)
+      - uses: actions/download-artifact@v7
+        with:
+          name: release-files
+          path: rel
       - name: Build the npm packages
         run: |
           python3 hts/npm_pkgs.py wheels rel npm-dist
@@ -315,12 +348,56 @@ jobs:
           ZEIBAN_BIN=no-such-zeiban node npm_check.mjs wasm
           echo '{"name": "Womens tote bag", "tariff": "eu"}' | npx zeiban | head -c 80; echo
 
+  # 画像パック。新しい名前なので最初に出す（公開元の登録が無ければここで止まり、ほかは何も公開しない）
+  publish-vision:
+    name: Publish zeiban-vision to PyPI
+    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.publish && inputs.revision == '') || github.event_name == 'push' }}
+    needs: [test, musl-test, sdist, npm-test]
+    runs-on: ubuntu-latest
+    environment: pypi-vision
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: tariff-wheels
+          path: all
+      - run: mkdir dist && mv all/zeiban_vision-*.whl dist/ && ls -l dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
+
+  # 下書きのリリースを公開する。Linux の実行ファイルは、上で組んで確かめた manylinux の wheel のものを載せる（手元で組んだものだと、ほかの Linux で動かないことがある）
+  publish-github:
+    name: Publish the GitHub release
+    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.publish && inputs.revision == '') || github.event_name == 'push' }}
+    needs: [publish-vision]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: wheels-linux-x86_64-auto
+          path: wheel
+      - name: Attach the Linux executable and publish
+        run: |
+          unzip -jo wheel/zeiban-*.whl '*.data/scripts/zeiban' -d .
+          mv zeiban zeiban-linux-x86_64 && chmod +x zeiban-linux-x86_64
+          sha256sum zeiban-linux-x86_64 | tee zeiban-linux-x86_64.sha256
+          gh release upload "$CORE_RELEASE" zeiban-linux-x86_64 zeiban-linux-x86_64.sha256 --clobber
+          gh release edit "$CORE_RELEASE" --draft=false --latest
+          echo "公開した: https://github.com/$GH_REPO/releases/tag/$CORE_RELEASE" >> "$GITHUB_STEP_SUMMARY"
+
   # PyPI は、同じ設定（リポジトリ・ワークフロー・環境）の登録待ちの公開元を、別のプロジェクト名で 2 つ持てない。
   # それで、一式（zeiban-bundle）と本体（zeiban）を、環境の名前が違う 2 つの段に分けて出す。一式が先（本体がこれに依存するので）。
   publish-bundle:
     name: Publish zeiban-bundle to PyPI
-    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.publish && inputs.revision == '') || (github.event_name == 'release' && !contains(github.event.release.tag_name, '-')) }}
-    needs: [test, musl-test, sdist, npm-test]
+    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.publish && inputs.revision == '') || github.event_name == 'push' }}
+    needs: [publish-github]
     runs-on: ubuntu-latest
     environment: pypi-bundle
     permissions:
@@ -338,7 +415,7 @@ jobs:
   # 国の小包。環境を国ごとに分ける（登録待ちの公開元は、同じ設定で 1 つしか持てないので）。国の並びは上の TARIFFS と同じにする
   publish-tariffs:
     name: Publish zeiban-tariff-${{ matrix.name }} to PyPI
-    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.publish && inputs.revision == '') || (github.event_name == 'release' && !contains(github.event.release.tag_name, '-')) }}
+    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.publish && inputs.revision == '') || github.event_name == 'push' }}
     needs: [publish-bundle]
     runs-on: ubuntu-latest
     strategy:
@@ -357,28 +434,10 @@ jobs:
         with:
           skip-existing: true
 
-  publish-vision:
-    name: Publish zeiban-vision to PyPI
-    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.publish && inputs.revision == '') || (github.event_name == 'release' && !contains(github.event.release.tag_name, '-')) }}
-    needs: [publish-bundle]
-    runs-on: ubuntu-latest
-    environment: pypi-vision
-    permissions:
-      id-token: write
-    steps:
-      - uses: actions/download-artifact@v7
-        with:
-          name: tariff-wheels
-          path: all
-      - run: mkdir dist && mv all/zeiban_vision-*.whl dist/ && ls -l dist
-      - uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          skip-existing: true
-
   publish:
     name: Publish zeiban to PyPI
-    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.publish && inputs.revision == '') || (github.event_name == 'release' && !contains(github.event.release.tag_name, '-')) }}
-    needs: [publish-bundle, publish-tariffs, publish-vision]
+    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.publish && inputs.revision == '') || github.event_name == 'push' }}
+    needs: [publish-bundle, publish-tariffs]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -397,7 +456,7 @@ jobs:
   # npm に OIDC（Trusted Publisher, `--allow-publish`）でトークンなし公開する。zeiban の optionalDependencies が指すので、zeiban-bin-* と小包が先。
   publish-npm:
     name: Publish the npm packages
-    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.publish && inputs.revision == '') || (github.event_name == 'release' && !contains(github.event.release.tag_name, '-')) }}
+    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.publish && inputs.revision == '') || github.event_name == 'push' }}
     needs: [publish]
     runs-on: ubuntu-latest
     environment: npm
@@ -436,7 +495,7 @@ jobs:
   # Hugging Face（ikeno-ada/zeiban）に上げて、同じ名前のタグを付ける（hts/hf_upload.py。そのタグがもう在れば何もしない）
   publish-hf:
     name: Upload to Hugging Face
-    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.publish && inputs.revision == '') || (github.event_name == 'release' && !contains(github.event.release.tag_name, '-')) }}
+    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.publish && inputs.revision == '') || github.event_name == 'push' }}
     needs: [publish]
     runs-on: ubuntu-latest
     environment: hf
@@ -445,10 +504,10 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - name: Download the core, the tariff packs and the tokenizers
-        run: |
-          # shellcheck disable=SC2046
-          hts/release_files.sh "$CORE_RELEASE" hf zeiban.bin zeiban.json tokenizer.json bmx-tokenizer.json vision.json vision.bin $(for n in $TARIFFS; do echo "tariff-$n.json tariff-$n.bin"; done)
+      - uses: actions/download-artifact@v7
+        with:
+          name: release-files
+          path: hf
       - name: Upload
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
