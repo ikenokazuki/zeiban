@@ -1,6 +1,6 @@
 # zeiban-bundle
 
-The model data for [zeiban](https://pypi.org/project/zeiban/), a small CPU-only model that predicts HS codes for a product text. This package holds the core, two files, `zeiban.bin` (75 MB) and `zeiban.json`, and nothing else: on its own it answers up to 6 digits. The 8- and 10-digit codes of a tariff come from the tariff packs (`pip install "zeiban[us]"`, `"zeiban[eu]"`).
+The model data for [zeiban](https://pypi.org/project/zeiban/), a small CPU-only model that predicts HS codes for a product text. This package holds the core, two files, `zeiban.bin` (66 MB) and `zeiban.json`, and nothing else: on its own it answers up to 6 digits. The 8- and 10-digit codes of a tariff come from the tariff packs (`pip install "zeiban[us]"`, `"zeiban[eu]"`).
 
 You normally do not install it yourself: `pip install zeiban` pulls it in, and `zeiban.Zeiban()` finds it.
 

@@ -178,6 +178,7 @@ jobs:
           python3 hts/rev_verify.py demo
           python3 hts/rev_pkg.py demo
           python3 hts/split.py demo
+          python3 hts/pack_core.py demo
       - name: もとのリリース（学習した最新のリリース）
         run: |
           if [[ "$NEW" =~ ^[0-9]{4}HTS[A-Za-z0-9]{1,12}$ ]]; then T=us; TREE="releases/$NEW.json.gz"

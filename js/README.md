@@ -2,7 +2,7 @@
 
 Predicts HS codes for a product text: the 6-digit HS code, and with a tariff pack the 8- and 10-digit codes of that tariff (the US HTS, or the EU CN and TARIC). It runs on the CPU inside your own machine: no GPU, no API calls, and the product text is not sent anywhere.
 
-This package is the npm build of [zeiban](https://github.com/ikenokazuki/zeiban): the model data (`zeiban.bin`, 75 MB, and `zeiban.json`), a small wrapper with no dependencies, and two ways to run the model:
+This package is the npm build of [zeiban](https://github.com/ikenokazuki/zeiban): the model data (`zeiban.bin`, 66 MB, and `zeiban.json`), a small wrapper with no dependencies, and two ways to run the model:
 
 - **The native executable** (about 2 MB). npm installs the one for your OS and CPU as an optional dependency (`zeiban-bin-linux-x64`, `-linux-arm64`, `-darwin-x64`, `-darwin-arm64`, `-windows-x64`). It is used when present.
 - **WebAssembly** (`zeiban.wasm`, 0.6 MB), the fallback: on other platforms, with `--omit=optional`, and in browsers.
@@ -15,7 +15,7 @@ It runs in Node 18+, Bun and Deno, and (WebAssembly only) in browsers.
 npm install zeiban
 ```
 
-The download is about 60 MB, because the model data is included. This gives the 6-digit code. For the 8- and 10-digit codes, add the tariff packs you need (each a few MB):
+The download is about 56 MB, because the model data is included. This gives the 6-digit code. For the 8- and 10-digit codes, add the tariff packs you need (each a few MB):
 
 ```sh
 npm install zeiban-tariff-us    # US HTS

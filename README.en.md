@@ -6,7 +6,7 @@ A small model that predicts tariff codes from a product text (name, material, ca
 
 The current version is `v0.10.0`. This file describes the current version only. What changed in each version, comparisons with earlier versions, and experiments that were not adopted are in [CHANGELOG.en.md](CHANGELOG.en.md). How the core and the packs work is in [docs/architecture.en.md](docs/architecture.en.md).
 
-- **Compact**: a `75.0 MB` core (`zeiban.bin`, `74,985,864` bytes) plus the packs you need (US `6.3 MB`, EU `5.8 MB`); about `118 MB` peak resident memory, `0.12 s` median per item (AVX2; p95 `0.45 s`; see [Speed and size](#speed-and-size)).
+- **Compact**: a `65.9 MB` core (`zeiban.bin`, `65,895,496` bytes) plus the packs you need (US `6.3 MB`, EU `5.8 MB`); about `118 MB` peak resident memory, `0.12 s` median per item (AVX2; p95 `0.45 s`; see [Speed and size](#speed-and-size)).
 - **Choose the country**: `"tariff"` in the request picks `"us"` or `"eu"`; a list (`["us", "eu"]`) returns both in one call. Without a pack, it answers up to 6 digits ([Countries and packs](#countries-and-packs)).
 - **Answers with its doubts**: the code, calibrated confidence, alternates, the basic duty rate (US only), and **clarifying questions**: attribute → 6 digits → 10 digits (for the EU, 8 digits → 10 digits after the 6), at most 5 options each (with several tariffs, the top-level `questions` also offers a unified 6-digit question before the 6 digits are settled); the question text, and names up to 6 digits, also come in Japanese (the wording of Japan's tariff schedule; 8 and 10 digits are English only, see [Japanese names](#japanese-names)); when no option fits, "none of these" moves on to the next candidates ([Questions and follow-up calls](#questions-and-follow-up-calls)).
 - **Follows tariff revisions**: watchers archive every US release (daily) and the EU tariff (weekly) with their diffs. The tables (tree, row texts, duty rates, attributes) are data, not weights; on a revision, only that country's pack is rebuilt, without retraining ([Following tariff revisions](#following-tariff-revisions)).
@@ -37,7 +37,7 @@ This file is a shorter English version of the [Japanese README](README.md), whic
 
 ## Usage
 
-The easiest way is a package. The core (the model data, 75 MB) comes with it, so it works right after the install. On its own it answers up to 6 digits; add the pack of each country whose 8 and 10 digits you need (a few MB each).
+The easiest way is a package. The core (the model data, 66 MB) comes with it, so it works right after the install. On its own it answers up to 6 digits; add the pack of each country whose 8 and 10 digits you need (a few MB each).
 
 ```sh
 pip install zeiban              # Python, up to 6 digits: the native binary inside a wheel (no PyTorch, no NumPy)
@@ -361,7 +361,7 @@ echo "207c875601acf883d265d2a05cd7d16fc9efae0924b85689a1d9179a0c8c5c8e  zeiban.w
 echo '{"name": "Womens tote bag", "tariff": "us"}' | node js/zeiban.mjs zeiban.wasm bundle
 ```
 
-The npm package [`zeiban`](https://www.npmjs.com/package/zeiban) holds `zeiban.wasm`, the wrapper and the core (`zeiban.json`, `zeiban.bin`); the download is about 60 MB. The packs are `zeiban-tariff-us` and `zeiban-tariff-eu`, and the native binaries `zeiban-bin-<os>-<cpu>` (optional dependencies, used instead of WebAssembly when present):
+The npm package [`zeiban`](https://www.npmjs.com/package/zeiban) holds `zeiban.wasm`, the wrapper and the core (`zeiban.json`, `zeiban.bin`); the download is about 56 MB. The packs are `zeiban-tariff-us` and `zeiban-tariff-eu`, and the native binaries `zeiban-bin-<os>-<cpu>` (optional dependencies, used instead of WebAssembly when present):
 
 ```sh
 npm install zeiban zeiban-tariff-us
@@ -456,7 +456,7 @@ The content is the same as GitHub release `v0.10.0` (same sha256 for the core an
 | | Needed at run time | Ruling-like text, 10d / 6d | E-commerce titles, 10d / 6d | Everyday goods, 6d |
 |---|---|---|---|---|
 | Items | | 145 | 422 | 98 |
-| **zeiban (no questions)** | CPU, 81.3 MB (core + US pack) | **0.497** / **0.614** | **0.320** / **0.483** | **0.929** |
+| **zeiban (no questions)** | CPU, 72.2 MB (core + US pack) | **0.497** / **0.614** | **0.320** / **0.483** | **0.929** |
 | – 95% interval | | 0.414–0.579 / 0.538–0.690 | 0.277–0.363 / 0.436–0.531 | 0.878–0.969 |
 | – gold code in top 5 | | 0.676 / 0.800 | 0.583 / 0.652 | 0.959 |
 | – **after 3 questions answered correctly** (always-ask flow) | CPU, 4.3 options on average | **0.752** / **0.862** | **0.768** / **0.810** | **0.990** |
@@ -474,7 +474,7 @@ Targets set before development:
 | ATLAS test (all 200), 10 digits > 40.0% (Atlas) | `54.5%` | met |
 | HSCodeComp test (422), 10 digits ≥ 30% | `32.0%` | met |
 | Accuracy ≥ 90% among answers with confidence ≥ 0.9 | 6d `95.2%` (`146` items), 10d `80.0%` (`20` items) | 6d met, 10d not met |
-| Bundle size / resident memory / latency (`80 MB` / `200 MB` / p95 `550 ms`) | core + US pack `81.3 MB` (`77.6 MiB`), `117.3 MB`, p95 `0.44 s` | ○ |
+| Bundle size / resident memory / latency (`80 MB` / `200 MB` / p95 `550 ms`) | core + US pack `72.2 MB` (`68.9 MiB`), `117.3 MB`, p95 `0.44 s` | ○ |
 
 The size, memory and latency target was `60 MB` / `80 MB` / `1 s` at the start; it was revised to the values above when the reader became 24 layers.
 
@@ -637,17 +637,17 @@ Measured on GitHub-hosted runners with the same 64 public inputs for every runti
 | In the core (`zeiban.bin`) | MB |
 |---|---|
 | 24 layers of the reader (`L0,1,2,23` 4-bit + `L3..L22` 2-bit) | 39.12 |
-| Token embeddings (49,106 tokens, 8-bit) | 12.77 |
-| Lexical index (BMX, 19,926 documents) | 12.27 |
+| Token embeddings (49,106 tokens, 4-bit; compressed token by token, 12.77 before) | 10.49 |
+| Lexical index (BMX, 19,926 documents; compressed, 12.27 before) | 6.75 |
 | Per-layer embeddings (`PLE`, 12,288 entries) | 3.20 |
 | Lexical tokenizer tables & NFKC tables | 2.44 |
 | Reader BPE tokenizer tables | 1.89 |
-| Japanese names (`label_ja`, 2, 4 and 6 digits) | 0.93 |
+| Japanese names (`label_ja`, 2, 4 and 6 digits; compressed, 0.93 before) | 0.13 |
 | 2-, 4- and 6-digit node vectors (6,936, 4-bit) | 0.92 |
-| 2-, 4- and 6-digit English names | 0.60 |
+| 2-, 4- and 6-digit English names (compressed, 0.60 before) | 0.11 |
 | 2-, 4- and 6-digit path and 6-digit code per document | 0.15 |
 | Projections, norms, and other | 0.70 |
-| **Total** | **74.99** (`74,985,864` bytes) |
+| **Total** | **65.90** (`65,895,496` bytes; `74,985,864` before compression) |
 
 | In a pack (`tariff-<country>.bin`) | US MB | EU MB |
 |---|---|---|
@@ -718,7 +718,7 @@ The packs of release `v0.10.0` were built from `2026HTSRev24` (US) and the table
 
 ## Strengths and limits
 
-- **Strengths**: CPU-only offline execution (core `75.0 MB` plus a pack of about `6 MB`, about `118 MB` RAM, `0.12 s` median per item with AVX2), a core shared by all countries with a small pack per country, deterministic outputs, calibrated 6d/10d confidences, bilingual clarifying questions (at most 5 options, `diffLabel`, duty rate per option), a WebAssembly build, an optional SQLite FTS5 reference companion (`22.25 MB`), an HTS updater that needs no retraining, and full reporting of negative results.
+- **Strengths**: CPU-only offline execution (core `65.9 MB` plus a pack of about `6 MB`, about `118 MB` RAM, `0.12 s` median per item with AVX2), a core shared by all countries with a small pack per country, deterministic outputs, calibrated 6d/10d confidences, bilingual clarifying questions (at most 5 options, `diffLabel`, duty rate per option), a WebAssembly build, an optional SQLite FTS5 reference companion (`22.25 MB`), an HTS updater that needs no retraining, and full reporting of negative results.
 - **Limits**: the EU 8 and 10 digits are trained only on the training side of UK rulings (top-1 `48.8%` at 8 digits and `47.1%` at 10 digits on held-out UK rulings; within a 6-digit code, 8 digits tie "always the last line" at `69.7%` and 10 digits reach `66.5%` vs `65.0%`; they remain meant to be settled by questions, the EU evaluation uses UK rulings rather than EU rulings such as EBTI, and the EU pack has no duty rates or units); for the US, top-1 10-digit is not filing-ready (`32.0%` on short e-commerce titles, `49.7%` on ruling-like text); `confidenceScore >= 0.9` at 10 digits is right `80.0%` of the time (`16/20`, short of `90%`); even at `sixDigitConfidence >= 0.9`, plastics/rubber, base metals and machinery/electrical goods are right only `0.41–0.78` of the time on post-training rulings (dev), and title-only ruling text reaches `81.4%`; packs exist for the US HTS and the EU CN/TARIC only (the core's 6 digits serve any country); the model does not read legal notes (use the `zeiban-ref.sqlite` companion to inspect them); basic duty columns only; about 1 s or more per item on CPUs without AVX2 and in single-threaded WebAssembly; the dynamic `int8` path can swap the top answer on about 1 item in 16 against FP32; ARM64 (Linux, macOS) takes about 3 times as long as AVX2 on x86-64 (about `0.3 s` median per item with the NEON kernels), and accuracy on the evaluation sets has not been measured there.
 
 ## Version history and what did not help

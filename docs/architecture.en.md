@@ -10,7 +10,7 @@ This document describes the "core plus tariff packs" layout used from v0.8.0. Th
 product text
    │
    ▼
-core (zeiban.bin, zeiban.json; 75.0 MB) ── shared by every tariff
+core (zeiban.bin, zeiban.json; 65.9 MB) ── shared by every tariff
    reader (24 layers), tokenizers, lexical index (BMX),
    vectors and names (English, Japanese) of the 2-, 4- and 6-digit nodes,
    6-digit calibration (calib6)
@@ -31,11 +31,11 @@ core (zeiban.bin, zeiban.json; 75.0 MB) ── shared by every tariff
 
 | Content | Sections | Approx. size |
 |---|---|---|
-| Reader (24 layers, mixed 2/4-bit; token embeddings; query projections) | `g.*` | 56 MB |
+| Reader (24 layers, mixed 2/4-bit; token embeddings; query projections) | `g.*` | 54 MB |
 | Tokenizers (the reader's BPE, the lexical pieces, NFKC tables) | `g.tok.*`, `tok.*`, `nfkc.*` | 4 MB |
 | Vectors of the 2-, 4- and 6-digit nodes (4-bit; 96, 1,228 and 5,612 nodes) | `node4`, `node4.n` | 0.9 MB |
-| Names of the 2-, 4- and 6-digit nodes (English, Japanese) | `label`, `label_ja` | 1.5 MB |
-| Lexical index (BMX; its documents are the 19,926 leaves of the US tree the model was trained on) | `bmx.*` | 12 MB |
+| Names of the 2-, 4- and 6-digit nodes (English, Japanese) | `label`, `label_ja` | 0.2 MB |
+| Lexical index (BMX; its documents are the 19,926 leaves of the US tree the model was trained on) | `bmx.*` | 7 MB |
 | 2/4/6-digit path of each document; 6-digit codes | `doc_path`, `code6` | 0.2 MB |
 
 Besides the section table, the manifest (`zeiban.json`) has:
@@ -43,6 +43,20 @@ Besides the section table, the manifest (`zeiban.json`) has:
 - `treeId`: a fingerprint of the core's tree (sha256 of the 6-digit node codes and each document's path). A pack is loaded only when its `coreTreeId` equals this, so a pack built for another core is refused at load time.
 - `calib6`: the 6-digit calibration (see [Confidence](#confidence)).
 - `tariffs`: for each pack, the release and the sha256 of its manifest, checked when a pack is downloaded. Written at release time by `hts/split.py pin`.
+
+### Compression of the core (`format: 2` in the manifest, since `v0.11.0`)
+
+The released `zeiban.bin` is `65.9 MB` instead of `75.0 MB`, with the same answers. Three parts are compressed; everything else (the reader's layers and so on) is stored as is and memory-mapped.
+
+| Content | Before → after | Form and use |
+|---|---|---|
+| Document numbers and counts of the index (`bmx.doc`, `bmx.tf`, `bmx.big` → `bmx.post`) | 11.44 → 5.91 MB | per term, the gaps between document numbers as variable-length integers. `bmx.ptr` holds byte positions. Only the terms of the query are read, front to back, while scoring |
+| Token embeddings (`g.emb`) | 12.57 → 10.09 MB | one Huffman stream per token with one shared code table (`g.emb.len`, `g.emb.ptr`). Only the tokens in use are unpacked |
+| Names (`label`, `label_ja`) | 1.53 → 0.24 MB | zlib, unpacked once at load |
+
+- `hts/pack_core.py` builds it and checks after writing that it unpacks to the original `zeiban.bin` byte for byte. `unpack` restores the original form.
+- `sha256` and `bytes` in the manifest describe the released file; `rawSha256` and `rawBytes` the file before compression.
+- The native binary, WebAssembly, `py/zeiban.py` and the tools in `hts/` read both forms. Binaries up to `v0.10.0` cannot read a compressed core: they stop at load and give no answer.
 
 ### Tariff packs (`tariff-<name>.json`, `tariff-<name>.bin`)
 
@@ -77,7 +91,7 @@ Needed only for photos. It holds the image side of `google/siglip2-base-patch16-
 
 - Unlike the core it is not memory-mapped. Matrices are read from the file one at a time and unpacked into the same buffer. Unpacking takes about 0.05 s per photo, and resident memory barely grows.
 - The manifest has a CRC-32 for every section, checked on every read. A damaged pack gives an error instead of an answer.
-- It is read only when `coreSha256` in its manifest equals `sha256` in the core's manifest (the photo vectors were trained against that core's vectors).
+- It is read only when `coreSha256` in its manifest equals `rawSha256` in the core's manifest (`sha256` for an uncompressed core) (the photo vectors were trained against that core's vectors).
 - `hts/vision_pack.py` builds it from the training output and checks after writing that every value is the same.
 
 ## From text to answer
@@ -185,7 +199,7 @@ The core (the 24-layer reader and the 2-, 4- and 6-digit nodes) stays frozen; fr
 
 | | v0.7.x | from v0.8.0 |
 |---|---|---|
-| Files | one `zeiban.bin` (81.2 MB, US only) | core 75.0 MB + tariff packs (US 6.3 MB, EU 5.8 MB) |
+| Files | one `zeiban.bin` (81.2 MB, US only) | core 65.9 MB + tariff packs (US 6.3 MB, EU 5.8 MB) |
 | Tariffs | US | US and EU (chosen per request with `tariff`; a list gives both) |
 | US answers | — | English first-turn answers (top-1, alternates, scores, confidence): identical to v0.7.0 (`v0.9.0` updated Stage-2 `heading6` ordering to `sum6`); Japanese input: the core decides the 6 digits |
 | Plain `pip install zeiban` | US 10 digits | 6 digits (`zeiban[us]` for US 10 digits) |
@@ -198,6 +212,7 @@ The core (the 24-layer reader and the 2-, 4- and 6-digit nodes) stays frozen; fr
 |---|---|
 | `rs/src/main.rs` | loading (core and packs, `treeId` check), scoring, 6-digit decoding, confidence, questions, responses, the WebAssembly interface |
 | `hts/split.py` | splits a single bundle into a core and a pack (`split`), joins them back (`join`), builds another tariff's pack (`pack`), rebuilds a pack for a revision (`rebuild`), writes the download sha256 (`pin`) |
+| `hts/pack_core.py` | compresses the core for release, and restores it (`unpack`) |
 | `hts/eu_tree.py` | fetches the EU schedule and builds its tree, the CN cross-check, the EU watch |
 | `hts/rev_update.py` | moves a bundle to a new tree without retraining (node vectors, index, names, duty rates) |
 | `hts/rev_verify.py` | checks rebuilt bundles and packs |
