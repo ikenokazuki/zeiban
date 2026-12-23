@@ -1982,8 +1982,47 @@ fn add(x: &mut [f32], y: &[f32]) {
     }
 }
 
+// 語の埋め込み（1 行 H ÷ 2 バイト。1 バイトに 2 個）。縮めた本体では、使う語の行だけを展開する
+enum Emb {
+    Plain(&'static [u8]),
+    Rows { huff: crate::huff::Rows, ptr: &'static [u32], data: &'static [u8] },
+}
+
+impl Emb {
+    fn load(b: &'static Bundle, n: usize) -> Result<Self> {
+        let data = b.get::<u8>("g.emb");
+        let s = &b.man["sections"]["g.emb"];
+        let (e, len) = match s["codec"].as_str() {
+            None => (Self::Plain(data), data.len()),
+            Some("huff8-rows") => {
+                let ptr = b.get::<u32>("g.emb.ptr");
+                if ptr.len() != n + 1 {
+                    bail!("語の埋め込みの行の数が合わない");
+                }
+                (Self::Rows { huff: crate::huff::Rows::new(b.get("g.emb.len"))?, ptr, data }, s["raw"].as_u64().unwrap_or(0) as usize)
+            }
+            Some(c) => bail!("語の埋め込みの圧縮の形 {c} を、この版の zeiban では読めない"),
+        };
+        if len != n * H / 2 {
+            bail!("語の埋め込みの大きさが合わない");
+        }
+        Ok(e)
+    }
+
+    fn row<'a>(&'a self, i: usize, buf: &'a mut [u8; H / 2]) -> Result<&'a [u8]> {
+        match self {
+            Self::Plain(d) => Ok(&d[i * H / 2..][..H / 2]),
+            Self::Rows { huff, ptr, data } => {
+                let Some(s) = data.get(ptr[i] as usize..ptr[i + 1] as usize) else { bail!("語の埋め込みの行の位置が壊れている") };
+                huff.decode(s, buf)?;
+                Ok(buf)
+            }
+        }
+    }
+}
+
 pub struct Engine {
-    emb: &'static [u8],
+    emb: Emb,
     emb_s: &'static [f32],
     ple: PleProj,
     ple_norm: &'static [f32],
@@ -2064,7 +2103,7 @@ impl Engine {
             PleProj::B16(P4::load(b, "g.ple", nl * H, H)?)
         };
         let e = Self {
-            emb: b.get("g.emb"),
+            emb: Emb::load(b, b.get::<f32>("g.emb.s").len())?,
             emb_s: b.get("g.emb.s"),
             ple,
             ple_norm: b.get("g.ple.norm"),
@@ -2075,19 +2114,31 @@ impl Engine {
             q_bias: b.get("g.q_proj.b"),
             ropes: [Rope::new(256, 10000.0), Rope::new(512, 1000000.0)],
         };
-        if e.emb.len() != e.emb_s.len() * H / 2 || e.ple_norm.len() != H || e.norm.len() != H || e.q_bias.len() != 5 * D {
+        if e.ple_norm.len() != H || e.norm.len() != H || e.q_bias.len() != 5 * D {
             bail!("読み手の区画の形が違う");
         }
         Ok(e)
     }
 
-    pub fn query(&self, ids: &[u32]) -> Vec<f32> {
+    // 語の埋め込みの全部の行が同じなら、行の数
+    #[cfg(test)]
+    pub fn same_emb(&self, other: &Self) -> Result<usize> {
+        for i in 0..self.emb_s.len() {
+            if self.emb.row(i, &mut [0; H / 2])? != other.emb.row(i, &mut [0; H / 2])? {
+                bail!("行 {i} が違う");
+            }
+        }
+        Ok(self.emb_s.len())
+    }
+
+    pub fn query(&self, ids: &[u32]) -> Result<Vec<f32>> {
         let n = ids.len();
         assert!(n > 0 && n <= MAX_LEN);
         let root = (H as f32).sqrt();
+        let mut buf = [0u8; H / 2];
         let mut x = vec![0f32; n * H];
         for (row, &id) in x.chunks_exact_mut(H).zip(ids) {
-            let (r, s) = (&self.emb[id as usize * H / 2..][..H / 2], self.emb_s[id as usize]);
+            let (r, s) = (self.emb.row(id as usize, &mut buf)?, self.emb_s[id as usize]);
             for (o, b) in row.chunks_exact_mut(16).zip(r.chunks_exact(8)) {
                 let w = portable::w16(b);
                 for j in 0..16 {
@@ -2158,7 +2209,7 @@ impl Engine {
             let len = v.iter().map(|a| a * a).sum::<f32>().sqrt().max(1e-12);
             v.iter_mut().for_each(|a| *a /= len);
         }
-        q
+        Ok(q)
     }
 
     fn layer(&self, l: &Layer, x: &mut [f32], ple: &[f32], n: usize) {

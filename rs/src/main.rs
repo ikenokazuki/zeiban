@@ -48,7 +48,6 @@ mod enc;
 mod enc_g;
 #[cfg(not(target_arch = "wasm32"))]
 mod fuse;
-#[cfg(not(target_arch = "wasm32"))]
 mod huff;
 #[cfg(not(target_arch = "wasm32"))]
 mod image_in;
@@ -104,6 +103,36 @@ impl Bundle {
         Ok(Box::leak(Box::new(Self { map, man }))) // 終わりまで使うので、解放しない（区画の参照を 'static で持てる）
     }
 
+    // 本体の中身の指紋（画像パックの coreSha256 と照らす値）。縮めた本体では、縮める前のもの
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn core_sha(man: &Value) -> &str {
+        man["rawSha256"].as_str().or(man["sha256"].as_str()).unwrap_or("")
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.man["sections"][name].is_object()
+    }
+
+    // 改行で区切った文の区画 → 文の並び。区画の無い一式では空。目録の "codec": "zlib" なら展開する（hts/pack_core.py）
+    fn lines(&'static self, name: &str) -> Result<Vec<&'static str>> {
+        if !self.has(name) {
+            return Ok(Vec::new());
+        }
+        let s = &self.man["sections"][name];
+        let b: &'static [u8] = match s["codec"].as_str() {
+            None => self.get(name),
+            Some("zlib") => {
+                let raw = s["raw"].as_u64().filter(|&n| n < 1 << 28).with_context(|| format!("目録の {name}.raw"))? as usize;
+                match miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(self.get(name), raw) {
+                    Ok(v) if v.len() == raw => v.leak(), // 一式と同じく、終わりまで使う
+                    _ => bail!("{name} 区画が壊れている"),
+                }
+            }
+            Some(c) => bail!("{name} 区画の圧縮の形 {c} を、この版の zeiban では読めない"),
+        };
+        Ok(std::str::from_utf8(b).with_context(|| format!("{name} 区画が UTF-8 でない"))?.split('\n').collect())
+    }
+
     // 区画を型つきの並びとして読む（写さない）
     pub fn get<T: Num>(&self, name: &str) -> &[T] {
         let s = &self.man["sections"][name];
@@ -136,12 +165,64 @@ fn np_sum(a: &[f64]) -> f64 {
     a[n - n % 8..].iter().fold(((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7])), |s, &x| s + x)
 }
 
-// BMX の索引（学習のときの Python の実装と同じ式・同じ計算の順。f64）。語 w の行は ptr[w]..ptr[w + 1]
+// 索引の行の置き方。どちらも、語 w の行は ptr[w]..ptr[w + 1]
+enum Postings {
+    // もとの形（位置は件数）。回数 tf の 0 は big（位置, 回数）にある（255 を超える回数）
+    Plain { doc: &'static [u16], tf: &'static [u8], big: &'static [u32] },
+    // 縮めた形（区画 bmx.post。位置はバイト。書き手は hts/pack_core.py の postings）。
+    // 1 件は、可変長の数（7 ビットずつ、下から。3 バイトまで）(前の文書の番号との差) * 2 + (回数が 1 でない)。回数が 1 でなければ、続けて回数の 1 バイト。それが 0 なら、続けて u32 の回数
+    Packed(&'static [u8]),
+}
+
+impl Postings {
+    // a..b の行を、文書の番号の小さい順に f(文書, 回数) へ渡す。中身が壊れていれば None
+    #[inline]
+    fn each(&self, a: usize, b: usize, mut f: impl FnMut(usize, f64) -> Option<()>) -> Option<()> {
+        match self {
+            Self::Plain { doc, tf, big } => {
+                for (p, (&d, &t)) in (a..).zip(doc.get(a..b)?.iter().zip(tf.get(a..b)?)) {
+                    f(d as usize, if t == 0 { big.chunks_exact(2).find(|x| x[0] as usize == p).map_or(0.0, |x| x[1] as f64) } else { t as f64 })?;
+                }
+            }
+            Self::Packed(s) => {
+                let (mut s, mut d) = (s.get(a..b)?, 0usize);
+                while let Some((&x, r)) = s.split_first() {
+                    let mut v = x as usize;
+                    s = r;
+                    if v > 0x7F {
+                        let (&x, r) = s.split_first()?;
+                        v = v & 0x7F | (x as usize) << 7;
+                        s = r;
+                        if v > 0x3FFF {
+                            let (&x, r) = s.split_first()?;
+                            v = v & 0x3FFF | (x as usize) << 14;
+                            s = r;
+                        }
+                    }
+                    d += v >> 1;
+                    let mut t = 1;
+                    if v & 1 == 1 {
+                        let (&x, r) = s.split_first()?;
+                        t = x as u32;
+                        s = r;
+                        if t == 0 {
+                            let (x, r) = s.split_first_chunk::<4>()?;
+                            t = u32::from_le_bytes(*x);
+                            s = r;
+                        }
+                    }
+                    f(d, t as f64)?;
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+// BMX の索引（学習のときの Python の実装と同じ式・同じ計算の順。f64）
 struct Bmx {
     ptr: &'static [u32],
-    doc: &'static [u16],
-    tf: &'static [u8],   // 回数。0 は big（位置, 回数）にある（255 を超える回数）
-    big: &'static [u32],
+    post: Postings,
     len: &'static [u32],
     idf: &'static [f64],
     ent: &'static [f64],
@@ -151,9 +232,9 @@ struct Bmx {
 
 impl Bmx {
     // 問いの語の番号（重複なし・出た順）→ 上位 k 件の (葉の番号, 正規化した点)。点の高い順、同じ点は番号の小さい順
-    fn top(&mut self, terms: &[u16], k: usize) -> Vec<(u16, f32)> {
+    fn top(&mut self, terms: &[u16], k: usize) -> Result<Vec<(u16, f32)>> {
         if terms.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let (avgdl, a, beta, norm1) = (self.cst[0], self.cst[1], self.cst[2], self.cst[3]);
         let mx = terms.iter().map(|&w| self.ent[w as usize]).fold(f64::NEG_INFINITY, f64::max);
@@ -162,20 +243,20 @@ impl Bmx {
         let ebar = np_sum(&e) / m;
         let mut touched = Vec::new();
         for (&w, &ew) in terms.iter().zip(&e) {
-            let idf = self.idf[w as usize];
-            for p in self.ptr[w as usize] as usize..self.ptr[w as usize + 1] as usize {
-                let d = self.doc[p] as usize;
-                let f = match self.tf[p] {
-                    0 => self.big.chunks_exact(2).find(|x| x[0] as usize == p).map_or(0.0, |x| x[1] as f64),
-                    t => t as f64,
-                };
-                let x = &mut self.acc[d];
+            let (idf, len, acc) = (self.idf[w as usize], self.len, &mut self.acc);
+            let ok = self.post.each(self.ptr[w as usize] as usize, self.ptr[w as usize + 1] as usize, |d, f| {
+                let x = acc.get_mut(d)?;
                 if x[1] == 0.0 {
                     touched.push(d as u16);
                 }
-                x[0] += idf * f * (a + 1.0) / (f + a * self.len[d] as f64 / avgdl + a * ebar);
+                x[0] += idf * f * (a + 1.0) / (f + a * len[d] as f64 / avgdl + a * ebar);
                 x[1] += 1.0;
                 x[2] += ew;
+                Some(())
+            });
+            if ok.is_none() {
+                self.acc.fill([0.0; 3]); // 途中まで足した分を、次の要求に残さない
+                bail!("語の索引の区画が壊れている");
             }
         }
         let mut out: Vec<(f64, u16)> = Vec::with_capacity(touched.len());
@@ -185,7 +266,7 @@ impl Bmx {
         }
         out.sort_unstable_by(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)));
         out.truncate(k);
-        out.into_iter().map(|(s, d)| (d, (s / (m * norm1)) as f32)).collect()
+        Ok(out.into_iter().map(|(s, d)| (d, (s / (m * norm1)) as f32)).collect())
     }
 }
 
@@ -696,6 +777,10 @@ impl Model {
     }
 
     fn from_bundle(b: &'static Bundle, #[cfg(not(target_arch = "wasm32"))] dir: std::path::PathBuf) -> Result<Self> {
+        // 目録の format: 無ければもとの形。2 は、索引・語の埋め込み・品名を縮めた形（hts/pack_core.py）
+        if !matches!(&b.man["format"], Value::Null) && b.man["format"].as_u64() != Some(2) {
+            bail!("この版の zeiban では読めない一式（format {}）。zeiban を新しくする", b.man["format"]);
+        }
         let num = |k: &str| b.man[k].as_u64().map(|x| x as usize).with_context(|| format!("目録の {k}"));
         let n_all: Vec<usize> = b.man["n_nodes"].as_array().context("目録の n_nodes")?.iter().map(|x| x.as_u64().unwrap_or(0) as usize).collect();
         // n_nodes が 5 段なら前の 1 つの一式（コアと木 1 つ）、3 段なら分けた形のコア（木は小包）
@@ -707,8 +792,7 @@ impl Model {
         let n_nodes = [n_all[0], n_all[1], n_all[2]];
         let base: usize = n_nodes.iter().sum();
         let g6 = matches!(b.man["enc"]["kind"].as_str(), Some("g6" | "g24m"));
-        let has = |k: &str| b.man["sections"][k].is_object();
-        let lines = |k: &str| -> Result<Vec<&'static str>> { Ok(if has(k) { std::str::from_utf8(b.get::<u8>(k)).with_context(|| format!("{k} 区画が UTF-8 でない"))?.split('\n').collect() } else { Vec::new() }) };
+        let has = |k: &str| b.has(k);
         let head = |v: Vec<&'static str>| v.into_iter().take(base).collect::<Vec<_>>();
         let n_docs = b.get::<u32>("bmx.len").len();
         let mut m = Self {
@@ -717,9 +801,7 @@ impl Model {
             term: b.get("tok.term"),
             bmx: Bmx {
                 ptr: b.get("bmx.ptr"),
-                doc: b.get("bmx.doc"),
-                tf: b.get("bmx.tf"),
-                big: b.get("bmx.big"),
+                post: if has("bmx.post") { Postings::Packed(b.get("bmx.post")) } else { Postings::Plain { doc: b.get("bmx.doc"), tf: b.get("bmx.tf"), big: b.get("bmx.big") } },
                 len: b.get("bmx.len"),
                 idf: b.get("bmx.idf"),
                 ent: b.get("bmx.ent"),
@@ -742,8 +824,8 @@ impl Model {
             doc_stride: if mono { 5 } else { 3 },
             q_len: num("q_len")?,
             k: num("k")?,
-            labels: head(lines("label")?),
-            labels_ja: lines("label_ja")?,
+            labels: head(b.lines("label")?),
+            labels_ja: b.lines("label_ja")?,
             temp: b.man["temp"].as_f64().unwrap_or(2.0),
             tau: b.man["tau"].as_f64().unwrap_or(0.7),
             calib: calib_of(&b.man)?,
@@ -775,7 +857,7 @@ impl Model {
             #[cfg(not(target_arch = "wasm32"))]
             dir,
             #[cfg(not(target_arch = "wasm32"))]
-            core_sha: b.man["sha256"].as_str().unwrap_or("").to_string(),
+            core_sha: Bundle::core_sha(&b.man).to_string(),
             #[cfg(not(target_arch = "wasm32"))]
             vision: None,
         };
@@ -1024,7 +1106,7 @@ impl Model {
     }
 
     // 文を読む（国によらない分）: 語彙の点・トークン・問いのベクトル・2・4・6 桁の段の対数確率
-    fn read(&mut self, text: &str, lex: &str) -> Read {
+    fn read(&mut self, text: &str, lex: &str) -> Result<Read> {
         // 語彙の点: 片 → 語（重複は最初の 1 つ）→ BMX の上位の葉
         let mut terms = Vec::new();
         for id in self.tok.encode(&self.nfkc.lex_norm(lex)) {
@@ -1034,11 +1116,11 @@ impl Model {
                 terms.push(t);
             }
         }
-        let bmx = self.bmx.top(&terms, self.k);
+        let bmx = self.bmx.top(&terms, self.k)?;
         let (mut ja, mut scale, mut lam) = (false, self.scale, self.lam);
         let ids = self.ids(text);
         let q = match &self.enc {
-            Reader::G6 { eng, .. } => eng.query(&ids),
+            Reader::G6 { eng, .. } => eng.query(&ids)?,
             // 日本語の入力は 2 つ目の層で読む（ある一式だけ）。それ以外は、もとの層
             Reader::Mb(base) => {
                 ja = self.alt.as_ref().is_some_and(|a| is_ja(lex, a.share));
@@ -1052,7 +1134,7 @@ impl Model {
             }
         };
         let s = self.coarse(&q, &bmx, scale, lam);
-        Read { ids, bmx, q, scale, lam, ja, s, q_text: None }
+        Ok(Read { ids, bmx, q, scale, lam, ja, s, q_text: None })
     }
 
     // 2・4・6 桁の段の点 → 対数確率。節の BMX の点は、その下の文書の点の最大（無ければ 0）
@@ -1167,8 +1249,7 @@ impl Model {
 impl Tree {
     // 木を読む。前の 1 つの一式（目録の n_nodes が 5 段）では区画の後ろの分（頭の 2・4・6 桁の節の分はコア）。小包（目録の n_fine）では全部
     fn from_bundle(b: &'static Bundle, core: &Model) -> Result<Self> {
-        let has = |k: &str| b.man["sections"][k].is_object();
-        let lines = |k: &str| -> Result<Vec<&'static str>> { Ok(if has(k) { std::str::from_utf8(b.get::<u8>(k)).with_context(|| format!("{k} 区画が UTF-8 でない"))?.split('\n').collect() } else { Vec::new() }) };
+        let has = |k: &str| b.has(k);
         let g6 = !core.node4.is_empty();
         let (n_fine, skip) = match b.man["n_fine"].as_array() {
             Some(a) if a.len() == 2 => ([a[0].as_u64().unwrap_or(0) as usize, a[1].as_u64().unwrap_or(0) as usize], 0),
@@ -1199,10 +1280,10 @@ impl Tree {
             },
             leaf_path: b.get("leaf_path"),
             leaves: b.get("leaves"),
-            labels: lines("label")?.into_iter().skip(skip).collect(),
-            duty: lines("duty")?,
+            labels: b.lines("label")?.into_iter().skip(skip).collect(),
+            duty: b.lines("duty")?,
             leaf_duty: if has("leaf_duty") { b.get("leaf_duty") } else { &[] },
-            units: lines("units")?,
+            units: b.lines("units")?,
             leaf_units: if has("leaf_units") { b.get("leaf_units") } else { &[] },
             leaf_attr: if has("leaf_attr") { b.get("leaf_attr") } else { &[] },
             attr_schema: attr_schema(&b.man)?,
@@ -1782,7 +1863,7 @@ fn answer(m: &mut Model, line: &str, k: usize, debug: bool) -> Result<String> {
     if !v["imageBase64"].is_null() {
         bail!("写真（imageBase64）は、WebAssembly では使えない（実行ファイルだけ）");
     }
-    let r = m.read(&text, &lex);
+    let r = m.read(&text, &lex)?;
     #[cfg(not(target_arch = "wasm32"))]
     let (r, gates) = match &photo {
         Some((qi, f)) => m.fuse(r, tis.iter().map(|&i| &m.trees[i]).find(|t| t.id == US), qi, f),
@@ -2010,7 +2091,7 @@ fn main() {}
 #[cfg(not(target_arch = "wasm32"))]
 fn vision_ref(dir: &Path) -> Result<()> {
     let man: Value = serde_json::from_slice(&std::fs::read(dir.join("zeiban.json"))?)?;
-    let mut v = vision::Vision::open(dir, man["sha256"].as_str().unwrap_or(""))?;
+    let mut v = vision::Vision::open(dir, Bundle::core_sha(&man))?;
     let mut rgb = vec![0u8; vision::SIDE * vision::SIDE * 3];
     let mut inp = std::io::stdin().lock();
     while !inp.fill_buf()?.is_empty() {
@@ -2080,7 +2161,7 @@ fn run() -> Result<()> {
         let mut items = Vec::with_capacity(reqs.len());
         for (text, lex) in &reqs {
             let t = Instant::now();
-            let r = m.read(text, lex);
+            let r = m.read(text, lex)?;
             let tr = &m.trees[ti];
             m.score(&r, tr, tr.hs6 || (!m.core_id.is_empty() && is_ja(lex, JA6_SHARE)), k, b"", &[], &[], AttrMode::WSoft, QN);
             items.push((r.ids.len(), t.elapsed().as_micros() as u64));
@@ -2115,6 +2196,48 @@ mod tests {
                 AttrDef { name: "role".into(), shift: 4, mask: 3, unspec: 2, prompt: "role".into(), prompt_ja: "role".into(), values: role_vals },
             ],
         }
+    }
+
+    // 索引の 2 つの置き方が、同じ (文書, 回数) を同じ順で返す。縮めた形の例は hts/pack_core.py の postings が書いたもの
+    #[test]
+    fn test_postings() {
+        let all = |p: &Postings, a, b| {
+            let mut v = Vec::new();
+            p.each(a, b, |d, f| Some(v.push((d, f)))).map(|_| v)
+        };
+        let plain = Postings::Plain { doc: &[0, 1, 200, 19999, 7], tf: &[1, 3, 1, 0, 1], big: &[3, 70000] };
+        let packed: &'static [u8] = &[0, 3, 3, 0x8E, 3, 0xAF, 0xB5, 2, 0, 0x70, 0x11, 1, 0, 14];
+        assert_eq!(all(&plain, 0, 4).unwrap(), [(0, 1.0), (1, 3.0), (200, 1.0), (19999, 70000.0)]);
+        assert_eq!(all(&Postings::Packed(packed), 0, 13), all(&plain, 0, 4));
+        assert_eq!(all(&Postings::Packed(packed), 13, 14), all(&plain, 4, 5));
+        assert_eq!(all(&Postings::Packed(packed), 13, 13), Some(Vec::new()));
+        // 途中で切れた行・範囲の外の位置は None
+        for (a, b) in [(0, 2), (0, 4), (0, 6), (0, 7), (0, 8), (0, 12), (0, 15), (5, 3)] {
+            assert_eq!(all(&Postings::Packed(packed), a, b), None, "{a}..{b}");
+        }
+    }
+
+    // 縮めたコアの全部の語・行・品名が、もとのコアと同じ: ZEIBAN_RAW=<もと> ZEIBAN_PACKED=<縮めた形> cargo test --release packed_core -- --ignored
+    #[test]
+    #[ignore = "コアのフォルダが 2 つ要る"]
+    fn test_packed_core_equals_raw() {
+        let dir = |k: &str| std::path::PathBuf::from(std::env::var(k).unwrap());
+        let (a, b) = (Bundle::open(&dir("ZEIBAN_RAW"), "zeiban").unwrap(), Bundle::open(&dir("ZEIBAN_PACKED"), "zeiban").unwrap());
+        assert_eq!(Bundle::core_sha(&a.man), Bundle::core_sha(&b.man));
+        for k in ["label", "label_ja"] {
+            assert!(a.lines(k).unwrap() == b.lines(k).unwrap(), "{k}");
+        }
+        let (ma, mb) = (Model::from_bundle(a, dir("ZEIBAN_RAW")).unwrap(), Model::from_bundle(b, dir("ZEIBAN_PACKED")).unwrap());
+        for w in 0..ma.bmx.ptr.len() - 1 {
+            let row = |m: &Model| {
+                let mut v = Vec::new();
+                m.bmx.post.each(m.bmx.ptr[w] as usize, m.bmx.ptr[w + 1] as usize, |d, f| Some(v.push((d, f)))).unwrap();
+                v
+            };
+            assert_eq!(row(&ma), row(&mb), "語 {w}");
+        }
+        let (Reader::G6 { eng: ea, .. }, Reader::G6 { eng: eb, .. }) = (&ma.enc, &mb.enc) else { panic!() };
+        assert_eq!(ea.same_emb(eb).unwrap(), a.get::<f32>("g.emb.s").len());
     }
 
     #[test]

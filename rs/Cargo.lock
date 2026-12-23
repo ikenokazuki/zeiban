@@ -332,6 +332,7 @@ dependencies = [
  "crc32fast",
  "image",
  "memmap2",
+ "miniz_oxide 0.8.9",
  "rayon",
  "serde_json",
 ]

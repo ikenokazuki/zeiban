@@ -3,6 +3,7 @@
 use anyhow::{bail, Result};
 
 const L: usize = 12;
+#[cfg(not(target_arch = "wasm32"))]
 const HEAD: usize = 256 + 16;
 
 // 下の L ビット → (記号 << 8) | 符号の長さ。どの符号でもない並びは 0
@@ -45,7 +46,41 @@ fn peek(s: &[u8], at: usize) -> u64 {
     w >> (at & 7)
 }
 
+/// 1 本の流れだけの読み手。表は 1 つで、行ごとの流れを 1 本ずつ展開する（コアの語の埋め込み。書き手は hts/pack_core.py の rows）
+pub struct Rows(Vec<u16>);
+
+impl Rows {
+    /// lens: 記号ごとの符号の長さ（256 個）
+    pub fn new(lens: &[u8]) -> Result<Self> {
+        if lens.len() != 256 {
+            bail!("huff8: 符号の長さの表が 256 個でない");
+        }
+        Ok(Self(table(lens)?))
+    }
+
+    /// 1 行分の流れ s を out に展開する。流れの長さが合わなければ Err
+    pub fn decode(&self, s: &[u8], out: &mut [u8]) -> Result<()> {
+        let (mut at, mut bad) = (0usize, false);
+        for c in out.chunks_mut(4) {
+            let mut w = peek(s, at);
+            for x in c {
+                let e = self.0[w as usize & ((1 << L) - 1)];
+                let n = (e & 255) as usize;
+                bad |= n == 0;
+                w >>= n;
+                at += n;
+                *x = (e >> 8) as u8;
+            }
+        }
+        if bad || at.div_ceil(8) != s.len() {
+            bail!("huff8: 中身が壊れている");
+        }
+        Ok(())
+    }
+}
+
 /// enc（encode の出力）を out に展開する。out の長さは、もとの長さと同じにしておく
+#[cfg(not(target_arch = "wasm32"))]
 pub fn decode(enc: &[u8], out: &mut [u8]) -> Result<()> {
     if enc.len() < HEAD || out.len() % 4 != 0 {
         bail!("huff8: 長さが合わない");
@@ -120,6 +155,19 @@ mod tests {
         let mut out = [0u8; 12];
         decode(&e, &mut out).unwrap();
         assert_eq!(out, want);
+    }
+
+    #[test]
+    fn test_rows() {
+        // 上の例の 1 本目（5 5 5）。最後のバイトの余りは 0
+        let (e, want) = sample();
+        let r = Rows::new(&e[..256]).unwrap();
+        let mut out = [0u8; 3];
+        r.decode(&e[272..273], &mut out).unwrap();
+        assert_eq!(out, want[..3]);
+        assert!(r.decode(&[], &mut out).is_err() && r.decode(&[0, 0], &mut out).is_err(), "流れの過不足");
+        assert!(Rows::new(&e[..255]).is_err() && Rows::new(&[1; 256]).is_err());
+        assert!(Rows::new(&[0; 256]).unwrap().decode(&[0], &mut out).is_err(), "符号が無い");
     }
 
     #[test]
