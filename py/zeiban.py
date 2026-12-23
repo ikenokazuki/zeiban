@@ -24,6 +24,7 @@ import math
 import os
 import sys
 import unicodedata
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -354,17 +355,122 @@ class MissingTariff(Exception):
         self.id = tid
 
 
+def huff_rows(lens, ptr, data, width):
+    """行ごとの Huffman の流れ → uint8 [行, width]。lens は 256 個の符号の長さ（12 ビットまで。0 は使わない記号）、行 i の流れは data[ptr[i]:ptr[i + 1]]。
+    符号は正準（長さ・記号の順）で、下のビットから読む。全部の行を同時に 1 記号ずつ進める。"""
+    if len(lens) != 256 or lens.max() > 12 or len(ptr) < 1 or ptr[0] != 0 or ptr[-1] != len(data) or (np.diff(ptr.astype(np.int64)) < 0).any():
+        raise ValueError('語の埋め込みの区画が壊れている')
+    tab, code, last = np.zeros(1 << 12, np.int64), 0, 0
+    for n, i in sorted((int(n), i) for i, n in enumerate(lens) if n):
+        code <<= n - last
+        last = n
+        if code >> n:
+            raise ValueError('語の埋め込みの符号の表が壊れている')
+        tab[int(format(code, f'0{n}b')[::-1], 2)::1 << n] = i << 8 | n
+        code += 1
+    buf = np.concatenate([data, np.zeros(3 + 2 * width, np.uint8)]).astype(np.int64)
+    pos, bad = ptr[:-1].astype(np.int64) * 8, np.zeros(len(ptr) - 1, bool)
+    out = np.empty((len(pos), width), np.uint8)
+    for j in range(width):
+        at = pos >> 3
+        e = tab[(buf[at] | buf[at + 1] << 8 | buf[at + 2] << 16) >> (pos & 7) & 4095]
+        out[:, j] = e >> 8
+        bad |= e == 0
+        pos += e & 255
+    if bad.any() or ((pos + 7) // 8 != ptr[1:]).any():
+        raise ValueError('語の埋め込みの区画が壊れている')
+    return out
+
+
+def read_postings(ptr, post):
+    """圧縮した索引（語 w の行は post[ptr[w]:ptr[w + 1]]）→ もとの 4 つの区画 {bmx.ptr, bmx.doc, bmx.tf, bmx.big}。
+    1 件は、可変長の数（7 ビットずつ、下から）(前の文書の番号との差) * 2 + (回数が 1 でない)。回数が 1 でなければ、続けて回数の 1 バイト。それが 0 なら、続けて u32 の回数。"""
+    b, end, ptr = post.tobytes(), len(post), ptr.tolist()
+    doc, tf, big, out_ptr, p = [], [], [], [0], 0
+    if ptr[0] != 0 or ptr[-1] != end:
+        raise ValueError('語の索引の区画が壊れている')
+    try:
+        for stop in ptr[1:]:
+            d = 0
+            while p < stop:
+                v = b[p]
+                p += 1
+                if v > 127:
+                    v = v & 127 | b[p] << 7
+                    p += 1
+                    if v > 16383:
+                        v = v & 16383 | b[p] << 14
+                        p += 1
+                d += v >> 1
+                f = 1
+                if v & 1:
+                    f = b[p]
+                    p += 1
+                    if f == 0:
+                        big.append((len(doc), int.from_bytes(b[p:p + 4], 'little')))
+                        p += 4
+                doc.append(d)
+                tf.append(f)
+            if p != stop:
+                raise ValueError('語の索引の区画が壊れている')
+            out_ptr.append(len(doc))
+    except IndexError:
+        raise ValueError('語の索引の区画が壊れている') from None
+    if doc and max(doc) >= NONE:
+        raise ValueError('語の索引の区画が壊れている')
+    return {'bmx.ptr': np.array(out_ptr, np.uint32), 'bmx.doc': np.array(doc, np.uint16), 'bmx.tf': np.array(tf, np.uint8), 'bmx.big': np.array(big, np.uint32).reshape(-1, 2)}
+
+
+def read_sections(man, raw):
+    """目録と中身 → 区画の名前から並びを読む関数。圧縮したコア（目録の "format": 2。書き手は hts/pack_core.py）も、もとの区画の名前と並びで読める。
+    圧縮していない区画は写さない。圧縮した区画は、初めて読むときに展開して覚えておく。関数の names は、もとの区画の名前の並び。"""
+    if man.get('format') not in (None, 2, 'zeiban-tariff'):
+        raise ValueError(f"この版の zeiban では読めない一式（format {man['format']}）。zeiban を新しくする")
+    ss, cache = man['sections'], {}
+
+    def plain(name):
+        s = ss[name]
+        return np.frombuffer(raw, s['dtype'], int(np.prod(s['shape'])), s['offset']).reshape(s['shape'])
+
+    def sec(name):
+        if name in cache:
+            return cache[name]
+        if name.startswith('bmx.') and 'bmx.post' in ss and name in ('bmx.ptr', 'bmx.doc', 'bmx.tf', 'bmx.big'):
+            cache.update(read_postings(plain('bmx.ptr'), plain('bmx.post')))
+            return cache[name]
+        codec = ss[name].get('codec')
+        if codec is None:
+            return plain(name)
+        if codec == 'zlib':
+            z = zlib.decompressobj()
+            b = z.decompress(plain(name).tobytes(), ss[name]['raw'])
+            if len(b) != ss[name]['raw'] or z.decompress(z.unconsumed_tail, 1) or not z.eof:
+                raise ValueError(f'区画 {name} が壊れている')
+            cache[name] = np.frombuffer(b, np.uint8)
+        elif codec == 'huff8-rows':
+            n = ss[name + '.s']['shape'][0]
+            cache[name] = huff_rows(plain(name + '.len'), plain(name + '.ptr'), plain(name), ss[name]['raw'] // n)
+        else:
+            raise ValueError(f'区画 {name} の圧縮の形 {codec} を、この版の zeiban では読めない')
+        return cache[name]
+
+    names = []
+    for k in ss:
+        if k == 'bmx.post':
+            names += ['bmx.doc', 'bmx.tf', 'bmx.big']
+        elif k not in ('g.emb.len', 'g.emb.ptr'):
+            names.append(k)
+    sec.names = names
+    return sec
+
+
 def open_bundle(folder, stem):
-    """目録 <stem>.json と中身（目録の file）→ (目録, 区画を読む関数)。区画は写さずに読む（np.memmap）。"""
+    """目録 <stem>.json と中身（目録の file）→ (目録, 区画を読む関数 read_sections)。"""
     man = json.loads((Path(folder) / f'{stem}.json').read_text(encoding='utf-8'))
     raw = np.memmap(Path(folder) / man['file'], mode='r')
     if raw.size != man['bytes']:
         raise ValueError('一式の大きさが目録と合わない')
-
-    def sec(name):
-        s = man['sections'][name]
-        return np.frombuffer(raw, s['dtype'], int(np.prod(s['shape'])), s['offset']).reshape(s['shape'])
-    return man, sec
+    return man, read_sections(man, raw)
 
 
 def lines_of(man, sec, name):

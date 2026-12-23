@@ -87,7 +87,7 @@ def build(src: dict, fusion: dict, core: dict, out: Path):
         put(name, v.tobytes(), 'float16', (v.size,))
     us, base = fusion['us'], fusion['core']
     assert [len(x) for x in us['theta']] == [5] * 5 and len(us['tau']) == 5 and [len(x) for x in base['theta']] == [4] * 3
-    man = {'file': 'vision.bin', 'model': MODEL, 'image': 224, 'patch': 16, 'dim': 768, 'heads': 12, 'layers': LAYERS, 'coreSha256': core['sha256'],
+    man = {'file': 'vision.bin', 'model': MODEL, 'image': 224, 'patch': 16, 'dim': 768, 'heads': 12, 'layers': LAYERS, 'coreSha256': core.get('rawSha256', core['sha256']),
            'fusion': fusion, 'bytes': len(blob), 'sha256': hashlib.sha256(blob).hexdigest(), 'sections': sec}
     out.mkdir(parents=True, exist_ok=True)
     (out / 'vision.bin').write_bytes(blob)

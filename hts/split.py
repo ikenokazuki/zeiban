@@ -39,8 +39,7 @@ TREE_KEYS = ('htsRelease', 'decode', 'attrSchema', 'calib', 'calibPrefix', 'cali
 def load(d: Path) -> tuple[dict, dict]:
     man = json.loads((d / 'zeiban.json').read_text(encoding='utf-8'))
     raw = (d / man['file']).read_bytes()
-    sec = {k: np.frombuffer(raw, s['dtype'], int(np.prod(s['shape'])), s['offset']).reshape(s['shape']) for k, s in man['sections'].items()}
-    return man, sec
+    return man, RU.read_all(man, raw)
 
 
 def tree_id(code6: np.ndarray, doc_path: np.ndarray) -> str:
@@ -201,8 +200,7 @@ def join(core_dir: Path, tariff: str, out: Path) -> dict:
     cman = json.loads((core_dir / 'zeiban.json').read_text(encoding='utf-8'))
     pman = json.loads((core_dir / f'tariff-{tariff}.json').read_text(encoding='utf-8'))
     craw, praw = (core_dir / cman['file']).read_bytes(), (core_dir / pman['file']).read_bytes()
-    get = lambda raw, m: {k: np.frombuffer(raw, s['dtype'], int(np.prod(s['shape'])), s['offset']).reshape(s['shape']) for k, s in m['sections'].items()}
-    core, pack = get(craw, cman), get(praw, pman)
+    core, pack = RU.read_all(cman, craw), RU.read_all(pman, praw)
     assert pman['coreTreeId'] == cman['treeId'], '小包がこのコアのものでない'
     assert 'doc_leaf' not in pack, 'コアを作ったときの国の小包だけ（doc_leaf のある小包は、コアの文書と葉が別）'
     nn = cman['n_nodes'] + pman['n_fine']
@@ -237,7 +235,7 @@ def join(core_dir: Path, tariff: str, out: Path) -> dict:
             except OSError:
                 shutil.copy2(f, out / f.name)
     ms, mb, mh = write_sections(out / 'zeiban.bin', sec)
-    man = {k: v for k, v in cman.items() if k not in ('sections', 'bytes', 'sha256', 'treeId', 'calib6', 'tariffs', 'n_nodes', 'file')}
+    man = {k: v for k, v in cman.items() if k not in ('sections', 'bytes', 'sha256', 'treeId', 'calib6', 'tariffs', 'n_nodes', 'file', 'format', 'rawSha256', 'rawBytes')}
     man.update({k: pman[k] for k in TREE_KEYS if k in pman})
     man.update({'file': 'zeiban.bin', 'bytes': mb, 'sha256': mh, 'n_nodes': nn, 'sections': ms})
     (out / 'zeiban.json').write_text(json.dumps(man, ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
@@ -306,8 +304,7 @@ def rebuild_trained_pack(
 
     craw = (base / cman['file']).read_bytes()
     praw = (base / pman['file']).read_bytes()
-    get_sec = lambda raw, m: {k: np.frombuffer(raw, s['dtype'], int(np.prod(s['shape'])), s['offset']).reshape(s['shape']) for k, s in m['sections'].items()}
-    core, old_pack = get_sec(craw, cman), get_sec(praw, pman)
+    core, old_pack = RU.read_all(cman, craw), RU.read_all(pman, praw)
     assert 'doc_leaf' in old_pack, '学習済み小包に doc_leaf 区画が無い'
     alpha8, alpha10 = float(q146['alpha8']), float(q146['alpha10'])
     assert q146.get('docLeafDisabled') or bool((old_pack['doc_leaf'] == NONE).all()), 'docLeafDisabled でない学習済み小包は未対応'

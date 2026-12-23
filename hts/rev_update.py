@@ -626,6 +626,15 @@ def build_leaf_attr(new_lv: dict) -> np.ndarray:
     return packed
 
 
+def read_all(man: dict, raw: bytes) -> dict:
+    """目録と中身 → 区画の名前 → 並び。配布の形に縮めたコア（hts/pack_core.py）も、もとの区画の名前と並びで返す。"""
+    if str(ROOT / 'py') not in sys.path:
+        sys.path.insert(0, str(ROOT / 'py'))
+    from zeiban import read_sections
+    sec = read_sections(man, raw)
+    return {k: sec(k) for k in sec.names}
+
+
 def write_sections(path: Path, S: dict) -> tuple[dict, int, str]:
     """区画を 64 バイトの境界にそろえて書く → (目録の sections, 大きさ, sha256)。"""
     sec, at = {}, 0
@@ -662,10 +671,7 @@ def update_bundle(
 ) -> dict:
     bman = json.loads((src_dir / 'zeiban.json').read_text(encoding='utf-8'))
     raw_bin = (src_dir / bman['file']).read_bytes()
-    old_sec = {
-        k: np.frombuffer(raw_bin, s['dtype'], int(np.prod(s['shape'])), s['offset']).reshape(s['shape'])
-        for k, s in bman['sections'].items()
-    }
+    old_sec = read_all(bman, raw_bin)
     old_tr, _ = load_usitc_records(old_tree_path)
     new_tr, new_recs = load_usitc_records(new_tree_path)
     diff_obj = RD.diff(old_tr, new_tr)
@@ -726,7 +732,7 @@ def update_bundle(
     sec, at, sha = write_sections(out_dir / 'zeiban.bin', S)
 
     man = {
-        **bman,
+        **{k: v for k, v in bman.items() if k not in ('format', 'rawSha256', 'rawBytes')},
         'htsRelease': new_lv['release'],
         'bytes': at,
         'sha256': sha,
