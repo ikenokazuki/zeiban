@@ -27,7 +27,7 @@ A small model that predicts tariff codes from a product text (name, material, ca
 - **Optional SQLite FTS5 reference companion (`zeiban-ref.sqlite`, about `22 MB`)**: offline BM25 search over MIT-licensed CBP rulings (`< 2025-10-01`) and `117` USITC legal notes via stdlib-only `zeiban_ref.py`.
 - **English and Japanese input**, read by one multilingual reader. For Japanese input, the core decides the 6 digits for every country.
 - **Japanese names up to 6 digits**: `descriptionJa` on `hsCode` and `alternates`, and `labelJa` / `diffLabelJa` on the 6-digit options, in the official wording of the annex of Japan's Customs Tariff Act (e-Gov Law Search; no machine translation). The 8- and 10-digit lines stay English.
-- **Tariff releases pinned**: US `2026HTSRev24`, EU `XI-20261216` (the Northern Ireland edition of the HMRC Trade Tariff, fetched 2026-12-16). On a revision only that country's pack is rebuilt, without retraining. Every response carries `htsRelease`.
+- **Tariff releases pinned**: US `2026HTSRev24`, EU `XI-20261221` (the Northern Ireland edition of the HMRC Trade Tariff, fetched 2026-12-21). On a revision only that country's pack is rebuilt, without retraining. Every response carries `htsRelease`.
 
 Code, the Rust runtime (`zeiban-linux-x86_64`), the SIMD128 WebAssembly build (`zeiban.wasm`), and the full write-up (data, training, evaluation, negative results) are on GitHub: <https://github.com/ikenokazuki/zeiban> ([README in English](https://github.com/ikenokazuki/zeiban/blob/main/README.en.md); the complete write-up is the [Japanese README](https://github.com/ikenokazuki/zeiban/blob/main/README.md); what changed in each version is in the [changelog](https://github.com/ikenokazuki/zeiban/blob/main/CHANGELOG.en.md); how the core and the packs work is in [docs/architecture.en.md](https://github.com/ikenokazuki/zeiban/blob/main/docs/architecture.en.md)).
 
@@ -37,7 +37,7 @@ Code, the Rust runtime (`zeiban-linux-x86_64`), the SIMD128 WebAssembly build (`
 > - Even for the US, the top-1 10-digit code is not accurate enough to file a customs entry as is. Use the 6-digit code, calibrated confidence, alternates, and the guided questions (answering them correctly raises main English 10-digit accuracy from `40.8%` to `76.0%` in <=3 turns with ~`4.3` options/turn).
 > - Read the confidence mainly at 6 digits: `sixDigitConfidence >= 0.9` is given to `146` of `720` test items and is right `95.2%` of the time. At 10 digits, `confidenceScore >= 0.9` is given to `20` of `622` items and is right `80.0%` of the time.
 > - This is not legal advice or a customs ruling. Duty rates are the basic columns of the US tariff schedule and do not include additional duties.
-> - The current version is `v0.10.0`. Earlier versions are at revisions `v0.9.0`, `v0.8.2`, `v0.8.0`, `v0.7.0`, `v0.6.2`, `v0.6.1`, `v0.6.0`, `v0.5.1`, `v0.5.0`, `v0.4.0`, and `v0.2.1` (one-file US bundles; `v0.2.1`: `61.0 MB`, `6–36 ms`); `v0.3.0` is on GitHub Releases only.
+> - The current version is `v0.11.0`. Earlier versions are at revisions `v0.10.0`, `v0.9.0`, `v0.8.2`, `v0.8.0`, `v0.7.0`, `v0.6.2`, `v0.6.1`, `v0.6.0`, `v0.5.1`, `v0.5.0`, `v0.4.0`, and `v0.2.1` (one-file US bundles; `v0.2.1`: `61.0 MB`, `6–36 ms`); `v0.3.0` is on GitHub Releases only.
 
 ## Use with Python
 
@@ -93,16 +93,16 @@ Response fields: `hsCode`, `sixDigit`, `confidenceScore`, `sixDigitConfidence`, 
 
 The Python runtime executes the 24-layer reader in PyTorch (FP32) and the tree/BMX/calibration/guided questions in NumPy. Against the Rust binary with `ZEIBAN_FP32=1`, every field, text and question matched on 200 requests built from 15 development rows (US, EU, both, core only, and the `v0.7.0` bundle; max score difference `8.2e-05`). The default `AVX2 int8` path has up to `~0.2–0.3` score difference from 24-layer dynamic `int8` rounding boundaries. For lower memory and faster inference, use the pip or npm package, or the Rust binary or `zeiban.wasm` (with SIMD128) from the GitHub release with the files of this repository.
 
-## Files (`v0.10.0`)
+## Files (`v0.11.0`)
 
 | File | Bytes | SHA-256 | Content |
 |---|---:|---|---|
-| `zeiban.bin` | 74,985,864 | `3b7b20e25ae6b5739031153b4f2ac227ade7339c6d1d7c23d17b5be27d7f4be0` | Core: 24-layer mixed 2/4-bit reader (`k128_v1`), tree and node vectors up to 6 digits, BMX index, Japanese names for 2, 4 and 6 digits (`label_ja`) |
-| `zeiban.json` | 81,650 | `a27de4397c8581a29711e6068eef30a7f75399289cdf924bb6c6fc4b7dde06f3` | Core manifest: confidence coefficients, the `treeId` the packs must match, and the packs' sha256 and release |
+| `zeiban.bin` | 65,895,496 | `8d116e78cf698f422413acaf9dbe06df6e3f9563d5ebf1e66b0221ca3e0631fc` | Core: 24-layer mixed 2/4-bit reader (`k128_v1`), tree and node vectors up to 6 digits, BMX index, Japanese names for 2, 4 and 6 digits (`label_ja`); index, token embeddings and names losslessly compressed |
+| `zeiban.json` | 81,874 | `88c3ef1dc0ed012816c713d2330ebe3071110427fba5435531cdc3f773476b28` | Core manifest: confidence coefficients, the `treeId` the packs must match, and the packs' sha256 and release |
 | `tariff-us.bin` | 6,344,856 | `a2283380470beada63974b06710f8a488c165cd73ab9c5fa8d9275348868e77f` | US pack (`2026HTSRev24`): 8- and 10-digit nodes, row texts, duty rates, units of quantity, 18-bit `leaf_attr` |
 | `tariff-us.json` | 11,756 | `f42fc44f600afc942dd370475957f091533cfb5583f3c50fb03bff22d0f851c5` | US pack manifest: `calib`/`calib2`, `attrSchema` (EN/JA prompts & options) |
-| `tariff-eu.bin` | 5,834,484 | `8a0bdc9c55763548be0eca0731484337ceeaea11e439baf4d06a8517d0609c41` | EU pack (`XI-20261216`): CN 8-digit and TARIC 10-digit trained nodes and row texts (no duty rates or units) |
-| `tariff-eu.json` | 12,173 | `4bf30310a19909e1e11753c0e696dcc7c1c765a30eff8139dc68af52bf09c3bf` | EU pack manifest: refitted 8/10d confidence coefficients, structure priors |
+| `tariff-eu.bin` | 5,836,496 | `599fc9cb3d0ab67087d6f70f2a7c4f8964defcd4728cfa4ada2a8a1e8686e196` | EU pack (`XI-20261221`): CN 8-digit and TARIC 10-digit trained nodes and row texts (no duty rates or units) |
+| `tariff-eu.json` | 12,120 | `cd4dce52a4d101b3b6b1cf2b75d0a007d66ab076a07eb68233b7f7a68d03a642` | EU pack manifest: refitted 8/10d confidence coefficients, structure priors |
 | `vision.bin` | 36,143,808 | `248d6699f0f4efe45419e3f9ad5cdd30b6498c584b23e7f56022f1c53e0bc0e3` | Photo pack (optional): 4-bit SigLIP-2 Base vision tower and a head for the five tariff levels, losslessly compressed |
 | `vision.json` | 30,836 | `d9930a85b1d623b40a0708ff5112650b6c92115c2bacd5ead91affcb7f09931f` | Photo pack manifest: fusion coefficients, the core it belongs to, a CRC-32 per section |
 | `tokenizer.json` | 2,408,485 | `ff97e8fa28339d8c7c464f1d7acc39ff6ffb3b7899bdba24ed2f23dfb9545fc5` | Reader BPE tokenizer |
@@ -112,11 +112,11 @@ The Python runtime executes the 24-layer reader in PyTorch (FP32) and the tree/B
 | `zeiban-ref.sqlite` | — | — | Optional companion DB: `117` USITC legal notes (PD) + MIT CBP rulings (`< 2025-10-01`), without the rulings revoked or modified in the Customs Bulletin. The same file as the latest `-ref-` release on GitHub (replaced here when a new one is published; its release lists the size and SHA-256) |
 | `NOTICE.ref-pack.txt` | 1,567 | `b65971d8da1973f80a7adedc11943916b84ea608c03bf3ff23304866219f5c5a` | Attribution & MIT license text for `zeiban-ref.sqlite` |
 
-The core, packs and tokenizers are the same as the GitHub release `v0.10.0`. The native binary takes this folder as it is.
+The core, packs and tokenizers are the same as the GitHub release `v0.11.0`. The native binary takes this folder as it is.
 
 ## Held-out accuracy
 
-Test items are scored once after a version is frozen. Turn-0 English US answers and confidence of `v0.8.0`–`v0.10.0` are identical to `v0.7.0` (`v0.9.0` updated Stage-2 `heading6` ordering to `sum6` and added multi-tariff top-level `questions`, evaluated on development sets only), so the English test items were not scored again; the numbers below are those of `v0.7.0`.
+Test items are scored once after a version is frozen. Turn-0 English US answers and confidence of `v0.8.0`–`v0.11.0` are identical to `v0.7.0` (`v0.9.0` updated Stage-2 `heading6` ordering to `sum6` and added multi-tariff top-level `questions`, evaluated on development sets only), so the English test items were not scored again; the numbers below are those of `v0.7.0`.
 
 | Benchmark | 0-turn 10d | 0-turn 6d | Top-5 (10d / 6d) | Follow `ask`, 3q (avg q) | Always ask, 3q (avg q) |
 |---|---:|---:|---|---:|---:|

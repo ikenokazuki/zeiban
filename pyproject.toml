@@ -10,7 +10,7 @@ name = "zeiban"
 description = "Small CPU-only model that predicts the HS code of a product text, and the 8/10-digit tariff codes (US HTS, EU CN/TARIC) with a tariff pack"
 readme = "python/README.md"
 requires-python = ">=3.9"
-dependencies = ["zeiban-bundle>=0.10.0,<0.11"]
+dependencies = ["zeiban-bundle>=0.11.0,<0.12"]
 license = { text = "Apache-2.0" }
 keywords = ["hts", "hs-code", "tariff", "customs", "classification"]
 classifiers = [
@@ -24,9 +24,9 @@ dynamic = ["version"]
 
 # 国の小包（8・10 桁）と画像パック（vision）。素の `pip install zeiban` はコア（6 桁）だけ。`pip install "zeiban[us]"`・`"zeiban[us,eu]"` で国を足す
 [project.optional-dependencies]
-us = ["zeiban-tariff-us>=0.10.0,<0.11"]
-eu = ["zeiban-tariff-eu>=0.10.0,<0.11"]
-vision = ["zeiban-vision>=0.10.0,<0.11"]
+us = ["zeiban-tariff-us>=0.11.0,<0.12"]
+eu = ["zeiban-tariff-eu>=0.11.0,<0.12"]
+vision = ["zeiban-vision>=0.11.0,<0.12"]
 
 [project.urls]
 Homepage = "https://github.com/ikenokazuki/zeiban"

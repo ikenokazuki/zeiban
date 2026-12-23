@@ -4,7 +4,7 @@
 
 A small model that predicts tariff codes from a product text (name, material, categories, description). One core gives the code up to 6 digits (the HS subheading, shared internationally); 8 and 10 digits come from a tariff pack per country. There are two packs: the US Harmonized Tariff Schedule (HTS, 10 digits) and the EU tariff (CN 8 digits, TARIC 10 digits). It runs on CPU only and uses no LLM and no network at inference time.
 
-The current version is `v0.10.0`. This file describes the current version only. What changed in each version, comparisons with earlier versions, and experiments that were not adopted are in [CHANGELOG.en.md](CHANGELOG.en.md). How the core and the packs work is in [docs/architecture.en.md](docs/architecture.en.md).
+The current version is `v0.11.0`. This file describes the current version only. What changed in each version, comparisons with earlier versions, and experiments that were not adopted are in [CHANGELOG.en.md](CHANGELOG.en.md). How the core and the packs work is in [docs/architecture.en.md](docs/architecture.en.md).
 
 - **Compact**: a `65.9 MB` core (`zeiban.bin`, `65,895,496` bytes) plus the packs you need (US `6.3 MB`, EU `5.8 MB`); about `118 MB` peak resident memory, `0.12 s` median per item (AVX2; p95 `0.45 s`; see [Speed and size](#speed-and-size)).
 - **Choose the country**: `"tariff"` in the request picks `"us"` or `"eu"`; a list (`["us", "eu"]`) returns both in one call. Without a pack, it answers up to 6 digits ([Countries and packs](#countries-and-packs)).
@@ -75,7 +75,7 @@ const r = z.classify({ name: 'Mens crew neck t-shirt', material: '100% cotton, k
 
 To build it yourself or place the files by hand, there are two ways to run it. Input and response have the same form in both.
 
-- **Native Rust binary** (steps 1–3 below): fast and small. Build it with Rust, or take `zeiban-linux-x86_64` from [Releases](https://github.com/ikenokazuki/zeiban/releases/tag/v0.10.0).
+- **Native Rust binary** (steps 1–3 below): fast and small. Build it with Rust, or take `zeiban-linux-x86_64` from [Releases](https://github.com/ikenokazuki/zeiban/releases/tag/v0.11.0).
 - **WebAssembly** ([below](#webassembly)): nothing to build; runs inside a JavaScript runtime without a separate process.
 - The Python reference implementation (`py/zeiban.py`, the same computation in torch and numpy) also reads both the core with its packs and the earlier one-file bundles ([below](#python)).
 
@@ -97,20 +97,20 @@ Put the core (weights, tokenizer, index, and the nodes and names up to 6 digits 
 
 ```sh
 mkdir -p ../bundle && cd ../bundle
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.10.0/zeiban.bin
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.10.0/zeiban.json
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.10.0/tariff-us.bin    # US (if needed)
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.10.0/tariff-us.json
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.10.0/tariff-eu.bin    # EU (if needed)
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.10.0/tariff-eu.json
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.10.0/vision.bin       # photos (if needed)
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.10.0/vision.json
-echo "3b7b20e25ae6b5739031153b4f2ac227ade7339c6d1d7c23d17b5be27d7f4be0  zeiban.bin" | sha256sum -c
-echo "a27de4397c8581a29711e6068eef30a7f75399289cdf924bb6c6fc4b7dde06f3  zeiban.json" | sha256sum -c
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.11.0/zeiban.bin
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.11.0/zeiban.json
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.11.0/tariff-us.bin    # US (if needed)
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.11.0/tariff-us.json
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.11.0/tariff-eu.bin    # EU (if needed)
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.11.0/tariff-eu.json
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.11.0/vision.bin       # photos (if needed)
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.11.0/vision.json
+echo "8d116e78cf698f422413acaf9dbe06df6e3f9563d5ebf1e66b0221ca3e0631fc  zeiban.bin" | sha256sum -c
+echo "88c3ef1dc0ed012816c713d2330ebe3071110427fba5435531cdc3f773476b28  zeiban.json" | sha256sum -c
 echo "a2283380470beada63974b06710f8a488c165cd73ab9c5fa8d9275348868e77f  tariff-us.bin" | sha256sum -c
 echo "f42fc44f600afc942dd370475957f091533cfb5583f3c50fb03bff22d0f851c5  tariff-us.json" | sha256sum -c
-echo "8a0bdc9c55763548be0eca0731484337ceeaea11e439baf4d06a8517d0609c41  tariff-eu.bin" | sha256sum -c
-echo "4bf30310a19909e1e11753c0e696dcc7c1c765a30eff8139dc68af52bf09c3bf  tariff-eu.json" | sha256sum -c
+echo "599fc9cb3d0ab67087d6f70f2a7c4f8964defcd4728cfa4ada2a8a1e8686e196  tariff-eu.bin" | sha256sum -c
+echo "cd4dce52a4d101b3b6b1cf2b75d0a007d66ab076a07eb68233b7f7a68d03a642  tariff-eu.json" | sha256sum -c
 echo "248d6699f0f4efe45419e3f9ad5cdd30b6498c584b23e7f56022f1c53e0bc0e3  vision.bin" | sha256sum -c
 echo "d9930a85b1d623b40a0708ff5112650b6c92115c2bacd5ead91affcb7f09931f  vision.json" | sha256sum -c
 ```
@@ -126,7 +126,7 @@ echo "8f1df7e80a6ff35fce8a261f6f367b3b4a5615c8c0ee7c1b0659a49e9c68ab90  zeiban-r
 echo "b65971d8da1973f80a7adedc11943916b84ea608c03bf3ff23304866219f5c5a  NOTICE.ref-pack.txt" | sha256sum -c
 ```
 
-The bundles and binaries of earlier versions (`v0.1.0`–`v0.9.0`) remain in the releases. The current binary reads them as they are (it looks for no packs with one-file bundles up to `v0.7.0`; with the `v0.7.0` bundle, first-turn top-1, alternates, scores and confidence match the `v0.7.0` binary, while `v0.9.0` changed Stage-2 6-digit question ordering to summed probability mass `sum6`; sizes and sha256 of each: [CHANGELOG.en.md](CHANGELOG.en.md#using-earlier-bundles)).
+The bundles and binaries of earlier versions (`v0.1.0`–`v0.10.0`) remain in the releases. The current binary reads them as they are (it looks for no packs with one-file bundles up to `v0.7.0`; with the `v0.7.0` bundle, first-turn top-1, alternates, scores and confidence match the `v0.7.0` binary, while `v0.9.0` changed Stage-2 6-digit question ordering to summed probability mass `sum6`; sizes and sha256 of each: [CHANGELOG.en.md](CHANGELOG.en.md#using-earlier-bundles)).
 
 ### 3. Run
 
@@ -211,7 +211,7 @@ Response fields:
 | `units` | Units of quantity of the line (the "Unit of Quantity" column, in the official wording, e.g. `["doz.", "kg"]`; an empty list where the line has none, and for the EU) |
 | `alternates` | Up to 4 alternates; `probabilityMass` is the share among the top 5. Each carries its own `dutyRate`, `units` and `descriptionJa` |
 | `questions` | Zero or one question at the place where the candidates split |
-| `htsRelease` | The tariff release the answer used (`2026HTSRev24` for the US; for the EU, the date the table was fetched, `XI-20261216`) |
+| `htsRelease` | The tariff release the answer used (`2026HTSRev24` for the US; for the EU, the date the table was fetched, `XI-20261221`) |
 | `tariff` | The country answered (`"us"`, `"eu"`) |
 | `codes`, `scores` | The top 5 codes and scores (for checking) |
 
@@ -225,9 +225,9 @@ A second argument to the binary changes the number of top answers (default 5).
 
 | | US `tariff-us` | EU `tariff-eu` |
 |---|---|---|
-| Table | USITC HTS (release `2026HTSRev24`) | Northern Ireland edition of the HMRC Trade Tariff API (the UK's copy of the EU CN and TARIC; fetched 2026-12-16) |
+| Table | USITC HTS (release `2026HTSRev24`) | Northern Ireland edition of the HMRC Trade Tariff API (the UK's copy of the EU CN and TARIC; fetched 2026-12-21) |
 | Codes | 10 digits (HTS) | 8 digits (CN), 10 digits (TARIC; a CN-only line is the 8 digits followed by `00`) |
-| 8-digit nodes, 10-digit lines | 11,414 / 19,926 | 9,791 / 16,702 |
+| 8-digit nodes, 10-digit lines | 11,414 / 19,926 | 9,791 / 16,709 |
 | Size | `6.3 MB` | `5.8 MB` |
 | How the 6 digits are decided | From the 10-digit scores (as in `v0.7.0`; only Japanese input uses the core) | By the core (the 2-, 4- and 6-digit levels only) |
 | 8 and 10 digits | Trained | Trained (training side of UK rulings; used with questions) |
@@ -351,12 +351,12 @@ The binary answers one line per input line. Keep it running and feed it lines so
 
 ### WebAssembly
 
-The same computation is distributed as `zeiban.wasm` (`673,231` bytes, SIMD128, zero imports: it touches no files and no network; the caller reads the bundle and passes it in).
+The same computation is distributed as `zeiban.wasm` (`697,954` bytes, SIMD128, zero imports: it touches no files and no network; the caller reads the bundle and passes it in).
 
 ```sh
 # in the repository root; bundle/ is the folder from step 2
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.10.0/zeiban.wasm
-echo "207c875601acf883d265d2a05cd7d16fc9efae0924b85689a1d9179a0c8c5c8e  zeiban.wasm" | sha256sum -c
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.11.0/zeiban.wasm
+echo "9a6e58cc2a89035449e1d3fbf3960886ada8da6bbd02440a5e44c573dbc6a398  zeiban.wasm" | sha256sum -c
 
 echo '{"name": "Womens tote bag", "tariff": "us"}' | node js/zeiban.mjs zeiban.wasm bundle
 ```
@@ -395,9 +395,9 @@ console.log(r.hsCode.code, r.sixDigit, r.dutyRate.general);   // 4202921500 4202
 ```sh
 pip install numpy torch tokenizers
 
-# in the repository root: the v0.10.0 core (zeiban.bin, zeiban.json), the US pack and the tokenizer definitions in one folder
+# in the repository root: the v0.11.0 core (zeiban.bin, zeiban.json), the US pack and the tokenizer definitions in one folder
 mkdir -p bundle && cd bundle
-for f in zeiban.bin zeiban.json tariff-us.json tariff-us.bin tokenizer.json bmx-tokenizer.json; do curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.10.0/$f; done
+for f in zeiban.bin zeiban.json tariff-us.json tariff-us.bin tokenizer.json bmx-tokenizer.json; do curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.11.0/$f; done
 cd ..
 
 echo '{"name": "Womens tote bag"}' | python3 py/zeiban.py bundle
@@ -418,7 +418,7 @@ print(r['hsCode']['code'], r['sixDigit'], r['dutyRate']['general'])   # 42029215
 
 ### Hugging Face
 
-The `v0.10.0` core, the US and EU packs, the photo pack, the tokenizer definitions, and `zeiban.py` are also hosted in one folder at <https://huggingface.co/ikeno-ada/zeiban>. With two packs in the folder, pick one with `tariff` in the request (without it, the request is refused):
+The `v0.11.0` core, the US and EU packs, the photo pack, the tokenizer definitions, and `zeiban.py` are also hosted in one folder at <https://huggingface.co/ikeno-ada/zeiban>. With two packs in the folder, pick one with `tariff` in the request (without it, the request is refused):
 
 ```python
 import sys
@@ -433,7 +433,7 @@ r = z.classify({'name': 'Womens tote bag', 'material': 'cotton canvas', 'tariff'
 print(r['hsCode']['code'], r['sixDigit'], r['dutyRate']['general'])   # 4202921500 420292 6.3%
 ```
 
-The content is the same as GitHub release `v0.10.0` (same sha256 for the core and the packs). The native binary takes this folder as it is. Earlier versions are at revisions `v0.9.0`, `v0.8.2`, `v0.8.0`, `v0.7.0`, `v0.6.2`, `v0.6.1`, `v0.6.0`, `v0.5.1`, `v0.5.0`, `v0.4.0`, and `v0.2.1` (one-file bundles up to `v0.7.0`; `v0.3.0` is on GitHub Releases only).
+The content is the same as GitHub release `v0.11.0` (same sha256 for the core and the packs). The native binary takes this folder as it is. Earlier versions are at revisions `v0.10.0`, `v0.9.0`, `v0.8.2`, `v0.8.0`, `v0.7.0`, `v0.6.2`, `v0.6.1`, `v0.6.0`, `v0.5.1`, `v0.5.0`, `v0.4.0`, and `v0.2.1` (one-file bundles up to `v0.7.0`; `v0.3.0` is on GitHub Releases only).
 
 ## Accuracy
 
@@ -448,7 +448,7 @@ The content is the same as GitHub release `v0.10.0` (same sha256 for the core an
 - **Post-training rulings**: 2,997 rows issued after the training data, from `fklc/cbp-rulings-past-2012`. Half (`1,594` rows) is used during development and to fit the confidence; the other half (`1,403` rows, `910` rulings) is used only to score a frozen version ([Rulings issued after the training data](#rulings-issued-after-the-training-data)).
 - **Development items** (`134` ATLAS without near-duplicates, `210` HSCodeComp, `52` everyday goods, `858` Japan Customs): used for training choices, fitting the confidence, and choosing the design.
 - **Test items are scored once, after a version is frozen.** Weights, coefficients and code are not changed after seeing the result. They have been used five times so far (`v0.1.0`, `v0.3.0`, `v0.4.0`, `v0.5.0`, `v0.5.1`; the Japan Customs test items seven times), and no design or coefficient was ever chosen from a test result. Of the numbers in this file, the answers without questions (top-1, top-5) have not changed since `v0.4.0` (checked item by item), the question flows were scored with `v0.5.0`, and the confidence with `v0.5.1`. `v0.6.0` and `v0.6.1` give the same answers without questions and the same confidence as `v0.5.1`, so the test items were not scored again (the "none of these" added in `v0.6.0` was checked on development items only).
-- **The English test items were not scored again for `v0.8.0`–`v0.10.0`.** First-turn English US responses (top-1, alternates, `sixDigit`, scores, confidence) are those of `v0.7.0` (`v0.9.0` Stage-2 `heading6` ordering `sum6` and multi-tariff top-level `questions` were evaluated on development sets only). None of them reaches the Japanese 6-digit switch (kana and kanji at least 20%): only the kana/kanji share of the English test items and of the reserved half of the post-training rulings was counted (at most `3.6%`; neither answers nor gold codes were looked at). The Japan Customs test items were scored once with `v0.8.0`, because the way the 6 digits are decided for Japanese input changed (the eighth time for that set).
+- **The English test items were not scored again for `v0.8.0`–`v0.11.0`.** First-turn English US responses (top-1, alternates, `sixDigit`, scores, confidence) are those of `v0.7.0` (`v0.9.0` Stage-2 `heading6` ordering `sum6` and multi-tariff top-level `questions` were evaluated on development sets only). None of them reaches the Japanese 6-digit switch (kana and kanji at least 20%): only the kana/kanji share of the English test items and of the reserved half of the post-training rulings was counted (at most `3.6%`; neither answers nor gold codes were looked at). The Japan Customs test items were scored once with `v0.8.0`, because the way the 6 digits are decided for Japanese input changed (the eighth time for that set).
 - The sets are small, so differences of a few points are not meaningful. Intervals are 95% from item-level bootstrap resamples.
 
 ### Test results
@@ -651,13 +651,13 @@ Measured on GitHub-hosted runners with the same 64 public inputs for every runti
 
 | In a pack (`tariff-<country>.bin`) | US MB | EU MB |
 |---|---|---|
-| 8- and 10-digit node vectors (4-bit; US 31,340, EU 26,493) | 4.14 | 3.50 |
+| 8- and 10-digit node vectors (4-bit; US 31,340, EU 26,500) | 4.14 | 3.50 |
 | 8- and 10-digit English names | 1.37 | 1.72 |
 | 10-digit lines and the 5-level path of each | 0.40 | 0.33 |
 | Duty rates, units of quantity (empty for the EU) | 0.35 | 0.07 |
 | Leaf attribute table (`leaf_attr`) | 0.08 | 0.07 |
 | Trained biases (`node.bias`), disabled `doc_leaf` | — | 0.15 |
-| **Total** | **6.34** (`6,344,856` bytes) | **5.83** (`5,834,484` bytes) |
+| **Total** | **6.34** (`6,344,856` bytes) | **5.84** (`5,836,496` bytes) |
 
 (Optional reference companion `zeiban-ref.sqlite`: `22.25 MB`, `RssAnon +0 KB`.)
 
@@ -693,7 +693,7 @@ top 5 codes → calibrated confidence, question, duty rates
 | Data | Source | License | Use | Size |
 |---|---|---|---|---|
 | Tariff schedule (HTS) | US International Trade Commission (trained on `2026HTSRev22`; current pack `2026HTSRev24`) | Work of the US Government | Tree, row texts, duty rates, units of quantity | 19,926 leaves, 38,276 nodes |
-| EU tariff (CN, TARIC) | Northern Ireland edition of the HMRC Trade Tariff API (the EU CN and TARIC as applied in Northern Ireland), fetched 2026-12-16 | Open Government Licence v3.0 | Tree and row texts of the EU pack (also used as row inputs for training EU 8/10d nodes; not used for core training) | 16,702 10-digit lines, 9,791 8-digit nodes |
+| EU tariff (CN, TARIC) | Northern Ireland edition of the HMRC Trade Tariff API (the EU CN and TARIC as applied in Northern Ireland), fetched 2026-12-21 | Open Government Licence v3.0 | Tree and row texts of the EU pack (also used as row inputs for training EU 8/10d nodes; not used for core training) | 16,709 10-digit lines, 9,791 8-digit nodes |
 | Ruling Q&A (`ATLAS`) | `Dayanand314Krishna/cross_rulings_hts_dataset_for_tariffs` | Apache-2.0 | Training + dev/test eval | 18,233 train rows |
 | US CBP ruling rewrites | `orlandowhite/hts-cross-rulings` (LLM product rewrites only) | US Govt rulings | Training and index | 40,007 rewrites |
 | CBP extracted product rows | `fklc/cbp-rulings-past-2012` | MIT | Pre-2025-09 train; later eval | 38,815 train, 2,997 eval |
@@ -714,7 +714,7 @@ The watcher (`.github/workflows/watch.yml`: the US releases daily; the EU tariff
 
 The 8- and 10-digit tree, row texts, duty rates and attributes are data in the packs, not weights; the nodes and names up to 6 digits are in the core (an HS revision that changes 6-digit codes needs the core and every pack rebuilt).
 
-The packs of release `v0.10.0` were built from `2026HTSRev24` (US) and the table fetched on 2026-12-16 (EU); responses carry `htsRelease` `2026HTSRev24` and `XI-20261216`. When a release changes product lines (US type B or C, or any change of the EU table), the `rebuild` job in `watch.yml` rebuilds that country's pack and stages it as a draft release once it passes the checks (publishing stays a manual step). Pack rebuilds have passed trials with old releases but have not yet run on a real revision. The EU CN changes to its 2027 edition on 2027-01-01 (6 digits unchanged; 17 8-digit codes removed, 35 added); the January 2 watch is expected to stage a rebuilt EU pack.
+The packs of release `v0.11.0` were built from `2026HTSRev24` (US) and the table fetched on 2026-12-21 (EU); responses carry `htsRelease` `2026HTSRev24` and `XI-20261221`. The EU accuracy in this file was measured with the pack of the 2026-12-16 table (the new table only adds seven 10-digit lines, so it was not measured again). When a release changes product lines (US type B or C, or any change of the EU table), the `rebuild` job in `watch.yml` rebuilds that country's pack and stages it as a draft release once it passes the checks (publishing stays a manual step). The first real revision to go through this was the EU table of 2026-12-21 (`v0.10.0-hts-XI-20261221`); the current EU pack is that same file. The EU CN changes to its 2027 edition on 2027-01-01 (6 digits unchanged; 17 8-digit codes removed, 35 added); the January 2 watch is expected to stage a rebuilt EU pack.
 
 ## Strengths and limits
 

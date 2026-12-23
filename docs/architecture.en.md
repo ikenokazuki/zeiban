@@ -76,8 +76,8 @@ The released `zeiban.bin` is `65.9 MB` instead of `75.0 MB`, with the same answe
 | | US `tariff-us` | EU `tariff-eu` |
 |---|---|---|
 | Source | USITC Harmonized Tariff Schedule | HMRC Trade Tariff API, Northern Ireland edition (the EU CN and TARIC as applied in Northern Ireland; Open Government Licence v3.0) |
-| Version (current bundle) | `2026HTSRev24` | `XI-20261216` (date fetched) |
-| 8-digit nodes, 10-digit leaves | 11,414; 19,926 | 9,791; 16,702 |
+| Version (current bundle) | `2026HTSRev24` | `XI-20261221` (date fetched) |
+| 8-digit nodes, 10-digit leaves | 11,414; 19,926 | 9,791; 16,709 |
 | Size | 6.3 MB | 5.8 MB |
 | How the 6 digits are chosen | leaf scores (no `decode`; same as v0.7.0) | 2-, 4- and 6-digit levels only (`decode: hs6`) |
 | 8- and 10-digit node vectors | trained | trained on training split of UK rulings (see [The EU 8- and 10-digit levels](#the-eu-8--and-10-digit-levels)) |

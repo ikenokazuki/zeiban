@@ -38,7 +38,7 @@ on:
       core:
         description: '本体の版（リリースのタグ。下書きでもよい）'
         type: string
-        default: 'v0.10.0'
+        default: 'v0.11.0'
       publish:
         description: '組んで確かめたあと、GitHub・PyPI・npm・Hugging Face に公開する'
         type: boolean
