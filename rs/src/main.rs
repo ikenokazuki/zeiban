@@ -7,8 +7,11 @@
 //     目録の "decode": "hs6": 6 桁を 2・4・6 桁の段だけで決める。8・10 桁の段の点の和は、同じ 6 桁の葉の中だけで正規化する
 //       （葉の点 = 2・4・6 桁の対数確率の和 + log p(葉 | 6 桁)。6 桁ごとの確率の和は 2・4・6 桁の点だけで決まる）。
 //       1 位は、6 桁ごとの確率の和が最大の 6 桁の中で点が最大の葉。2 位以下は葉の点の順。
-//       コアの 6 桁の確度（目録の calib6）は、この読み方の木だけに使う。decode の無い木（米国の小包）は、6 桁も確度も前の 1 つの一式と同じ。
-//       ただし分けた形の一式では、日本語の入力（かな・漢字が文字の JA6_SHARE 以上）は、decode の無い木でもこの読み方とコアの確度にする。
+//       コアの 6 桁の確度（目録の calib6）は、この読み方のときだけに使う。
+//       分けた形の一式では、コアの目録に書けば、どの国の木でもこの読み方になる（同じ品なら、国によらず同じ 6 桁）。木の目録に書けば、その木だけ
+//       （木の印は質問の形も決める: 8 桁を先に聞く）。どちらにも無い木（v0.11.0 までの米国の小包）は、6 桁も確度も前の 1 つの一式と同じ。
+//       ただし日本語の入力（かな・漢字が文字の JA6_SHARE 以上）は、印が無くてもこの読み方とコアの確度にする。
+//     目録の "lamLong": {"terms": 件数, "mul": 倍率}: 語の一致に使う語が terms 個以上の文（日本語の入力を除く）では、5 段とも λ を mul 倍にする。
 // 使い方: zeiban <一式のフォルダ> [k | debug | bench | ids | vision]
 //   標準入力に 1 行 1 件の JSON。2 通り:
 //     {"name": 品名, "material": 素材, "categories": 分類（文か、文の並び）, "description": 説明}（name のほかは無くてよい）
@@ -582,6 +585,8 @@ struct Model {
     n_nodes: [usize; 3],      // 2・4・6 桁の節の数
     scale: &'static [f32],    // 5 段ぶん（8・10 桁の段の分は、木の点に使う）
     lam: &'static [f32],
+    lam_long: Option<(usize, f32)>, // 語の多い文での λ の倍率（目録の lamLong = 語の数の下限と倍率）。無い一式では None
+    hs6: bool, // 目録の "decode": "hs6"。どの木でも、6 桁を 2・4・6 桁の段だけで決める
     doc_path: &'static [u16], // BMX の文書ごとの 2・4・6 桁の節の番号（doc_stride 個おきの頭の 3 つ）。前の 1 つの一式では、葉の道筋（文書 = 葉）
     doc_stride: usize,
     q_len: usize,
@@ -615,6 +620,32 @@ fn calib_of(man: &Value) -> Result<Option<Calib>> {
         (Value::Null, _) => None,
         (a, p) => Some([serde_json::from_value(a.clone()).context("目録の calib（段ごとの 4 つの数が 5 段ぶん）")?, serde_json::from_value(p.clone()).context("目録の calibPrefix")?]),
     })
+}
+
+// 目録の decode: 無ければ false、"hs6" なら true
+fn decode_hs6(man: &Value) -> Result<bool> {
+    match &man["decode"] {
+        Value::Null => Ok(false),
+        Value::String(x) if x == "hs6" => Ok(true),
+        x => bail!("目録の decode が不明: {x}"),
+    }
+}
+
+// 目録の lamLong（無ければ None）→ (語の数の下限, 倍率)
+fn lam_long_of(man: &Value) -> Result<Option<(usize, f32)>> {
+    let v = &man["lamLong"];
+    if v.is_null() {
+        return Ok(None);
+    }
+    let terms = v["terms"].as_u64().filter(|&n| n > 0).context("目録の lamLong.terms（1 以上の整数）")?;
+    let mul = v["mul"].as_f64().map(|x| x as f32).filter(|x| *x > 0.0 && x.is_finite()).context("目録の lamLong.mul（0 より大きい数）")?;
+    Ok(Some((terms as usize, mul)))
+}
+
+// この文で使う 5 段の λ。terms は、語の一致に使う語（重複なし・索引にある語）の数。日本語の入力には倍率を掛けない
+fn lam_of(base: &[f32], long: Option<(usize, f32)>, terms: usize, ja: bool) -> [f32; 5] {
+    let mul = long.filter(|l| !ja && terms >= l.0).map_or(1.0, |l| l.1);
+    std::array::from_fn(|t| base[t] * mul)
 }
 
 // 目録の calib2（無ければ None）
@@ -657,7 +688,7 @@ struct Tree {
     node4: &'static [u8],   // 8・10 桁の節のベクトル（int4）
     node_s: &'static [f32], // 8・10 桁の節ごとの数
     node_bias: &'static [f32], // 8・10 桁の節の事前の重み。無ければ空
-    hs6: bool,              // 目録の "decode": "hs6"（6 桁を 2・4・6 桁の段だけで決める）
+    hs6: bool,              // 目録の "decode": "hs6"（6 桁を 2・4・6 桁の段だけで決め、質問は 8 桁を先に聞く）
     leaf_path: &'static [u16], // 葉ごとの 5 段の節の番号（0〜2 段はコアの節、3・4 段はこの木の節）
     leaves: &'static [u8],
     labels: Vec<&'static str>, // 8・10 桁の節の公式の文（8 桁の節、続けて 10 桁の節）。古い一式には無い（空）
@@ -745,7 +776,7 @@ struct Read {
     bmx: Vec<(u16, f32)>,
     q: Vec<f32>,           // 5 段の問いのベクトル
     scale: &'static [f32], // 読んだ層の段の目盛り
-    lam: &'static [f32],
+    lam: [f32; 5],         // この文で使う段ごとの λ（lam_of）
     ja: bool,
     s: Vec<f32>, // 2・4・6 桁の節の対数確率
     q_text: Option<Vec<f32>>, // 写真を 8・10 桁の段にも足したとき、足す前の q。米国以外の木の 8・10 桁の段は、こちらで採点する
@@ -820,6 +851,8 @@ impl Model {
             n_nodes,
             scale: b.get(if g6 { "g.scale" } else { "scale" }),
             lam: b.get(if g6 { "g.lam" } else { "lam" }),
+            lam_long: lam_long_of(&b.man)?,
+            hs6: decode_hs6(&b.man)?,
             doc_path: if mono { b.get("leaf_path") } else { b.get("doc_path") },
             doc_stride: if mono { 5 } else { 3 },
             q_len: num("q_len")?,
@@ -1133,7 +1166,8 @@ impl Model {
                 }
             }
         };
-        let s = self.coarse(&q, &bmx, scale, lam);
+        let lam = lam_of(lam, self.lam_long, terms.len(), is_ja(lex, JA6_SHARE));
+        let s = self.coarse(&q, &bmx, scale, &lam);
         Ok(Read { ids, bmx, q, scale, lam, ja, s, q_text: None })
     }
 
@@ -1190,8 +1224,14 @@ impl Model {
         f
     }
 
+    // 6 桁を 2・4・6 桁の段だけで決めるか: コアか木の目録の decode が hs6、または分けた形の一式への日本語の入力。
+    // ja は、入力が日本語か（is_ja）。前の 1 つの一式では、日本語でも前の版と同じ決め方のまま
+    fn by_core(&self, tr: &Tree, ja: bool) -> bool {
+        self.hs6 || tr.hs6 || (ja && !self.core_id.is_empty())
+    }
+
     // 国ごとの点: 8・10 桁の段の点 → 葉の点 → 上位の葉（点の高い順に max(k, pool_size) 件）と、葉の点の全部
-    // hs6 は、この要求で 6 桁を 2・4・6 桁の段だけで決めるか（木の decode が hs6、または分けた形の一式への日本語の入力）
+    // hs6 は、この要求で 6 桁を 2・4・6 桁の段だけで決めるか（by_core）
     fn score(&self, r: &Read, tr: &Tree, hs6: bool, k: usize, prefix: &[u8], skip: &[String], filters: &[(usize, Vec<u32>)], attr_mode: AttrMode, pool_size: usize) -> (Vec<(f32, usize)>, Vec<f32>) {
         let f = self.fine(r, tr, !hs6); // hs6 では 8・10 桁の段は生の点のまま（下で、同じ 6 桁の葉の中で正規化する）
         let offs = [0, self.n_nodes[0], self.n_nodes[0] + self.n_nodes[1]];
@@ -1273,11 +1313,7 @@ impl Tree {
             node4: if g6 { b.get::<u8>("node4").get(skip * D / 2..).context("節のベクトルが短い")? } else { &[] },
             node_s: b.get::<f32>(if g6 { "node4.n" } else { "node.s" }).get(skip..).context("節の数が短い")?,
             node_bias: if has("node.bias") { b.get::<f32>("node.bias").get(skip..).context("node.bias が短い")? } else { &[] },
-            hs6: match &b.man["decode"] {
-                Value::Null => false,
-                Value::String(x) if x == "hs6" => true,
-                x => bail!("目録の decode が不明: {x}"),
-            },
+            hs6: decode_hs6(&b.man)?,
             leaf_path: b.get("leaf_path"),
             leaves: b.get("leaves"),
             labels: b.lines("label")?.into_iter().skip(skip).collect(),
@@ -1785,7 +1821,7 @@ impl Model {
                 let s = self.fine(&r, tr, true);
                 // 文字だけの確度: 最初の応答と同じ式。上位の件数は、要求の k によらず 5（係数を 5 で合わせた）
                 let conf = tr.calib2.or(self.calib2).map(|(pool, c2)| {
-                    let (wide, _) = self.score(&r, tr, tr.hs6, 5, b"", &[], &[], AttrMode::WSoft, pool);
+                    let (wide, _) = self.score(&r, tr, self.by_core(tr, false), 5, b"", &[], &[], AttrMode::WSoft, pool);
                     let top = &wide[..5.min(wide.len())];
                     level_conf(&c2, &tr.mass(top, &self.leaf_probs(top)), Some(&tr.mass(&wide, &self.leaf_probs(&wide))), top[0].0 as f64, 0)
                 });
@@ -1803,7 +1839,7 @@ impl Model {
         for (t, &g) in gates.iter().enumerate() {
             fuse::add(&mut r.q[t * D..][..D], &qi[t * D..][..D], g);
         }
-        r.s = self.coarse(&r.q, &r.bmx, r.scale, r.lam);
+        r.s = self.coarse(&r.q, &r.bmx, r.scale, &r.lam);
         r.q_text = us.map(|_| text);
         (r, gates)
     }
@@ -1872,8 +1908,7 @@ fn answer(m: &mut Model, line: &str, k: usize, debug: bool) -> Result<String> {
     let cand = m.six(&r, prefix.as_bytes(), &skip);
     // shortcut: 6 桁の確度の係数は、最初の英語の応答だけ（日本語の層・prefix つきの呼び直しは、国の木の係数のまま）
     let c6 = if prefix.is_empty() && !r.ja { m.six_conf(&cand) } else { None };
-    // 分けた形の一式への日本語の入力は、どの木でも 6 桁をコアの決め方にする（JA6_SHARE）。前の 1 つの一式は、前の版と同じ
-    let ja6 = !m.core_id.is_empty() && is_ja(&lex, JA6_SHARE);
+    let ja6 = is_ja(&lex, JA6_SHARE);
     let mut outs = serde_json::Map::new();
     let mut h6_parts: Vec<TariffH6> = Vec::new();
     let mut all_guided = true;
@@ -1886,13 +1921,13 @@ fn answer(m: &mut Model, line: &str, k: usize, debug: bool) -> Result<String> {
         let (guided, asked_attrs, attr_filters) = attr_req(&v, tr)?;
         let pool_size = if guided { tr.attr_schema.as_ref().map_or(QN, |s| s.pool_size.max(QN)) } else { QN };
         let cal = if prefix.is_empty() { tr.calib2.or(m.calib2).map_or(0, |c| c.0) } else { 0 }; // 確度の式が広い候補を使う一式では、その数まで取る
-        let hs6 = tr.hs6 || ja6;
+        let hs6 = m.by_core(tr, ja6);
         let (top, leaf) = m.score(&r, tr, hs6, k, prefix.as_bytes(), &skip, &attr_filters, attr_mode, pool_size.max(cal));
         let head = &top[..k.min(top.len())]; // 応答に出すのは上位 k 件
         let wide = &top[..top.len().min(k.max(pool_size))]; // 質問は、広い候補から作る（件数は、calib2 の無い一式と同じ）
         let codes: Vec<&str> = head.iter().map(|&(_, i)| tr.code(i)).collect();
         let mut t = json!({ "codes": codes, "scores": head.iter().map(|x| x.0).collect::<Vec<_>>(), "htsRelease": tr.release });
-        // コアの 6 桁の確度は、6 桁をコアと同じ決め方（hs6）で選ぶときだけに使う。葉の点で決める木（米国の英語の入力）は、前の一式と同じく木の係数のまま
+        // コアの 6 桁の確度は、6 桁をコアと同じ決め方（hs6）で選ぶときだけに使う。葉の点で決めるとき（印の無い一式の米国の木への英語の入力）は、木の係数のまま
         all_guided &= guided;
         if let Some(h6) = m.respond(tr, c6.filter(|_| hs6), head, wide, &top[..top.len().min(cal)], &leaf, prefix.len() / 2, &skip, r.ja, v["confirm"].as_bool().unwrap_or(false), guided, attr_mode, &asked_attrs, &mut t) {
             h6_parts.push(h6);
@@ -2163,7 +2198,7 @@ fn run() -> Result<()> {
             let t = Instant::now();
             let r = m.read(text, lex)?;
             let tr = &m.trees[ti];
-            m.score(&r, tr, tr.hs6 || (!m.core_id.is_empty() && is_ja(lex, JA6_SHARE)), k, b"", &[], &[], AttrMode::WSoft, QN);
+            m.score(&r, tr, m.by_core(tr, is_ja(lex, JA6_SHARE)), k, b"", &[], &[], AttrMode::WSoft, QN);
             items.push((r.ids.len(), t.elapsed().as_micros() as u64));
         }
         writeln!(out, "{}", json!({ "load_ms": load_ms, "rss_load_kb": st_load[..3], "rss_end_kb": status()[..3], "threads": st_load[3], "path": enc::path(), "items": items }))?;
@@ -2248,6 +2283,27 @@ mod tests {
         assert!(!is_ja("Mens crew neck t-shirt 100% cotton", JA6_SHARE));
         assert!(!is_ja("Apple iPhone 15 Pro Max case clear 6.7 inch 透明", JA6_SHARE));
         assert!(!is_ja("", JA6_SHARE));
+    }
+
+    #[test]
+    fn test_lam_long() {
+        let b = [1.0f32, 2.0, 3.0, 4.0, 5.0];
+        assert_eq!(lam_of(&b, None, 99, false), b); // 印の無い一式
+        assert_eq!(lam_of(&b, Some((20, 1.5)), 19, false), b); // 語が足りない
+        assert_eq!(lam_of(&b, Some((20, 1.5)), 20, false), [1.5, 3.0, 4.5, 6.0, 7.5]); // ちょうど 20 語から
+        assert_eq!(lam_of(&b, Some((20, 1.5)), 99, true), b); // 日本語の入力
+        assert_eq!(lam_long_of(&json!({})).unwrap(), None);
+        assert_eq!(lam_long_of(&json!({ "lamLong": { "terms": 20, "mul": 1.5 } })).unwrap(), Some((20, 1.5)));
+        for x in [json!({ "terms": 0, "mul": 1.5 }), json!({ "terms": 20, "mul": -1.0 }), json!({ "terms": 20, "mul": "1.5" }), json!({ "terms": 20 }), json!([20, 1.5])] {
+            assert!(lam_long_of(&json!({ "lamLong": x })).is_err());
+        }
+    }
+
+    #[test]
+    fn test_decode_hs6() {
+        assert!(!decode_hs6(&json!({})).unwrap());
+        assert!(decode_hs6(&json!({ "decode": "hs6" })).unwrap());
+        assert!(decode_hs6(&json!({ "decode": "hs8" })).is_err());
     }
 
     #[test]

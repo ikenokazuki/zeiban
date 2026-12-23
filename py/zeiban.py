@@ -509,6 +509,32 @@ def level_conf(c, m, m2, best, fixed):
     return v
 
 
+def decode_hs6(man):
+    """目録の decode: 無ければ False、"hs6" なら True（6 桁を 2・4・6 桁の段だけで決める）。"""
+    dec = man.get('decode')
+    if dec not in (None, 'hs6'):
+        raise ValueError(f'目録の decode が不明: {dec}')
+    return dec == 'hs6'
+
+
+def lam_long_of(man):
+    """目録の lamLong（無ければ None）→ (語の数の下限, 倍率)"""
+    v = man.get('lamLong')
+    if v is None:
+        return None
+    n, x = (v.get('terms'), v.get('mul')) if isinstance(v, dict) else (None, None)
+    if type(n) is not int or n < 1:
+        raise ValueError('目録の lamLong.terms（1 以上の整数）')
+    if type(x) not in (int, float) or not 0 < x < 1e38:
+        raise ValueError('目録の lamLong.mul（0 より大きい数）')
+    return n, np.float32(x)
+
+
+def lam_of(base, long, terms, ja):
+    """この文で使う 5 段の λ。terms は、語の一致に使う語（重複なし・索引にある語）の数。日本語の入力には倍率を掛けない。"""
+    return base * long[1] if long and not ja and terms >= long[0] else base
+
+
 class Tree:
     """国ごとの木: 8・10 桁の節と葉。前の 1 つの一式では、その一式の後ろの分（skip = 2・4・6 桁の節の数）。分けた形では、小包 tariff-<国>.json・.bin。"""
 
@@ -529,10 +555,7 @@ class Tree:
         self.node = unpack4(sec('node4')[skip:]).astype(np.float32) if core.g6 else sec('node')[skip:].astype(np.float32)
         self.node_s = sec('node4.n' if core.g6 else 'node.s')[skip:]
         self.node_bias = sec('node.bias')[skip:] if has('node.bias') else None
-        dec = man.get('decode')
-        if dec not in (None, 'hs6'):
-            raise ValueError(f'目録の decode が不明: {dec}')
-        self.hs6 = dec == 'hs6'
+        self.hs6 = decode_hs6(man)                                                    # 6 桁を 2・4・6 桁の段だけで決め、質問は 8 桁を先に聞く
         self.leaf_path = sec('leaf_path').astype(np.int64).reshape(-1, LEVELS)
         self.codes = np.array([bytes(r).decode('ascii') for r in sec('leaves').reshape(-1, 10)])
         self.labels = lines_of(man, sec, 'label')[skip:]
@@ -630,6 +653,8 @@ class Zeiban:
         self.calib2 = man.get('calib2')
         self.calib6 = man.get('calib6')                                               # 6 桁の確度の係数（分けた形のコア）。最初の英語の応答で、6 桁を hs6 で決めるときだけに使う
         self.core_id = '' if mono else man['treeId']
+        self.hs6 = decode_hs6(man)                                                    # コアの目録の印: どの木でも、6 桁を 2・4・6 桁の段だけで決める
+        self.lam_long = lam_long_of(man)                                              # 語の多い文での λ の倍率
         # BMX の文書ごとの 2・4・6 桁の節の番号。前の 1 つの一式では、葉の道筋（文書 = 葉）
         self.doc_path = (sec('leaf_path').reshape(-1, LEVELS)[:, :3] if mono else sec('doc_path').reshape(-1, 3)).astype(np.int64)
         self.labels = lines_of(man, sec, 'label')[:base]
@@ -701,9 +726,12 @@ class Zeiban:
         return self.tree(ids[0]) if ids else None
 
     # 読む・点を付ける -------------------------------------------------------------------------------------
-    def bmx_top(self, lex):
+    def terms(self, lex):
+        """語の一致に使う語（重複なし・索引にある語）の番号。出てくる順。"""
+        return list(dict.fromkeys(int(t) for t in self.term[self.tk.encode(lex_norm(lex), add_special_tokens=False).ids] if t != NONE))
+
+    def bmx_top(self, terms):
         """語の一致の点（BMX）の上位の文書 → (文書の番号, 点)。点の高い順、同じ点は番号の小さい順。"""
-        terms = list(dict.fromkeys(int(t) for t in self.term[self.tk.encode(lex_norm(lex), add_special_tokens=False).ids] if t != NONE))
         if not terms:
             return np.zeros(0, np.int64), np.zeros(0, np.float32)
         ent = self.ent[terms]
@@ -731,18 +759,24 @@ class Zeiban:
             ids = [self.man['tok']['bos']] + self.tk.encode(text, add_special_tokens=False).ids[:self.man['q_len'] - 2] + [self.man['tok']['eos']]
         q = (r['q_w'].astype(np.float64) @ r['state'](ids) + r['q_b']).reshape(LEVELS, D)
         q = (q / np.maximum(np.linalg.norm(q, axis=1, keepdims=True), 1e-12)).astype(np.float32)
-        docs, vals = self.bmx_top(lex)
+        terms = self.terms(lex)
+        docs, vals = self.bmx_top(terms)
+        lam = lam_of(r['lam'], self.lam_long, len(terms), is_ja(lex, JA6_SHARE))
         s = np.zeros(sum(self.n_nodes), np.float32)
         for t in range(3):
             at, n = self.offs[t], self.n_nodes[t]
             bm = np.zeros(n, np.float32)
             np.maximum.at(bm, self.doc_path[docs, t], vals)                           # 節の BMX の点は、その下の文書の点の最大
-            x = r['scale'][t] * ((self.node[at:at + n] @ q[t]) * self.node_s[at:at + n]) + r['lam'][t] * bm
+            x = r['scale'][t] * ((self.node[at:at + n] @ q[t]) * self.node_s[at:at + n]) + lam[t] * bm
             if self.node_bias is not None:
                 x = x + self.node_bias[at:at + n]
             x = x.astype(np.float64)
             s[at:at + n] = (x - (x.max() + math.log(np.exp(x - x.max()).sum()))).astype(np.float32)
-        return {'q': q, 'docs': docs, 'vals': vals, 'r': r, 'ja': r is self.ja, 's': s}
+        return {'q': q, 'docs': docs, 'vals': vals, 'r': r, 'lam': lam, 'ja': r is self.ja, 's': s}
+
+    def by_core(self, tr, ja):
+        """6 桁を 2・4・6 桁の段だけで決めるか: コアか木の目録の decode が hs6、または分けた形の一式への日本語の入力。"""
+        return self.hs6 or tr.hs6 or (ja and bool(self.core_id))
 
     def score(self, rd, tr, hs6, n, prefix='', skip=(), attr_filters=(), attr_mode='wsoft'):
         """国ごとの点 → (上位 n 件の葉の番号, 葉の点の全部)。hs6 なら、6 桁を 2・4・6 桁の段だけで決める（8・10 桁の段は、同じ 6 桁の葉の中で正規化する）。"""
@@ -755,7 +789,7 @@ class Zeiban:
                 lv = rd['docs'] if tr.doc_leaf is None else tr.doc_leaf[rd['docs']]
                 ok = lv != NONE
                 np.maximum.at(bm, lp[lv[ok], t], rd['vals'][ok])
-            x = r['scale'][t] * ((tr.node[at:at + n_u] @ q[t]) * tr.node_s[at:at + n_u]) + r['lam'][t] * bm
+            x = r['scale'][t] * ((tr.node[at:at + n_u] @ q[t]) * tr.node_s[at:at + n_u]) + rd['lam'][t] * bm
             if tr.node_bias is not None:
                 x = x + tr.node_bias[at:at + n_u]
             if not hs6:
@@ -1121,7 +1155,7 @@ class Zeiban:
         rd = self.read(text, lex)
         cand = self.six(rd, prefix, skip)
         c6 = self.six_conf(cand) if not prefix and not rd['ja'] else None             # 6 桁の確度の係数は、最初の英語の応答だけ
-        ja6 = bool(self.core_id) and is_ja(lex, JA6_SHARE)                            # 分けた形の一式への日本語の入力は、どの木でも 6 桁をコアの決め方にする
+        ja6 = is_ja(lex, JA6_SHARE)
         o = self.respond6(cand, k, len(prefix) // 2, c6) if not trees else {}
         outs = {}
         h6_parts = []
@@ -1131,7 +1165,7 @@ class Zeiban:
             pool_size = max(QN, int(tr.attr_schema.get('poolSize', 50))) if guided else QN
             c2 = tr.calib2 or self.calib2
             cal = int(c2['pool']) if (c2 and not prefix) else 0                       # 確度の式が広い候補を使う一式では、その数まで取る
-            hs6 = tr.hs6 or ja6
+            hs6 = self.by_core(tr, ja6)
             top, leaf = self.score(rd, tr, hs6, max(k, pool_size, cal), prefix, skip, attr_filters, attr_mode)
             t = {'codes': [str(tr.codes[i]) for i in top[:k]], 'scores': [float(leaf[i]) for i in top[:k]], 'htsRelease': tr.release}
             all_guided = all_guided and guided
@@ -1241,6 +1275,19 @@ def demo():
     assert list(pick(np.array([1.0, 3.0, 3.0, -np.inf], np.float32), 5, np.array([True, False, True, True]))) == [2, 0]
     lc = level_conf([[0.0, 1.0, 0.0, 0.0, 0.0]] * 5, [0.9, 0.8, 0.7, 0.6, 0.5], None, 0.0, 2)
     assert lc[:2] == [1.0, 1.0] and abs(lc[4] - 0.5) < 1e-9 and lc[2] >= lc[3] >= lc[4]
+    # 目録の印（decode）と、語の多い文での λ の倍率（lamLong）: Rust の test_decode_hs6・test_lam_long と同じ値
+    assert not decode_hs6({}) and decode_hs6({'decode': 'hs6'})
+    lam5 = np.array([1, 2, 3, 4, 5], np.float32)
+    ll = lam_long_of({'lamLong': {'terms': 20, 'mul': 1.5}})
+    assert lam_long_of({}) is None and ll == (20, 1.5)
+    assert list(lam_of(lam5, None, 99, False)) == list(lam_of(lam5, ll, 19, False)) == list(lam_of(lam5, ll, 99, True)) == [1, 2, 3, 4, 5]
+    assert list(lam_of(lam5, ll, 20, False)) == [1.5, 3.0, 4.5, 6.0, 7.5]
+    for fn, bad in [(decode_hs6, {'decode': 'hs8'})] + [(lam_long_of, {'lamLong': x}) for x in ({'terms': 0, 'mul': 1.5}, {'terms': 20, 'mul': -1.0}, {'terms': 20, 'mul': '1.5'}, {'terms': 20}, [20, 1.5])]:
+        try:
+            fn(bad)
+        except ValueError:
+            continue
+        raise SystemExit(f'おかしい目録を見逃した: {bad}')
     # 6 桁候補の合計確率降順（sum6）と複数国 max_p6 統合・1 位保護
     s_codes = ['300001', '300002', '300002', '300003', '300003', '300004', '300005', '300006', '300007']
     s_reps, s_more = rank_single_h6(list(range(len(s_codes))), [0.06, 0.15, 0.15, 0.14, 0.14, 0.10, 0.09, 0.09, 0.08], lambda i: s_codes[i], 5)
