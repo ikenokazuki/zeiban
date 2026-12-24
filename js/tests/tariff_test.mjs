@@ -78,7 +78,11 @@ for (const engine of ['native', 'wasm']) {
   assert.ok(r.tariff === names[0] && r.hsCode.code.length === 10, engine);
   const m = await z.classifyAsync({ ...ITEM, tariff: names });
   assert.deepEqual(Object.keys(m.tariffs).sort(), names);
-  assert.ok(Object.values(m.tariffs).every((t) => t.sixDigit === m.sixDigit));
+  assert.ok(Object.values(m.tariffs).every((t) => t.sixDigit === m.sixDigit && t.sixDigitConfidence === m.sixDigitConfidence), engine); // 6 桁と確度は、どの国でも同じ
+  // 属性の答えで候補が絞られたら、6 桁の確度も出し直す
+  const shirt = (o) => z.classify({ name: ITEM.name, tariff: names, ...o }).tariffs;
+  const [s0, s1] = [shirt({}), shirt({ attrs: { material: 'textile_cotton' } })];
+  assert.ok(names.every((n) => s0[n].sixDigitConfidence !== s1[n].sixDigitConfidence), engine);
   assert.ok(Array.isArray(m.questions), engine);
   const m2 = z.classify({ name: 'plastic container', tariff: names });
   assert.equal(m2.questions.length, 1, engine);
@@ -107,6 +111,21 @@ for (const engine of ['native', 'wasm']) {
   assert.equal(k3.codes.length, 3);
   answers[engine] = r;
   z.close();
+
+  // 違う版のために取った小包は使わない（目録に留めた sha256 が違う）。重みの違うコアの小包は、手で置いても断る
+  const other = path.join(tmp, `other-${engine}`);
+  put(path.join(core, 'zeiban.bin'), path.join(other, 'zeiban.bin'));
+  const pins = Object.fromEntries(names.map((n) => [n, { release: rel, sha256: '0'.repeat(64) }]));
+  fs.writeFileSync(path.join(other, 'zeiban.json'), JSON.stringify({ ...man, tariffs: pins }));
+  z = await open(other, WASM, { engine });
+  await rejects(() => z.classify({ ...ITEM, tariff: names[0] }), (e) => assert.equal(e.missingTariff, names[0]));
+  z.close();
+  const pm = JSON.parse(fs.readFileSync(path.join(SRC, `tariff-${names[0]}.json`), 'utf8'));
+  put(path.join(SRC, pm.file), path.join(other, pm.file));
+  fs.writeFileSync(path.join(other, `tariff-${names[0]}.json`), JSON.stringify({ ...pm, coreSha256: '0'.repeat(64) }));
+  z = await open(other, WASM, { engine });
+  await rejects(() => z.classify({ ...ITEM, tariff: names[0] }), (e) => assert.ok(!e.missingTariff && /版が違う/.test(e.message), e.message));
+  z.close();
 }
 // 実行ファイルの経路の答えは、実行ファイルを直に動かした答えと同じ
 const direct = spawnSync(BIN, [core, '5'], { input: `${JSON.stringify({ ...ITEM, tariff: names[0] })}\n`, env: { ...process.env, ZEIBAN_TARIFFS: fs.readdirSync(cache).map((d) => path.join(cache, d)).join(path.delimiter) } });
@@ -119,7 +138,7 @@ fs.rmSync(cache, { recursive: true, force: true });
 fs.writeFileSync(path.join(serve, rel, `tariff-${names[1]}.bin`), Buffer.alloc(64));
 const zt = await open(core, WASM, { download: true });
 await rejects(() => zt.ensure([names[1]]), (e) => assert.match(e.message, /sha256/));
-assert.ok(!fs.existsSync(path.join(cache, man.treeId.slice(0, 16), `tariff-${names[1]}.json`)));
+assert.ok(!fs.existsSync(path.join(cache, man.tariffs[names[1]].sha256.slice(0, 16), `tariff-${names[1]}.json`)));
 zt.close();
 
 // 実行ファイルが無い（OS・CPU に合うものが入っていない）: WebAssembly で動かす

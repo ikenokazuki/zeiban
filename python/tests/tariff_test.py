@@ -52,7 +52,10 @@ with tempfile.TemporaryDirectory() as tmp:
         r = z.classify({**ITEM, 'tariff': names[0]})
         assert r['tariff'] == names[0] and len(r['hsCode']['code']) == 10, r
         m = z.classify({**ITEM, 'tariff': names})
-        assert sorted(m['tariffs']) == names and all(t['sixDigit'] == m['sixDigit'] for t in m['tariffs'].values()), sorted(m)
+        assert sorted(m['tariffs']) == names and all((t['sixDigit'], t['sixDigitConfidence']) == (m['sixDigit'], m['sixDigitConfidence']) for t in m['tariffs'].values()), sorted(m)   # 6 桁と確度は、どの国でも同じ
+        shirt = lambda **kv: z.classify({'name': ITEM['name'], 'tariff': names, **kv})['tariffs']
+        s0, s1 = shirt(), shirt(attrs={'material': 'textile_cotton'})                 # 属性の答えで候補が絞られたら、6 桁の確度も出し直す
+        assert all(s0[n]['sixDigitConfidence'] != s1[n]['sixDigitConfidence'] for n in names), names
         assert 'questions' in m and isinstance(m['questions'], list), m
         m2 = z.classify({'name': 'plastic container', 'tariff': names})
         assert len(m2['questions']) == 1, m2
@@ -77,6 +80,26 @@ with tempfile.TemporaryDirectory() as tmp:
             assert not isinstance(e, MissingTariff)
     with Zeiban(core) as z:                                     # 取った小包は、取得を有効にしなくても使う
         assert z.classify({**ITEM, 'tariff': names[0]}) == r
+    # 違う版のために取った小包は使わない（目録に留めた sha256 が違う）。重みの違うコアの小包は、手で置いても断る
+    other = tmp / 'other'
+    other.mkdir()
+    shutil.copy(SRC / 'zeiban.bin', other)
+    (other / 'zeiban.json').write_text(json.dumps({**man, 'tariffs': {n: {'release': rel, 'sha256': '0' * 64} for n in names}}), encoding='utf-8')
+    with Zeiban(other) as z:
+        try:
+            z.classify({**ITEM, 'tariff': names[0]})
+            raise SystemExit('a pack downloaded for another release was used')
+        except MissingTariff:
+            pass
+    pm = json.loads((SRC / f'tariff-{names[0]}.json').read_text(encoding='utf-8'))
+    shutil.copy(SRC / pm['file'], other)
+    (other / f'tariff-{names[0]}.json').write_text(json.dumps({**pm, 'coreSha256': '0' * 64}), encoding='utf-8')
+    with Zeiban(other) as z:
+        try:
+            z.classify({**ITEM, 'tariff': names[0]})
+            raise SystemExit('a pack made for other weights was used')
+        except ValueError as e:
+            assert not isinstance(e, MissingTariff) and '版が違う' in str(e), e
     shutil.rmtree(tmp / 'cache')
     (serve / rel / f'tariff-{names[1]}.bin').write_bytes(b'\0' * 64)    # 中身が食い違う
     try:

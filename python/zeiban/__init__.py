@@ -97,9 +97,18 @@ def _manifest(bundle):
         return json.load(f)
 
 
-def _pack_cache(man):
-    """The cache folder for this bundle's packs (one per core tree, so packs of another core are never picked up). None for a single-file bundle."""
-    return os.path.join(cache_dir(), man['treeId'][:16]) if man.get('treeId') else None
+def _pack_caches(man):
+    """{pack name: its cache folder}. Each folder is named after the sha256 pinned in the bundle's manifest, so a pack downloaded for another release is never picked up."""
+    return {n: os.path.join(cache_dir(), p['sha256'][:16]) for n, p in (man.get('tariffs') or {}).items()}
+
+
+def _search_path(bundle):
+    """ZEIBAN_TARIFFS for the binary: the installed packs, the downloaded ones, then the folders the caller set."""
+    try:
+        cached = _pack_caches(_manifest(bundle)).values()
+    except (OSError, ValueError, KeyError):
+        cached = ()                                         # the binary reports a bad folder itself
+    return os.pathsep.join(d for d in [*tariff_dirs(), *cached, os.environ.get('ZEIBAN_TARIFFS', '')] if d)
 
 
 def download_tariff(name, bundle=None):
@@ -109,8 +118,7 @@ def download_tariff(name, bundle=None):
     from urllib.request import urlopen
     man = _manifest(os.fspath(bundle) if bundle is not None else bundle_dir())
     pin = (man.get('tariffs') or {}).get(name)
-    dest = _pack_cache(man)
-    if not pin or not dest:
+    if not pin:
         raise MissingTariff(f'no downloadable pack named {name!r} for this bundle (listed: {sorted(man.get("tariffs") or {})})', name)
 
     def get(ext, sha):
@@ -121,6 +129,7 @@ def download_tariff(name, bundle=None):
             raise RuntimeError(f'{url}: the sha256 does not match the bundle')
         return b
 
+    dest = _pack_caches(man)[name]
     pj = get('json', pin['sha256'])
     pb = get('bin', json.loads(pj)['sha256'])
     os.makedirs(dest, exist_ok=True)
@@ -140,12 +149,7 @@ class Zeiban:
         download: fetch a missing tariff pack when a request names it (default: off, or the ZEIBAN_DOWNLOAD environment variable)."""
         self._bundle = os.fspath(bundle) if bundle is not None else bundle_dir()
         self._download = download if download is not None else os.environ.get('ZEIBAN_DOWNLOAD', '').lower() in ('1', 'true', 'yes')
-        try:
-            cache = _pack_cache(_manifest(self._bundle))
-        except (OSError, ValueError, KeyError):
-            cache = None                                    # the binary reports a bad folder itself
-        dirs = tariff_dirs() + ([cache] if cache else []) + [os.environ.get('ZEIBAN_TARIFFS', '')]
-        env = {**os.environ, 'ZEIBAN_TARIFFS': os.pathsep.join(d for d in dirs if d)}
+        env = {**os.environ, 'ZEIBAN_TARIFFS': _search_path(self._bundle)}
         self._p = subprocess.Popen([find_bin(), self._bundle, str(int(k))], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
 
     def _send(self, req):
@@ -199,12 +203,7 @@ def _main():
     exe, args = find_bin(), sys.argv[1:]
     if not args or args[0].isdigit():
         args = [bundle_dir(), *args]
-    try:
-        cache = _pack_cache(_manifest(args[0]))
-    except (OSError, ValueError, KeyError):
-        cache = None
-    dirs = tariff_dirs() + ([cache] if cache else []) + [os.environ.get('ZEIBAN_TARIFFS', '')]
-    os.environ['ZEIBAN_TARIFFS'] = os.pathsep.join(d for d in dirs if d)
+    os.environ['ZEIBAN_TARIFFS'] = _search_path(args[0])
     if os.name == 'nt':
         sys.exit(subprocess.call([exe, *args]))
     os.execv(exe, [exe, *args])

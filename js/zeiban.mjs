@@ -95,7 +95,7 @@ export async function open(dir, wasm = new URL('./zeiban.wasm', import.meta.url)
 }
 
 // 小包を探す場所と取り方（実行ファイル・WebAssembly で共通）: 一式のフォルダ・ZEIBAN_TARIFFS（パスの並び）・取って置いた分（ZEIBAN_CACHE か ~/.cache/zeiban の、
-// コアの木ごとのフォルダ）・入れた npm の zeiban-tariff-<国>（この包みからと、今のフォルダから探す）
+// 目録に留めた sha256 ごとのフォルダ。違う版のために取った小包は使わない）・入れた npm の zeiban-tariff-<国>（この包みからと、今のフォルダから探す）
 async function packs(man, dir) {
   const fs = await import('node:fs');
   const path = await import('node:path');
@@ -103,7 +103,8 @@ async function packs(man, dir) {
   const { fileURLToPath } = await import('node:url');
   const here = path.dirname(fileURLToPath(import.meta.url));
   const nms = await nodeModules();
-  const cache = man.treeId ? path.join(process.env.ZEIBAN_CACHE || path.join(os.homedir(), '.cache', 'zeiban'), man.treeId.slice(0, 16)) : null;
+  const home = process.env.ZEIBAN_CACHE || path.join(os.homedir(), '.cache', 'zeiban');
+  const cached = Object.fromEntries(Object.entries(man.tariffs || {}).map(([n, p]) => [n, path.join(home, p.sha256.slice(0, 16))]));
   const ls = (d) => {
     try {
       return fs.readdirSync(d);
@@ -111,7 +112,7 @@ async function packs(man, dir) {
       return [];
     }
   };
-  const base = () => [dir ? String(dir) : here, ...(process.env.ZEIBAN_TARIFFS || '').split(path.delimiter).filter(Boolean), ...(cache ? [cache] : [])];
+  const base = () => [dir ? String(dir) : here, ...(process.env.ZEIBAN_TARIFFS || '').split(path.delimiter).filter(Boolean), ...Object.values(cached)];
   const npmAll = () => nms.flatMap((nm) => ls(nm).filter((f) => /^zeiban-(tariff-[a-z0-9]{1,16}|vision)$/.test(f)).map((f) => path.join(nm, f)));
   const P = {
     fs,
@@ -124,7 +125,8 @@ async function packs(man, dir) {
     dirs: () => (man.treeId ? [...new Set([...base(), ...npmAll()])] : []),
     async fetch(name) {
       const pin = man.tariffs?.[name];
-      if (!pin || !cache) throw Object.assign(new Error(`zeiban: 国 ${name} の小包は取れない（この一式の目録に無い）`), { missingTariff: name });
+      const cache = cached[name];
+      if (!pin) throw Object.assign(new Error(`zeiban: 国 ${name} の小包は取れない（この一式の目録に無い）`), { missingTariff: name });
       const { createHash } = await import('node:crypto');
       const get = async (ext, sha) => {
         const url = PACK_URL.replace('{release}', pin.release).replace('{name}', name).replace('{ext}', ext);
