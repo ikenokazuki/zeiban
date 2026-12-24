@@ -1812,10 +1812,12 @@ impl Model {
 
     // 文字を読んだ結果に写真を足す。重みは文字だけの採点（prefix・skip・attrs で絞る前）から決めるので、質問に答えた呼び直しでも変わらない。
     // us は、この要求で使う米国の木。あれば 5 段とも、無ければ 2・4・6 桁の段だけに足す（ほかの国の 8・10 桁の段は、写真で学習していない）
+    // コアが 6 桁を決める一式（目録の decode）では、2・4・6 桁の段の重みは国によらず同じにする（写真を付けても、どの国でも同じ 6 桁になる）
     fn fuse(&self, mut r: Read, us: Option<&Tree>, qi: &[f32], f: &fuse::Fusion) -> (Read, Vec<f64>) {
         let n = self.n_nodes;
         let coarse = [&r.s[..n[0]], &r.s[n[0]..n[0] + n[1]], &r.s[n[0] + n[1]..]];
         let cos = |t: usize| fuse::cos(&r.q[t * D..][..D], &qi[t * D..][..D]);
+        let core = |t: usize| fuse::gate(&f.core[t], fuse::entropy(coarse[t]), cos(t), r.ids.len(), None);
         let gates: Vec<f64> = match us {
             Some(tr) => {
                 let s = self.fine(&r, tr, true);
@@ -1827,13 +1829,16 @@ impl Model {
                 });
                 (0..5)
                     .map(|t| {
+                        if t < 3 && self.hs6 {
+                            return core(t);
+                        }
                         let lv = if t < 3 { coarse[t] } else if t == 3 { &s[..tr.n_fine[0]] } else { &s[tr.n_fine[0]..] };
                         let (th, tau) = &f.us[t];
                         fuse::gate(th, fuse::entropy(lv), cos(t), r.ids.len(), Some((conf.map_or(0.5, |c| c[t]), *tau)))
                     })
                     .collect()
             }
-            None => (0..3).map(|t| fuse::gate(&f.core[t], fuse::entropy(coarse[t]), cos(t), r.ids.len(), None)).collect(),
+            None => (0..3).map(core).collect(),
         };
         let text = r.q.clone();
         for (t, &g) in gates.iter().enumerate() {
