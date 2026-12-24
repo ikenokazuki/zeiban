@@ -150,7 +150,6 @@ At 10 digits, `confidenceScore >= 0.9` is given to `20` of `622` US test items (
 - The EU 8 and 10 digits are trained only on the training side of UK rulings (within a 6-digit code, 8 digits match "always the last line" and 10 digits exceed it by `+1.5` points; they are still meant to be settled by questions); the EU evaluation uses UK rulings rather than EU rulings.
 - At 10 digits, `confidenceScore >= 0.9` reached `80.0%` (`16/20`) on US test items (`< 90%`) and the `0.7–0.9` band on e-commerce titles is `54.2%`.
 - A high 6-digit confidence is uneven across kinds of goods: at `sixDigitConfidence >= 0.9`, plastics/rubber, base metals and machinery/electrical goods are right only `0.41–0.78` of the time on post-training rulings (dev, out-of-fold), and title-only ruling text reaches `81.4%`. Check such goods with the alternates and the guided questions.
-- With English input, the US and the EU can give different 6 digits (the US pack decides them from the 10-digit scores, as in `v0.7.0`; `13.3%` of English development rows).
 - About 1 s or more per item without AVX2 (`portable` / single-thread WASM).
 - Packs exist for the US HTS and the EU CN/TARIC only (the core's 6 digits serve any country); basic US duty columns only; the model does not read tariff notes as text (use the optional `zeiban-ref.sqlite` companion to browse legal notes and precedents).
 

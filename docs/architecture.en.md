@@ -40,7 +40,9 @@ core (zeiban.bin, zeiban.json; 65.9 MB) ── shared by every tariff
 
 Besides the section table, the manifest (`zeiban.json`) has:
 
-- `treeId`: a fingerprint of the core's tree (sha256 of the 6-digit node codes and each document's path). A pack is loaded only when its `coreTreeId` equals this, so a pack built for another core is refused at load time.
+- `treeId`: a fingerprint of the core's tree (sha256 of the 6-digit node codes and each document's path). A pack is loaded only when its `coreTreeId` equals this.
+- Weights: a pack's `coreSha256` is the sha256 of the `zeiban.bin` it was built for (for a packed core, of the file before packing, `rawSha256`). A core with the same tree but other weights is refused. Packs up to `v0.11.0` do not have this field and are refused by a core that carries the `decode` mark.
+- A request that needs a pack that does not match gets an error.
 - `decode` (`"hs6"`): the mark that the core decides the 6 digits. With it, every tariff's 6 digits come from the 2-, 4- and 6-digit levels alone (see [How the 6 digits are decided](#how-the-6-digits-are-decided)).
 - `calib6`: the 6-digit calibration (see [Confidence](#confidence)).
 - `lamLong` (`{"terms": 20, "mul": 1.5}`): the multiplier on the lexical-match weight for longer texts (step 4 of "From text to answer" below).
@@ -69,7 +71,7 @@ The released `zeiban.bin` is `65.9 MB` instead of `75.0 MB`, with the same answe
 | Leaves (10-digit codes) and each leaf's 5-level path (the 2/4/6-digit entries are core node numbers) | `leaves`, `leaf_path` |
 | Duty rates and units of quantity (where the schedule has them) | `duty`, `leaf_duty`, `units`, `leaf_units` |
 | Attribute table (for attribute questions) | `leaf_attr`, manifest `attrSchema` |
-| Calibration (the 8- and 10-digit levels, and every level after a question has been answered) | manifest `calib`, `calib2`, `calibPrefix` |
+| Calibration (the 8- and 10-digit levels, and every level of a call with `prefix`) | manifest `calib`, `calib2`, `calibPrefix` |
 | Question form (EU only) | manifest `decode`: `"hs6"` (asks the 8 digits first once the 6 digits are settled; in a bundle whose core has no mark, it also means that the core decides the 6 digits) |
 | Trained biases and metadata for 8 and 10 digits (EU only) | section `node.bias`, manifest `q146` (`nodeBias` on earlier untrained packs) |
 | Mapping from index documents to this tariff's leaves (EU only) | `doc_leaf` (all `0xFFFF` from `v0.8.2` to disable 8/10-digit BMX) |
@@ -121,14 +123,14 @@ The weights come from the scores before `prefix`, `skip` and `attrs` are applied
 
 - **6 digits (first response)**: the core calibration (`calib6`) gives the same value for every tariff. From the top 6-digit candidates, a logistic regression per level (2, 4, 6 digits) gives the probability that the first answer is right up to that level. Its features are the share of probability held by candidates in the same node as the first answer, among the top 5 and the top 50, plus the first answer's score.
 - **8 and 10 digits (first response)**: the pack's calibration (`calib2`), capped at the 6-digit confidence.
-- **Calls after a question has been answered**: the pack's calibration (`calibPrefix`).
-- On a follow-up call with `prefix`, the levels already answered have confidence 1.
+- **Calls that answer an attribute (`attrs`), or `skip` codes of 8 or more digits**: the same calibration as the first response, applied to the candidates that remain.
+- **Calls that settle digits (`prefix`)**: the pack's calibration (`calibPrefix`). The levels already answered have confidence 1.
 
 ### Questions
 
 With `"questionMode": "guided"` (the default), up to three steps ask about the level in doubt: an attribute (such as material), then the 6 digits (up to 5 options, with `diffLabel` and `noneOfThese`), then the 8 and 10 digits once the 6 digits are settled.
 
-- Single-tariff 6-digit questions (`kind: "heading6"`) rank options by summed 6-digit probability mass descending (ties broken by 6-digit code ascending), keeping the top-1 6-digit code in the first slot (`sum6`).
+- Single-tariff 6-digit questions (`kind: "heading6"`) rank options by summed 6-digit probability mass descending (ties broken by 6-digit code ascending), and the current answer is always one of the options, though not always the first (`sum6`).
 - When several tariffs are named (`"tariff": ["us", "eu"]`, `"questionMode": "guided"`, `prefix` shorter than 6 digits), the top-level `questions` list skips country-specific attribute questions and returns one unified 6-digit question merged by `max_p` across each country's 6-digit probability sums (ties by sum descending, then 6-digit code ascending). Every requested country's top-1 6-digit code is kept inside the 5 options; `probabilityMass` is `max_p / sum(max_p)`, `ask` is the logical OR across countries, `confidence` is the minimum across countries, and labels come from the core (`label6`, `labelJa`, `diffLabelJa`) with no single-country `code` or `dutyRate`. It expects the caller to use `noneOfThese` (without it, US 10-digit accuracy drops). When `prefix` has 6 or more digits, `tariff` has only one entry (e.g. `["us"]`), or `"questionMode": "prefix"`, top-level `questions` is `[]`, and after the 6 digits are settled follow `tariffs.<name>.questions`.
 - The US pack (and earlier one-file bundles) asks the 10 digits directly once the 6 digits are settled, as in v0.7.0.
 - The EU pack (a tree whose manifest has `decode: hs6`) asks **the 8 digits first** when the subheading has more than 5 leaves and at least two 8-digit nodes, then the 10 digits. The candidates are all leaves under the settled leading digits, with "none of these" when they do not fit. This form was tried for the US too, but within 3 questions it lowered 10-digit accuracy (0.720 → 0.681 on development items).
@@ -138,15 +140,18 @@ With `"questionMode": "guided"` (the default), up to three steps ask about the l
 ### Response shape
 
 - One tariff named (or only one pack installed): the v0.7.0 fields plus `tariff`, the tariff's name.
-- Several tariffs named (`"tariff": ["us", "eu"]`): `tariffs` holds one answer per tariff, the top-level `sixDigit` and `sixDigitConfidence` are the core's answer, and the top-level `questions` holds the unified 6-digit question before `prefix` reaches 6 digits (`[]` once settled). `tariffs.<name>.questions` stays unchanged. The `sixDigit` and `sixDigitConfidence` inside each tariff's answer are the same as these.
+- Several tariffs named (`"tariff": ["us", "eu"]`): `tariffs` holds one answer per tariff, the top-level `sixDigit` and `sixDigitConfidence` are the core's answer, and the top-level `questions` holds the unified 6-digit question before `prefix` reaches 6 digits (`[]` once settled). `tariffs.<name>.questions` stays unchanged. In the first response, the `sixDigit` and `sixDigitConfidence` inside each tariff's answer are the same as these.
 - No `tariff` in the request: the one installed pack if there is exactly one, 6 digits if there is none, and an error asking to pick one if there are several.
 
 ## How the 6 digits are decided
 
-**The same item gets the same 6 digits and the same confidence for every tariff, and also with no pack.** The first 6 digits are the internationally shared part of the code, so there is no reason to answer differently per country. Adding a country only means adding nodes below the 6 digits.
+**The first response gives the same item the same 6 digits and the same confidence for every tariff, and also with no pack.** The first 6 digits are the internationally shared part of the code, so there is no reason to answer differently per country. Adding a country only means adding nodes below the 6 digits.
 
 - **Rule**: only the 2-, 4- and 6-digit levels decide; the 8- and 10-digit levels are not used. Those nodes differ per country, and so does the number of items available to train them, so mixing them in would make the 6 digits depend on the country.
-- **One exception**: when a tariff does not have the core's 6 digits. Then the answer is the highest-scoring 6-digit code that the tariff does have. (The current US and EU schedules both hold every 6-digit code of the core, so this does not happen today.)
+- **Two exceptions**:
+  - A tariff does not have the core's 6 digits. Then the answer is the highest-scoring 6-digit code that the tariff does have, and the confidence comes from the candidates that the tariff holds. (The current US and EU schedules both hold every 6-digit code of the core, so this does not happen today.)
+  - A call that answers an attribute question (`attrs`). The attribute tables belong to each country's 10-digit lines, so the same answer can lower different 6-digit codes per country.
+- On a call that settles digits (`prefix`), the 6 digits are the same but the confidence comes from each pack's calibration, so it differs per country.
 - **Up to `v0.11.0`**, English input to the US pack was the one case that used the sum over 10-digit leaves for the 6 digits too, because deciding with the core alone gave fewer items a confidence of 0.9 or more (as measured for `v0.8.0`). As a result, the US and EU 6 digits differed on `13.3%` of the English development rows. With a core that has no `decode` mark (earlier versions), today's executable still answers the earlier way.
 
 ## The EU 8- and 10-digit levels
