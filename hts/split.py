@@ -33,7 +33,7 @@ from rev_update import write_sections  # noqa: E402
 NONE = 0xFFFF
 
 FINE_ONLY = {'leaf_path', 'leaves', 'duty', 'leaf_duty', 'units', 'leaf_units', 'leaf_attr', 'doc_leaf'}
-TREE_KEYS = ('htsRelease', 'decode', 'attrSchema', 'calib', 'calibPrefix', 'calib2', 'nodeBias', 'q146')
+TREE_KEYS = ('htsRelease', 'decode', 'attrSchema', 'calib', 'calibPrefix', 'calib2', 'nodeBias', 'q146', 'words')
 
 
 def load(d: Path) -> tuple[dict, dict]:
@@ -120,6 +120,41 @@ def other_bias(pack: dict, n_fine: list[int], b8: float, b10: float) -> np.ndarr
     return b
 
 
+def renamed(diff: dict) -> dict:
+    """改訂の差分（rev_diff.diff）から、番号だけ替わった葉の 新しい番号 → もとの番号"""
+    return {to[0]: c for c, to in diff['remap'].items() if to[2] == '番号だけ替わった'}
+
+
+def carry_words(prev: dict, pack: dict, n_fine: list[int], rename: dict | None = None) -> dict:
+    """語の部品の 8・10 桁の節（hts/words.py の w.*）を、前の版の小包 prev から番号で引き継いだ区画。rename は、番号だけ替わった葉（renamed）。
+    前に無い番号の節は、前の小包の仲間（同じ 8 桁、無ければ同じ 6 桁の下の、同じ段の節）の平均。仲間も無ければ 0。"""
+    old, kin, at = {}, collections.defaultdict(list), 0
+    for u, d in enumerate((8, 10)):
+        code = {int(p[3 + u]): bytes(c[:d]).decode('ascii') for c, p in zip(prev['leaves'], prev['leaf_path'])}
+        for j, c in sorted(code.items()):
+            old[c] = at + j
+            for k in (8, 6):
+                kin[d, c[:k]].append(at + j)
+        at += len(code)
+    q, s, b = prev['w.node4'], prev['w.node.s'], prev['w.node.b']
+    v = np.concatenate([RU.unpack_node4(q) * s[:, None], b[:, None]], 1)
+    nq, ns, nb, at = np.full((sum(n_fine), q.shape[1]), 0x88, np.uint8), np.zeros(sum(n_fine), np.float32), np.zeros(sum(n_fine), np.float32), 0
+    for u, d in enumerate((8, 10)):
+        for c, p in zip(pack['leaves'], pack['leaf_path']):
+            c, i = bytes(c[:d]).decode('ascii'), at + int(p[3 + u])
+            o = old.get((rename or {}).get(c, c))
+            near = kin.get((d, c[:8])) or kin.get((d, c[:6]))
+            if o is not None:
+                nq[i], ns[i], nb[i] = q[o], s[o], b[o]
+            elif near:
+                m = v[near].mean(0)
+                ns[i], nb[i] = max(abs(m[:-1]).max() / 7, 1e-12), m[-1]
+                x = (np.round(m[:-1] / ns[i]) + 8).astype(np.uint8)
+                nq[i] = x[0::2] | x[1::2] << 4
+        at += n_fine[u]
+    return {'w.node4': nq, 'w.node.s': ns, 'w.node.b': nb}
+
+
 def pack_other(tree_dir: Path, core_dir: Path, us_dir: Path, us_tree: Path, new_tree: Path, tariff: str, like: Path | None = None, same_codes: bool = False) -> dict:
     """別の国の 1 つの一式から、コアに合わせた小包を作る。葉の道筋の 0〜2 列はコアの節の番号に付け替える（2・4・6 桁のコードで引く）。
     doc_leaf: コアの BMX の文書（コアのもとの一式の葉）ごとに、頭 6 桁が同じこの国の葉のうち、公式の文の語がいちばん重なる 1 つ（rev_update の b2 と同じ）。
@@ -144,8 +179,8 @@ def pack_other(tree_dir: Path, core_dir: Path, us_dir: Path, us_tree: Path, new_
     old_leaves = [bytes(r).decode('ascii') for r in usec['leaves']]
     new_leaves = [bytes(r).decode('ascii') for r in leaves]
     titles = dict(zip(sorted({c[:2] for c in old_leaves}), usec['label'].tobytes().decode('utf-8').split('\n')))
-    ulv = RU.build_canonical_levels(*RU.load_usitc_records(us_tree), titles)
-    nlv = RU.build_canonical_levels(*RU.load_usitc_records(new_tree), titles)
+    ut, nt = RU.load_usitc_records(us_tree), RU.load_usitc_records(new_tree)
+    ulv, nlv = RU.build_canonical_levels(*ut, titles), RU.build_canonical_levels(*nt, titles)
     assert ulv['leaves'] == old_leaves and nlv['leaves'] == new_leaves, '木と一式の葉が合わない'
     terms = RU.bmx_terms(us_dir, uman, usec['tok.term'], len(usec['bmx.ptr']) - 1)
     pairs = RU.b2_pairs(old_leaves, dict(zip(ulv['leaves'], ulv['leaf_texts_bmx'])), new_leaves, nlv['leaf_texts_bmx'], terms)
@@ -161,7 +196,9 @@ def pack_other(tree_dir: Path, core_dir: Path, us_dir: Path, us_tree: Path, new_
         pack['doc_leaf'] = doc_leaf
     if like:
         prev = json.loads(Path(like).read_text(encoding='utf-8'))
-        man = {**{k: v for k, v in man.items() if k != 'decode'}, **{k: prev[k] for k in ('decode', 'nodeBias', 'calib', 'calibPrefix', 'calib2') if k in prev}}
+        man = {**{k: v for k, v in man.items() if k != 'decode'}, **{k: prev[k] for k in ('decode', 'nodeBias', 'calib', 'calibPrefix', 'calib2', 'words') if k in prev}}
+        if 'words' in prev:
+            pack.update(carry_words(RU.read_all(prev, (Path(like).parent / prev['file']).read_bytes()), pack, nn[3:], renamed(RD.diff(ut[0], nt[0])) if same_codes else None))
         if prev.get('nodeBias'):
             pack.pop('node.bias', None)
             b = other_bias(pack, nn[3:], prev['nodeBias']['other8'], prev['nodeBias']['other10'])
@@ -202,7 +239,7 @@ def split(src: Path, out: Path, tariff: str = 'us') -> dict:
 
 def join(core_dir: Path, tariff: str, out: Path) -> dict:
     """コアと、コアを作ったときの国の小包（doc_leaf なし = 文書が葉）から、前の 1 つの一式を組み直す（改訂で小包を作り直すときの、rev_update.py update のもと）。
-    split の逆。コアの calib6・treeId・tariffs は落とす（1 つの一式の目録に無い欄）。コアの decode も落とす（1 つの一式の decode は、木の印）。"""
+    split の逆。コアの calib6・treeId・tariffs と、語の部品（words・w.*）は落とす（1 つの一式に無い）。コアの decode も落とす（1 つの一式の decode は、木の印）。"""
     cman = json.loads((core_dir / 'zeiban.json').read_text(encoding='utf-8'))
     pman = json.loads((core_dir / f'tariff-{tariff}.json').read_text(encoding='utf-8'))
     craw, praw = (core_dir / cman['file']).read_bytes(), (core_dir / pman['file']).read_bytes()
@@ -214,7 +251,7 @@ def join(core_dir: Path, tariff: str, out: Path) -> dict:
     assert len(core['doc_path']) == nn[4] and (core['doc_path'] == pack['leaf_path'][:, :3]).all(), 'コアの文書と小包の葉の道筋が合わない'
     sec = {}
     for k, a in core.items():
-        if k in ('doc_path', 'code6'):
+        if k in ('doc_path', 'code6') or k.startswith('w.'):
             continue
         if k in ('node4', 'node4.n', 'node', 'node.s'):
             a = np.concatenate([a, pack[k]])
@@ -229,7 +266,7 @@ def join(core_dir: Path, tariff: str, out: Path) -> dict:
             b[base:] = pack['node.bias']
         sec['node.bias'] = b
     for k, a in pack.items():
-        if k not in sec and k not in ('node4', 'node4.n', 'node', 'node.s', 'label', 'node.bias'):
+        if k not in sec and k not in ('node4', 'node4.n', 'node', 'node.s', 'label', 'node.bias') and not k.startswith('w.'):
             sec[k] = a
     if out.exists():
         shutil.rmtree(out)
@@ -241,8 +278,8 @@ def join(core_dir: Path, tariff: str, out: Path) -> dict:
             except OSError:
                 shutil.copy2(f, out / f.name)
     ms, mb, mh = write_sections(out / 'zeiban.bin', sec)
-    man = {k: v for k, v in cman.items() if k not in ('sections', 'bytes', 'sha256', 'treeId', 'calib6', 'decode', 'tariffs', 'n_nodes', 'file', 'format', 'rawSha256', 'rawBytes')}
-    man.update({k: pman[k] for k in TREE_KEYS if k in pman})
+    man = {k: v for k, v in cman.items() if k not in ('sections', 'bytes', 'sha256', 'treeId', 'calib6', 'decode', 'tariffs', 'n_nodes', 'file', 'format', 'rawSha256', 'rawBytes', 'words')}
+    man.update({k: pman[k] for k in TREE_KEYS if k in pman and k != 'words'})
     man.update({'file': 'zeiban.bin', 'bytes': mb, 'sha256': mh, 'n_nodes': nn, 'sections': ms})
     (out / 'zeiban.json').write_text(json.dumps(man, ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
     return {'bytes': mb, 'n_nodes': nn, 'htsRelease': man.get('htsRelease')}
@@ -349,7 +386,7 @@ def rebuild_trained_pack(
     assert len(old_c8_idx) == old_n8
     old_c10_idx = {c: int(old_lp[i, 4]) for i, c in enumerate(old_leaves)}
     assert len(old_c10_idx) == old_n10
-    rename_rev = {info[0]: old_c for old_c, info in diff_obj['remap'].items() if info[2] == '番号だけ替わった'}
+    rename_rev = renamed(diff_obj)
 
     old_q = RU.unpack_node4(old_pack['node4'])
     old_u = old_q.astype(np.float64) / np.maximum(np.linalg.norm(old_q.astype(np.float64), axis=1, keepdims=True), 1e-12)
@@ -488,6 +525,8 @@ def rebuild_trained_pack(
     }
     if new_bias is not None and new_bias.any():
         pack['node.bias'] = new_bias
+    if 'words' in pman:
+        pack.update(carry_words(old_pack, pack, [new_n8, new_n10], rename_rev))
 
     if out.exists():
         shutil.rmtree(out)
@@ -690,6 +729,9 @@ def demo() -> None:
             'leaf_attr': RU.build_leaf_attr(lv_old),
             'doc_leaf': np.full(len(core_doc_path), NONE, np.uint16),
             'node.bias': b_old,
+            'w.node4': rng.integers(1, 16, (n8 + n10, 64)).astype(np.uint8) * 17,
+            'w.node.s': rng.uniform(0.01, 0.05, n8 + n10).astype(np.float32),
+            'w.node.b': rng.normal(0, 1, n8 + n10).astype(np.float32),
         }
         pman_old = {
             'htsRelease': 'XI-20261216',
@@ -697,6 +739,7 @@ def demo() -> None:
             'nodeBias': {'other8': 6.0, 'other10': 3.5},
             'q146': {'model': 'demo', 'alpha8': a8, 'alpha10': a10, 'docLeafDisabled': True},
             'n_nodes': lv_old['n_nodes'],
+            'words': {'w': 0.5},
         }
         core = json.loads((base / 'zeiban.json').read_text(encoding='utf-8'))
         write_pack(base, 'eu', pman_old, pack_old, core)
@@ -756,6 +799,13 @@ def demo() -> None:
         assert abs(float(s2['node.bias'][nn2[0] + 5]) - 0.0) < 1e-5    # 8d 配下が単一葉なので Other10 対象外
         # 0101210010 (leaf idx 0) は残差 -0.25 を保持
         assert np.array_equal(s2['node4'][nn2[0]], n4_old[n8]) and abs(float(s2['node.bias'][nn2[0]]) - (-0.25)) < 1e-5
+        # 語の部品の節: 存続・改番はそのまま。新設は、同じ 8 桁（無ければ同じ 6 桁）の仲間の平均
+        old_w = [pack_old[k] for k in ('w.node4', 'w.node.s', 'w.node.b')]
+        new_w = [s2[k] for k in ('w.node4', 'w.node.s', 'w.node.b')]
+        assert m2['words'] == pman_old['words'] and all(np.array_equal(a[[0, nn2[0], nn2[0] + 6]], b[[0, n8, n8 + 4]]) for a, b in zip(new_w, old_w))
+        assert abs(new_w[2][nn2[0] + 1] - old_w[2][[n8, n8 + 1]].mean()) < 1e-6 and abs(new_w[2][3] - old_w[2][:3].mean()) < 1e-6
+        vec = lambda w: ((w[0] & 15).astype(float) - 8) * w[1][:, None]
+        assert abs(vec(new_w)[3] - vec(old_w)[:3].mean(0)).max() <= new_w[1][3] / 2 + 1e-6
     print('demo ok')
 
 

@@ -47,9 +47,29 @@ Earlier bundles (`v0.1.0`–`v0.10.0`) remain in the releases. The `v0.11.0` bin
 - **The check on revised packs** (`hts/rev_verify.py pack`) now requires, for the US as well, that the 6-digit answers and confidence match the previous pack exactly.
 - The questions keep their form (the 10 digits directly for the US, the 8 digits first for the EU).
 
+**New: word tables that score codes from the words in the text.** Separate from the 24-layer reader, they hold single words, word pairs, the first and last letters of longer words, and two- and three-character pieces of Japanese; their scores are added to the reader's. Share of correct first answers with no questions asked (development sets; `v0.11.0` against this version, which also includes the shared 6 digits described below; the reader's weights are the same):
+
+| Text | Items | Digits | `v0.11.0` | This version |
+|---|---|---|---|---|
+| Recent US rulings | 1,447 | 6 | 0.609 | **0.676** |
+| | | US 10 | 0.485 | **0.545** |
+| Japanese customs answers (in Japanese) | 2,574 | 6 | 0.796 | **0.804** |
+| Official descriptions in the US schedule | 1,378 | 6 | 0.459 | **0.540** |
+| UK and EU rulings (in English) | 421 | 6 | 0.660 | **0.736** |
+| | | EU 8 | 0.475 | **0.634** |
+| | 364 | EU 10 | 0.473 | **0.637** |
+
+- Besides the reader's training data, the word tables are trained on the US rulings up to September 2025 (without those used for evaluation and those revoked) and on the EU rulings (EBTI) written in English ([sources](README.en.md#data)).
+- **The 8 and 10 digits improved as well, through nodes in the tariff packs.** When the 6 digits are right, the first EU 8-digit answer is right for 0.880 of the 283 held-out UK rulings (`v0.11.0`: 0.735). Some held-out rulings closely resemble training rulings (the same company's product in another color or model). On the 257 items without such a neighbor (EU rulings included), the share went from 0.774 to 0.840.
+- **Languages other than English and Japanese remain out of scope.** On EU rulings in other languages (German, French and others; 3,288 items), the 6 digits went from 0.283 to 0.298.
+- **The confidence was refitted.** The share of answers at 0.9 or above went from 0.278 to 0.345, and 0.962 of those are right.
+- The word tables train on a CPU, and adding a country only adds 8- and 10-digit nodes to its pack ([how it works](docs/architecture.en.md#word-tables)).
+
+**A smaller bundle with the same answers.** The core and the packs share one lossless form (`format: 3` in the manifest). Even with the word tables, the core went from `65.9` to `63.2 MB`, the US pack from `6.3` to `4.2 MB` and the EU pack from `5.8` to `3.1 MB`. The first answer comes about 0.1 s later and resident memory grows by about 23 MB. Executables up to `v0.11.0` cannot read this form: they stop at load and give no answer. Today's executable still reads the earlier forms ([how it works](docs/architecture.en.md#compression-format-3-in-the-manifest-since-the-release-after-v0110)).
+
 ## v0.11.0
 
-2026-12-23. **A smaller core with the same answers.** The index, the token embeddings and the names are compressed without loss: `zeiban.bin` went from `74,985,864` to `65,895,496` bytes (the pip and npm download from about `59` to `56 MB`). Only the terms in use are unpacked, during the computation. Weights and confidence coefficients are unchanged ([how it works](docs/architecture.en.md#compression-of-the-core-format-2-in-the-manifest-since-v0110)).
+2026-12-23. **A smaller core with the same answers.** The index, the token embeddings and the names are compressed without loss: `zeiban.bin` went from `74,985,864` to `65,895,496` bytes (the pip and npm download from about `59` to `56 MB`). Only the terms in use are unpacked, during the computation. Weights and confidence coefficients are unchanged ([how it works](docs/architecture.en.md#compression-format-3-in-the-manifest-since-the-release-after-v0110)).
 
 - **Answers**: with the same packs, 4,847 text-only requests (US, EU, 6 digits only, Japanese, and follow-up calls) and 650 requests with a photo gave the same answers as `v0.10.0`, character for character.
 - **Speed and memory** (same machine, three alternating rounds against `v0.10.0`; 64 items, AVX2, two threads): median per item `135.4 → 137.0 ms` (median per-item ratio `+1.5%`), loading `14.1 → 20.3 ms`, peak resident memory `108.2 → 104.5 MB` (40 items).

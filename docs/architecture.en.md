@@ -10,14 +10,14 @@ This document describes the "core plus tariff packs" layout used from v0.8.0. Th
 product text
    │
    ▼
-core (zeiban.bin, zeiban.json; 65.9 MB) ── shared by every tariff
+core (zeiban.bin, zeiban.json; 63.2 MB) ── shared by every tariff
    reader (24 layers), tokenizers, lexical index (BMX),
    vectors and names (English, Japanese) of the 2-, 4- and 6-digit nodes,
    6-digit calibration (calib6)
    │
    ├─ no pack ─────────────→ answer up to 6 digits (HS subheading)
-   ├─ tariff-us (6.3 MB) ──→ 10-digit US HTS code
-   └─ tariff-eu (5.8 MB) ──→ 8-digit EU CN and 10-digit TARIC code
+   ├─ tariff-us (4.2 MB) ──→ 10-digit US HTS code
+   └─ tariff-eu (3.1 MB) ──→ 8-digit EU CN and 10-digit TARIC code
 ```
 
 - The first 6 digits of a tariff schedule are the international HS, so the core holds them once. The 8- and 10-digit levels differ by country and live in one pack per tariff.
@@ -29,14 +29,15 @@ core (zeiban.bin, zeiban.json; 65.9 MB) ── shared by every tariff
 
 ### Core (`zeiban.bin`, `zeiban.json`)
 
-| Content | Sections | Approx. size |
+| Content | Sections | Approx. size (compressed) |
 |---|---|---|
-| Reader (24 layers, mixed 2/4-bit; token embeddings; query projections) | `g.*` | 54 MB |
-| Tokenizers (the reader's BPE, the lexical pieces, NFKC tables) | `g.tok.*`, `tok.*`, `nfkc.*` | 4 MB |
-| Vectors of the 2-, 4- and 6-digit nodes (4-bit; 96, 1,228 and 5,612 nodes) | `node4`, `node4.n` | 0.9 MB |
+| Reader (24 layers, mixed 2/4-bit; token embeddings; query projections) | `g.*` | 53 MB |
+| Tokenizers (the reader's BPE, the lexical pieces, NFKC tables) | `g.tok.*`, `tok.*`, `nfkc.*` | 1.6 MB |
+| Vectors of the 2-, 4- and 6-digit nodes (4-bit; 96, 1,228 and 5,612 nodes) | `node4`, `node4.n` | 0.4 MB |
+| [Word tables](#word-tables) (score the 2-, 4- and 6-digit nodes from the words in the text) | `w.*` | 3.6 MB |
 | Names of the 2-, 4- and 6-digit nodes (English, Japanese) | `label`, `label_ja` | 0.2 MB |
-| Lexical index (BMX; its documents are the 19,926 leaves of the US tree the model was trained on) | `bmx.*` | 7 MB |
-| 2/4/6-digit path of each document; 6-digit codes | `doc_path`, `code6` | 0.2 MB |
+| Lexical index (BMX; its documents are the 19,926 leaves of the US tree the model was trained on) | `bmx.*` | 4 MB |
+| 2/4/6-digit path of each document; 6-digit codes | `doc_path`, `code6` | 0.02 MB |
 
 Besides the section table, the manifest (`zeiban.json`) has:
 
@@ -46,21 +47,34 @@ Besides the section table, the manifest (`zeiban.json`) has:
 - `decode` (`"hs6"`): the mark that the core decides the 6 digits. With it, every tariff's 6 digits come from the 2-, 4- and 6-digit levels alone (see [How the 6 digits are decided](#how-the-6-digits-are-decided)).
 - `calib6`: the 6-digit calibration (see [Confidence](#confidence)).
 - `lamLong` (`{"terms": 20, "mul": 1.5}`): the multiplier on the lexical-match weight for longer texts (step 4 of "From text to answer" below).
+- `words`: the settings of the [word tables](#word-tables). A bundle without this field has no word tables.
 - `tariffs`: for each pack, the release and the sha256 of its manifest, checked when a pack is downloaded. Written at release time by `hts/split.py pin`.
 
-### Compression of the core (`format: 2` in the manifest, since `v0.11.0`)
+### Compression (`format: 3` in the manifest, since the release after `v0.11.0`)
 
-The released `zeiban.bin` is `65.9 MB` instead of `75.0 MB`, with the same answers. Three parts are compressed; everything else (the reader's layers and so on) is stored as is and memory-mapped.
+The released files are compressed without changing any answer (not counting the word tables: core `75.0` → `59.7 MB`, US pack `6.3` → `2.6 MB`, EU pack `5.8` → `2.6 MB`). The reader's layers (43 MB) are stored as is and memory-mapped.
 
 | Content | Before → after | Form and use |
 |---|---|---|
-| Document numbers and counts of the index (`bmx.doc`, `bmx.tf`, `bmx.big` → `bmx.post`) | 11.44 → 5.91 MB | per term, the gaps between document numbers as variable-length integers. `bmx.ptr` holds byte positions. Only the terms of the query are read, front to back, while scoring |
+| Document numbers and counts of the index (`bmx.doc`, `bmx.tf`, `bmx.big` → `bmx.post`) | 11.44 → 3.66 MB | per term, the gaps between document numbers as variable-length integers, then zlib. `bmx.ptr` holds byte positions. Scoring reads only the terms of the query, front to back |
 | Token embeddings (`g.emb`) | 12.57 → 10.09 MB | one Huffman stream per token with one shared code table (`g.emb.len`, `g.emb.ptr`). Only the tokens in use are unpacked |
-| Names (`label`, `label_ja`) | 1.53 → 0.24 MB | zlib, unpacked once at load |
+| Every other section that shrinks (tokenizer tables, names, node vectors, leaf tables; core and packs) | 7.96 → 2.70 MB in the core | zlib. The section table carries `codec: "zlib"` and the original size `raw`. Sections with `shuffle` (bytes per number) store the bytes of equal significance together |
 
-- `hts/pack_core.py` builds it and checks after writing that it unpacks to the original `zeiban.bin` byte for byte. `unpack` restores the original form.
-- `sha256` and `bytes` in the manifest describe the released file; `rawSha256` and `rawBytes` the file before compression.
-- The native binary, WebAssembly, `py/zeiban.py` and the tools in `hts/` read both forms. Binaries up to `v0.10.0` cannot read a compressed core: they stop at load and give no answer.
+- The zlib sections are unpacked once, in parallel, at load. Compared with `v0.11.0`, the first answer comes about 0.1 s later and resident memory grows by about 15 MB (about 23 MB with the word tables; 125 MB at most). Later answers are as fast as before.
+- `hts/pack_core.py` builds this form and checks after writing that it unpacks to the original `.bin` files byte for byte. `unpack` restores the original form.
+- `sha256` and `bytes` in a manifest describe the released file; `rawSha256` and `rawBytes` the file before compression.
+- The native binary, WebAssembly, `py/zeiban.py` and the tools in `hts/` read the original form, the `v0.11.0` form (`format: 2`) and this form. Earlier binaries cannot read this form: they stop at load and give no answer.
+
+### Word tables
+
+Since the release after `v0.11.0`. Small tables that score the nodes directly from the words in the text (the `w.*` sections and `words` in the manifest). Their scores are added to the reader's.
+
+- **Terms**: the text is normalized (NFKC, lower case, accented letters to base letters: `é` → `e`, `ß` → `ss`). The terms are single words, pairs of adjacent words, the first five and last five letters of words with seven or more letters, and the two- and three-character pieces of Japanese runs. A term is looked up by the top 24 bits of its CRC-32; the terms themselves are not in the bundle.
+- **Text vector**: `h = 8 Σ w v ÷ √(Σ w²)`, where `v` is the term's 128-dimensional vector and `w` its rarity (idf, doubled for terms in the title). Terms missing from the tables count only in the denominator, so a text with many unknown words gets smaller scores.
+- **Node scores**: node vector · `h` + a constant. The 2-, 4- and 6-digit nodes are in the core, the 8- and 10-digit nodes in each tariff pack. `h` does not depend on the tariff, so adding a country only adds nodes to its pack.
+- **Weight**: `words.w` in the manifest, one for the core and one for each pack.
+- **Storage**: the 40,000 terms that matter most have a 2-bit vector of 128 dimensions (about 35 bytes each after compression). Each of the other 498,000 terms points to one node or prototype vector with a strength (about 3 bytes each).
+- `hts/words.py` writes the tables. A schedule revision carries the 8- and 10-digit nodes over by code; a new code gets the mean of its siblings under the same 8 digits, or else the same 6 digits (`carry_words` in `hts/split.py`).
 
 ### Tariff packs (`tariff-<name>.json`, `tariff-<name>.bin`)
 
@@ -68,6 +82,7 @@ The released `zeiban.bin` is `65.9 MB` instead of `75.0 MB`, with the same answe
 |---|---|
 | Vectors of the 8- and 10-digit nodes (4-bit) | `node4`, `node4.n` |
 | Names of the 8- and 10-digit nodes | `label` |
+| The 8- and 10-digit nodes of the [word tables](#word-tables) | `w.node4`, `w.node.s`, `w.node.b`, manifest `words` |
 | Leaves (10-digit codes) and each leaf's 5-level path (the 2/4/6-digit entries are core node numbers) | `leaves`, `leaf_path` |
 | Duty rates and units of quantity (where the schedule has them) | `duty`, `leaf_duty`, `units`, `leaf_units` |
 | Attribute table (for attribute questions) | `leaf_attr`, manifest `attrSchema` |
@@ -82,7 +97,7 @@ The released `zeiban.bin` is `65.9 MB` instead of `75.0 MB`, with the same answe
 | Source | USITC Harmonized Tariff Schedule | HMRC Trade Tariff API, Northern Ireland edition (the EU CN and TARIC as applied in Northern Ireland; Open Government Licence v3.0) |
 | Version (current bundle) | `2026HTSRev24` | `XI-20261221` (date fetched) |
 | 8-digit nodes, 10-digit leaves | 11,414; 19,926 | 9,791; 16,709 |
-| Size | 6.3 MB | 5.8 MB |
+| Size | 4.2 MB | 3.1 MB |
 | Questions once the 6 digits are settled | the 10 digits directly | the 8 digits first (`decode: hs6`) |
 | 8- and 10-digit node vectors | trained | trained on training split of UK rulings (see [The EU 8- and 10-digit levels](#the-eu-8--and-10-digit-levels)) |
 | Duty rates, units | yes | no (`dutyRate` fields are empty strings, `units` is an empty list) |
@@ -103,7 +118,7 @@ Needed only for photos. It holds the image side of `google/siglip2-base-patch16-
 1. **Build the text.** The input fields become `title: name | material: material | category: categories | description: description`.
 2. **Lexical match (core).** After NFKC and lower-casing, the text is split into terms and the BMX index returns the top 64 documents with scores. The documents are US leaves, so for the US they score leaves directly; for the EU, `doc_leaf` is designed to map them onto EU leaves, and from `v0.8.2` every entry is set to `0xFFFF` to disable 8/10-digit BMX while leaving the core's 2/4/6-digit BMX intact.
 3. **Semantic path (core).** The text is split into at most 256 BPE tokens, read by the 24-layer reader and turned into five query vectors, one per level (2, 4, 6, 8 and 10 digits).
-4. **Level scores.** `s_t = scale_t × cos(q_t, e_t) + λ_t × BMX_t`. The 2/4/6-digit nodes `e_t` come from the core, the 8/10-digit nodes from the pack (in the trained EU pack, `node4.n` carries the learned `alpha8`/`alpha10` multipliers). When a text has 20 or more distinct terms that are in the lexical index, `λ_t` is multiplied by 1.5 at all 5 levels (the manifest's `lamLong`; never for Japanese input): in long descriptions the lexical match is the more reliable part. For the EU, `node.bias` (learned structure priors for "Other" and last branches plus node residuals) is added to the 8- and 10-digit nodes.
+4. **Level scores.** `s_t = scale_t × cos(q_t, e_t) + λ_t × BMX_t`. The 2/4/6-digit nodes `e_t` come from the core, the 8/10-digit nodes from the pack (in the trained EU pack, `node4.n` carries the learned `alpha8`/`alpha10` multipliers). When a text has 20 or more distinct terms that are in the lexical index, `λ_t` is multiplied by 1.5 at all 5 levels (the manifest's `lamLong`; never for Japanese input): in long descriptions the lexical match is the more reliable part. Then the scores of the [word tables](#word-tables) are added with the weight in the manifest (`words.w`; the 2/4/6-digit nodes are in the core, the 8/10-digit nodes in the pack). For the EU, `node.bias` (learned structure priors for "Other" and last branches plus node residuals) is added to the 8- and 10-digit nodes.
 5. **Pick the answer.** Each level's scores go through a log softmax and are summed along the path in the tree.
    - **The core decides the 6 digits for every tariff**: the code whose 2-, 4- and 6-digit sum is highest. With no pack, this is the answer.
    - **The 8 and 10 digits are picked inside those 6 digits**: the 8/10-digit sums are normalized among the leaves of the same 6-digit code, and the best leaf within the chosen 6 digits is first. The US and the EU work the same way.
@@ -158,14 +173,15 @@ With `"questionMode": "guided"` (the default), up to three steps ask about the l
 
 The core (the 24-layer reader and the 2-, 4- and 6-digit nodes) stays frozen; from `v0.8.2`, only the EU pack's 8- and 10-digit levels are trained on the training split of UK rulings (`v0.8.0` used untrained means of US nodes under the same 6 digits, remapped `doc_leaf` BMX, and fixed `6.0`/`3.5` `nodeBias` weights).
 
-1. **Fetch the schedule** (`hts/eu_tree.py`): chapter by chapter from the Northern Ireland edition of the Trade Tariff API (chapters 1 to 97; there is no chapter 77). Only rows with product-line suffix 80 carry a code; declarable rows become 10-digit leaves, the others become 8-, 6- or 4-digit nodes with the trailing zeros dropped. The first 8 digits of the leaves can be checked against the EU Publications Office's CN list (`check-cn`). The EU TARIC website and EBTI are not used: their robots.txt disallows automated access.
+1. **Fetch the schedule** (`hts/eu_tree.py`): chapter by chapter from the Northern Ireland edition of the Trade Tariff API (chapters 1 to 97; there is no chapter 77). Only rows with product-line suffix 80 carry a code; declarable rows become 10-digit leaves, the others become 8-, 6- or 4-digit nodes with the trailing zeros dropped. The first 8 digits of the leaves can be checked against the EU Publications Office's CN list (`check-cn`). The EU TARIC website is not used: its robots.txt disallows automated access. EU rulings (EBTI) come from a mirror of the European Commission's open data; those written in English are used to train the [word tables](#word-tables).
 2. **The 2/4/6-digit levels are the core's.** If an EU leaf's first 6 digits are not in the core, the pack cannot be built (a stop for a different HS edition).
 3. **8- and 10-digit node vectors, biases, and disabled `doc_leaf` BMX**:
    - Node vectors (`node4`, `node4.n`): a shared linear projection over the core reader's embeddings of official EU row texts plus L2-regularized node residuals (`M2`), trained solely on the training split of UK rulings (`5,683` items), with per-level multipliers `alpha8` and `alpha10` baked into `node4.n` (recorded in manifest `q146`).
    - Lexical match (`doc_leaf`): cross-country remapping of US leaves onto EU leaves acted as noise at 8 and 10 digits, so `doc_leaf` is filled with `0xFFFF` to disable 8/10-digit BMX while leaving the core's 2/4/6-digit BMX untouched.
    - Learned biases (`node.bias`): trained structure priors ("Other" and last-branch indicators) combined with per-node residuals.
    - Questions about the 8 and 10 digits: **the first EU 8- and 10-digit answer remains meant to be confirmed with the questions.**
-4. **Calibration** (`calib2`) of the 8- and 10-digit levels was refitted on the training split of UK rulings.
+4. **8- and 10-digit nodes of the word tables** (`w.*`, since the release after `v0.11.0`): with the text vector frozen, only the 8- and 10-digit nodes are trained, on UK rulings and on the EU rulings (EBTI) written in English (softmax over the leaves of the correct 6 digits). When the 6 digits are right, the first answer is right for 0.88 (8 digits) and 0.84 (10 digits) of the held-out UK rulings. The weight was chosen on the training split of UK rulings.
+5. **Calibration** (`calib2`) of the 8- and 10-digit levels was refitted on the training split of UK rulings.
 
 ## Runtimes and packages
 
@@ -198,7 +214,7 @@ The core (the 24-layer reader and the 2-, 4- and 6-digit nodes) stays frozen; fr
 
 | | v0.7.x | from v0.8.0 |
 |---|---|---|
-| Files | one `zeiban.bin` (81.2 MB, US only) | core 65.9 MB + tariff packs (US 6.3 MB, EU 5.8 MB) |
+| Files | one `zeiban.bin` (81.2 MB, US only) | core 63.2 MB + tariff packs (US 4.2 MB, EU 3.1 MB) |
 | Tariffs | US | US and EU (chosen per request with `tariff`; a list gives both) |
 | US answers | — | up to `v0.11.0`, English first-turn answers (top-1, alternates, scores, confidence) are identical to v0.7.0 (`v0.9.0` updated Stage-2 `heading6` ordering to `sum6`); in later versions the core decides the 6 digits for every tariff |
 | Plain `pip install zeiban` | US 10 digits | 6 digits (`zeiban[us]` for US 10 digits) |
@@ -211,7 +227,8 @@ The core (the 24-layer reader and the 2-, 4- and 6-digit nodes) stays frozen; fr
 |---|---|
 | `rs/src/main.rs` | loading (core and packs, `treeId` check), scoring, 6-digit decoding, confidence, questions, responses, the WebAssembly interface |
 | `hts/split.py` | splits a single bundle into a core and a pack (`split`), joins them back (`join`), builds another tariff's pack (`pack`), rebuilds a pack for a revision (`rebuild`), writes the download sha256 (`pin`) |
-| `hts/pack_core.py` | compresses the core for release, and restores it (`unpack`) |
+| `hts/words.py` | puts trained word tables into the core and the packs |
+| `hts/pack_core.py` | compresses the core and the packs for release, and restores them (`unpack`) |
 | `hts/eu_tree.py` | fetches the EU schedule and builds its tree, the CN cross-check, the EU watch |
 | `hts/rev_update.py` | moves a bundle to a new tree without retraining (node vectors, index, names, duty rates) |
 | `hts/rev_verify.py` | checks rebuilt bundles and packs |

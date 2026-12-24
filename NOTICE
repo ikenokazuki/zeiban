@@ -97,6 +97,25 @@ assets, contain the following third-party material.
   10-digit node vectors, biases, and confidence coefficients (replacing the
   prior-only `v0.8.0` weights).
 
+- From the release after v0.11.0, the word tables (the `w.*` sections of zeiban.bin, tariff-us.bin
+  and tariff-eu.bin) are trained on the sources listed above and on two more
+  collections of public rulings:
+  - Binding Tariff Information (EBTI) decisions issued by the customs
+    authorities of the EU member states and published by the European
+    Commission as open data
+    (https://data.europa.eu/data/datasets/european-binding-tariff-information).
+    (c) European Union, 1995-2026. Reuse authorised under Commission Decision
+    2011/833/EU, provided the source is acknowledged. The decisions were
+    processed: tariff numbers, quotations of the nomenclature and the reasons
+    for the classification were removed from the descriptions, and only the
+    goods description, the keywords and the code of the decisions written in
+    English were used.
+  - Rulings of U.S. Customs and Border Protection from the CROSS collection
+    (works of the United States Government), obtained as one file from AMCROSS
+    (https://amcross.us/).
+  Neither collection is redistributed. The tables hold 24-bit numbers of
+  terms and numeric weights, not the terms or any text.
+
 From v0.8.0, the EU tariff pack (tariff-eu.json and tariff-eu.bin, distributed
 as release assets, on Hugging Face and in the zeiban-tariff-eu packages) and the archived EU
 tables under releases/eu/ contain data from the UK Trade Tariff for Northern

@@ -57,6 +57,7 @@ mod image_in;
 mod tok;
 #[cfg(not(target_arch = "wasm32"))]
 mod vision;
+mod words;
 
 use anyhow::{bail, Context, Result};
 use enc::D;
@@ -138,16 +139,24 @@ impl Bundle {
         Ok(std::str::from_utf8(self.get(name)).with_context(|| format!("{name} 区画が UTF-8 でない"))?.split('\n').collect())
     }
 
-    // 区画を型つきの並びとして読む（写さない）
+    // 区画を型つきの並びとして読む（写さない）。無ければ止まる
     pub fn get<T: Num>(&self, name: &str) -> &[T] {
+        self.section(name).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    pub fn section<T: Num>(&self, name: &str) -> Result<&[T]> {
         let s = &self.man["sections"][name];
-        assert!(s["dtype"] == T::DTYPE, "区画 {name} が無いか、型が違う");
+        if s["dtype"] != T::DTYPE {
+            bail!("区画 {name} が無いか、型が違う");
+        }
         let (at, n) = (s["offset"].as_u64().unwrap() as usize, s["size"].as_u64().unwrap() as usize);
         let raw = self.inflated.get(name).copied().unwrap_or_else(|| &self.map[at..at + n]);
         // SAFETY: 数の型はどのビットの並びも有効。前後に余りが出ない（境界がそろっている）ことは下で確かめる
         let (a, b, c) = unsafe { raw.align_to::<T>() };
-        assert!(a.is_empty() && c.is_empty(), "区画 {name} の境界");
-        b
+        if !a.is_empty() || !c.is_empty() {
+            bail!("区画 {name} の境界");
+        }
+        Ok(b)
     }
 }
 
@@ -621,6 +630,7 @@ struct Model {
     scale: &'static [f32],    // 5 段ぶん（8・10 桁の段の分は、木の点に使う）
     lam: &'static [f32],
     lam_long: Option<(usize, f32)>, // 語の多い文での λ の倍率（目録の lamLong = 語の数の下限と倍率）。無い一式では None
+    words: Option<words::Words>, // 語の部品（目録の words。無い一式では None）
     hs6: bool, // 目録の "decode": "hs6"。どの木でも、6 桁を 2・4・6 桁の段だけで決める
     doc_path: &'static [u16], // BMX の文書ごとの 2・4・6 桁の節の番号（doc_stride 個おきの頭の 3 つ）。前の 1 つの一式では、葉の道筋（文書 = 葉）
     doc_stride: usize,
@@ -722,6 +732,7 @@ struct Tree {
     node4: &'static [u8],   // 8・10 桁の節のベクトル（int4）
     node_s: &'static [f32], // 8・10 桁の節ごとの数
     node_bias: &'static [f32], // 8・10 桁の節の事前の重み。無ければ空
+    words: Option<words::Nodes>, // 語の部品の 8・10 桁の節（目録の words）。無い小包では None
     hs6: bool,              // 目録の "decode": "hs6"（6 桁を 2・4・6 桁の段だけで決め、質問は 8 桁を先に聞く）
     leaf_path: &'static [u16], // 葉ごとの 5 段の節の番号（0〜2 段はコアの節、3・4 段はこの木の節）
     leaves: &'static [u8],
@@ -822,21 +833,22 @@ struct Read {
     ja: bool,
     s: Vec<f32>, // 2・4・6 桁の節の対数確率
     q_text: Option<Vec<f32>>, // 写真を 8・10 桁の段にも足したとき、足す前の q。米国以外の木の 8・10 桁の段は、こちらで採点する
+    words: Option<Vec<f32>>, // 語の部品の文のベクトル（部品の無い一式と、知っている語の無い文では None）
 }
 
-// 段の点: s（内積）→ scale × 長さ 1 の内積 + λ × BMX + 事前の重み。norm なら、その段の中で対数確率にする
-fn level_scores(s: &mut [f32], node_s: &[f32], bm: &[f32], bias: &[f32], scale: f32, lam: f32, norm: bool) {
-    let mut mx = f32::NEG_INFINITY;
+// 段の点: s（内積）→ scale × 長さ 1 の内積 + λ × BMX + 事前の重み
+fn level_scores(s: &mut [f32], node_s: &[f32], bm: &[f32], bias: &[f32], scale: f32, lam: f32) {
     for j in 0..s.len() {
         s[j] = scale * (s[j] * node_s[j]) + lam * bm[j];
         if !bias.is_empty() {
             s[j] += bias[j];
         }
-        mx = mx.max(s[j]);
     }
-    if !norm {
-        return;
-    }
+}
+
+// 1 つの段の点 → その段の中での対数確率
+fn log_softmax(s: &mut [f32]) {
+    let mx = s.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let lse = mx as f64 + s.iter().map(|&x| ((x - mx) as f64).exp()).sum::<f64>().ln();
     for x in s.iter_mut() {
         *x = (*x as f64 - lse) as f32;
@@ -894,6 +906,7 @@ impl Model {
             scale: b.get(if g6 { "g.scale" } else { "scale" }),
             lam: b.get(if g6 { "g.lam" } else { "lam" }),
             lam_long: lam_long_of(&b.man)?,
+            words: words::Words::new(b, base)?,
             hs6: decode_hs6(&b.man)?,
             doc_path: if mono { b.get("leaf_path") } else { b.get("doc_path") },
             doc_stride: if mono { 5 } else { 3 },
@@ -1225,12 +1238,13 @@ impl Model {
             }
         };
         let lam = lam_of(lam, self.lam_long, terms.len(), is_ja(lex, JA6_SHARE));
-        let s = self.coarse(&q, &bmx, scale, &lam);
-        Ok(Read { ids, bmx, q, scale, lam, ja, s, q_text: None })
+        let words = self.words.as_ref().and_then(|w| w.read(text, &self.nfkc));
+        let s = self.coarse(&q, &bmx, scale, &lam, words.as_deref());
+        Ok(Read { ids, bmx, q, scale, lam, ja, s, q_text: None, words })
     }
 
     // 2・4・6 桁の段の点 → 対数確率。節の BMX の点は、その下の文書の点の最大（無ければ 0）
-    fn coarse(&self, q: &[f32], bmx: &[(u16, f32)], scale: &[f32], lam: &[f32]) -> Vec<f32> {
+    fn coarse(&self, q: &[f32], bmx: &[(u16, f32)], scale: &[f32], lam: &[f32], words: Option<&[f32]>) -> Vec<f32> {
         let base: usize = self.n_nodes.iter().sum();
         let (mut s, mut bm) = (vec![0f32; base], vec![0f32; base]);
         let mut at = 0;
@@ -1246,7 +1260,12 @@ impl Model {
                 bm[j] = bm[j].max(v);
             }
             let bias = if self.node_bias.is_empty() { &[][..] } else { &self.node_bias[at..at + n] };
-            level_scores(&mut s[at..at + n], &self.node_s[at..at + n], &bm[at..at + n], bias, scale[t], lam[t], true);
+            let s = &mut s[at..at + n];
+            level_scores(s, &self.node_s[at..at + n], &bm[at..at + n], bias, scale[t], lam[t]);
+            if let (Some(w), Some(h)) = (&self.words, words) {
+                w.node.add(h, at, s);
+            }
+            log_softmax(s);
             at += n;
         }
         s
@@ -1276,7 +1295,14 @@ impl Model {
                 bm[j] = bm[j].max(v);
             }
             let bias = if tr.node_bias.is_empty() { &[][..] } else { &tr.node_bias[at..at + n] };
-            level_scores(&mut f[at..at + n], &tr.node_s[at..at + n], &bm[at..at + n], bias, r.scale[t], r.lam[t], norm);
+            let f = &mut f[at..at + n];
+            level_scores(f, &tr.node_s[at..at + n], &bm[at..at + n], bias, r.scale[t], r.lam[t]);
+            if let (Some(w), Some(h)) = (&tr.words, &r.words) {
+                w.add(h, at, f);
+            }
+            if norm {
+                log_softmax(f);
+            }
             at += n;
         }
         f
@@ -1384,6 +1410,7 @@ impl Tree {
             doc_leaf: if has("doc_leaf") { b.get("doc_leaf") } else { &[] },
             calib: if pack { calib_of(&b.man)? } else { None },
             calib2: if pack { calib2_of(&b.man)? } else { None },
+            words: if pack { words::Nodes::new(b, fine)? } else { None },
         };
         let n_leaves = tr.leaves.len() / 10;
         if tr.node.len() + tr.node4.len() * 2 != fine * D || tr.node_s.len() != fine || tr.leaf_path.len() != n_leaves * 5 || n_leaves != n_fine[1] {
@@ -1902,7 +1929,7 @@ impl Model {
         for (t, &g) in gates.iter().enumerate() {
             fuse::add(&mut r.q[t * D..][..D], &qi[t * D..][..D], g);
         }
-        r.s = self.coarse(&r.q, &r.bmx, r.scale, &r.lam);
+        r.s = self.coarse(&r.q, &r.bmx, r.scale, &r.lam, r.words.as_deref());
         r.q_text = us.map(|_| text);
         (r, gates)
     }

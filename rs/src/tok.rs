@@ -277,6 +277,17 @@ impl Nfkc {
         Self { dec_cp: b.get("nfkc.dec_cp"), dec_off: b.get("nfkc.dec_off"), dec_seq: b.get("nfkc.dec_seq"), ccc: b.get("nfkc.ccc"), comp: b.get("nfkc.comp") }
     }
 
+    // 記号つきの字の、もとの字（分解した 1 文字目。分解の無い字はそのまま）
+    pub fn base(&self, c: char) -> char {
+        let i = self.dec_cp.binary_search(&(c as u32));
+        i.ok().and_then(|i| char::from_u32(self.dec_seq[self.dec_off[i] as usize])).unwrap_or(c)
+    }
+
+    #[cfg(test)]
+    pub fn empty() -> Self {
+        Self { dec_cp: &[], dec_off: &[], dec_seq: &[], ccc: &[], comp: &[] }
+    }
+
     fn class(&self, c: u32) -> u8 {
         match self.ccc.get(self.ccc.partition_point(|&e| e >> 8 < c)) {
             Some(&e) if e >> 8 == c => e as u8,

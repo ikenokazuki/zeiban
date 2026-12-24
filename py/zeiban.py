@@ -22,6 +22,7 @@ import argparse
 import json
 import math
 import os
+import re
 import sys
 import unicodedata
 import zlib
@@ -550,6 +551,100 @@ def lam_of(base, long, terms, ja):
     return base * long[1] if long and not ja and terms >= long[0] else base
 
 
+# 語の部品（目録の words。書き手は hts/words.py、実行ファイルでは rs/src/words.rs）-----------------------------------------------
+W_CAP, W_TITLE, W_GAIN, W_DIM = 3000, 2.0, 8.0, 128                                   # 読む文字の数の上限・題に出る語の重みの倍率・文のベクトルの倍率・次元
+# 小文字にしたあとの、記号つきの字・合字 → もとの字（ラテン文字・ギリシャ文字・キリル文字）。語の中に残る見えない字（組み合わせの記号・見えないハイフン・幅の無い字）は落とす。残すと語がそこで切れ、かけらが別の語に当たる
+W_FOLD = {c: unicodedata.normalize('NFD', chr(c))[0] for r in (range(0xc0, 0x250), range(0x370, 0x530), range(0x1e00, 0x2000)) for c in r} | str.maketrans({'ß': 'ss', 'æ': 'ae', 'œ': 'oe', 'ø': 'o', 'ł': 'l', 'đ': 'd', 'ħ': 'h', 'ı': 'i', 'ς': 'σ'}) | dict.fromkeys([0xad, *range(0x300, 0x370), 0x200b, 0x200c, 0x200d, 0x2060, 0xfeff])
+W_TOK = re.compile('[a-z][a-z0-9]+|[0-9]+(?:\\.[0-9]+)?%?|[\u3005\u3040-\u30ff\u3400-\u9fff]+|[α-ω]{2,}|[а-я]{2,}')
+
+
+def word_terms(text):
+    """題か説明の 1 つの文 → 手がかりの並び（重なりあり）: 単語（5 文字以上の英字の語は、末尾の s を落とす。ss は残す）・7 文字以上の単語の頭と終わりの 5 文字・隣りあう 2 語・日本語の文字の並びの 2 文字と 3 文字。"""
+    out, prev = [], None
+    for w in W_TOK.findall(unicodedata.normalize('NFKC', text).lower().translate(W_FOLD)):
+        if w[0] >= '\u3000':
+            out += [w] if len(w) == 1 else [w[i:i + n] for n in (2, 3) for i in range(len(w) - n + 1)]
+            prev = None
+            continue
+        if len(w) > 4 and 'a' <= w[0] <= 'z' and w[-1] == 's' and w[-2] != 's':
+            w = w[:-1]
+        out.append(w)
+        if len(w) >= 7 and w[0] > '9':
+            out += [f'^{w[:5]}', f'{w[-5:]}$']
+        if prev:
+            out.append(f'{prev} {w}')
+        prev = w
+    return out
+
+
+def word_ids(text):
+    """読み手に渡すのと同じ文（title: … | description: …）→ {語の番号（CRC-32）: 題に出る語か}。出てくる順。"""
+    title, desc = '', text[:W_CAP]
+    if desc.startswith('title:'):
+        title, _, desc = desc[len('title:'):].partition('| description:')
+    else:
+        desc = desc.removeprefix('description:')
+    out = {}
+    for part, in_title in ((title, True), (desc, False)):
+        for x in word_terms(part):
+            out.setdefault(zlib.crc32(x.encode('utf-8')), in_title)
+    return out
+
+
+class WordNodes:
+    """語の部品の節: ベクトル（4 ビット × 128）・目盛り・定数。コアでは 2・4・6 桁の節（後ろに、定数の無い代表が続く）、国の小包では 8・10 桁の節。"""
+
+    def __init__(self, man, sec, n):
+        self.v = unpack4(sec('w.node4').reshape(-1, W_DIM // 2)).astype(np.float32) * sec('w.node.s')[:, None]
+        self.b, self.w = sec('w.node.b'), float(man['words']['w'])
+        if not len(self.b) == n <= len(self.v):
+            raise ValueError('語の部品の節の数が合わない')
+
+    def add(self, h, at, n):
+        """節 at.. の n 個の点に足す分 = w ×（ベクトル・h ＋ 定数）"""
+        return (self.w * (self.v[at:at + n] @ h + self.b[at:at + n])).astype(np.float32)
+
+
+class Words(WordNodes):
+    """語の部品: 文に出る単語から、2・4・6 桁の節の点を出す。式の説明は hts/words.py。"""
+
+    def __init__(self, man, sec, n):
+        super().__init__(man, sec, n)
+        m = man['words']
+        self.idf, self.scale, self.force = ((m[k][0] * float(m[k][1]) ** np.arange(c)).astype(np.float32) for k, c in (('idf', 256), ('scale', 256), ('force', 8)))
+        self.tidf = float(m['tidf'])                                                  # まれな語と知らない語の idf
+        self.ids = [sec('w.head'), sec('w.tail')]                                     # よく効く語・残りの語の番号（CRC-32 の頭 24 ビット。小さい順）
+        self.vec, self.code, self.to = sec('w.vec').reshape(-1, W_DIM // 4), sec('w.code').reshape(-1, 2), sec('w.to')
+        nh, nt = map(len, self.ids)
+        if not (len(self.vec) == len(self.code) == nh and len(self.to) == nt and (self.to & 0x1fff < len(self.v)).all()):
+            raise ValueError('語の部品の区画の大きさが合わない')
+
+    def find(self, word_id):
+        """語の番号 → (0 = よく効く語・1 = 残りの語, 行)。知らない語は None。"""
+        for j, ids in enumerate(self.ids):
+            i = int(np.searchsorted(ids, word_id >> 8))
+            if i < len(ids) and ids[i] == word_id >> 8:
+                return j, i
+        return None
+
+    def read(self, text):
+        """文 → 文のベクトル h。知っている語が 1 つも無ければ None。"""
+        h, total, known = np.zeros(W_DIM, np.float32), 0.0, False
+        for word_id, title in word_ids(text).items():
+            hit, w = self.find(word_id), (W_TITLE if title else 1.0) * self.tidf
+            if hit and hit[0] == 0:
+                i = hit[1]
+                w = w / self.tidf * self.idf[self.code[i, 0]]
+                q = np.stack([self.vec[i] >> 2 * j & 3 for j in range(4)], 1).reshape(-1)
+                h += np.float32(w * self.scale[self.code[i, 1]]) * (q - np.float32(1.5))
+            elif hit:
+                x = int(self.to[hit[1]])
+                h += np.float32(w * self.force[x >> 13]) * self.v[x & 0x1fff]
+            known = known or hit is not None
+            total += float(w) ** 2
+        return h * np.float32(W_GAIN / math.sqrt(total)) if known else None
+
+
 class Tree:
     """国ごとの木: 8・10 桁の節と葉。前の 1 つの一式では、その一式の後ろの分（skip = 2・4・6 桁の節の数）。分けた形では、小包 tariff-<国>.json・.bin。"""
 
@@ -588,6 +683,7 @@ class Tree:
         pack = not skip
         self.calib = [man['calib'], man['calibPrefix']] if pack and man.get('calib') else None
         self.calib2 = man.get('calib2') if pack else None
+        self.words = WordNodes(man, sec, fine) if pack and man.get('words') else None  # 語の部品の 8・10 桁の節
         n = len(self.codes)
         if len(self.node) != fine or len(self.node_s) != fine or len(self.leaf_path) != n or n != self.n_fine[1]:
             raise ValueError('節・葉の数が目録と合わない')
@@ -677,6 +773,7 @@ class Zeiban:
         if self.hs6 and not mono and not self.calib6:
             raise ValueError('目録の decode が hs6 のコアには、6 桁の確度の係数 calib6 が要る')
         self.lam_long = lam_long_of(man)                                              # 語の多い文での λ の倍率
+        self.words = Words(man, sec, base) if man.get('words') else None
         # BMX の文書ごとの 2・4・6 桁の節の番号。前の 1 つの一式では、葉の道筋（文書 = 葉）
         self.doc_path = (sec('leaf_path').reshape(-1, LEVELS)[:, :3] if mono else sec('doc_path').reshape(-1, 3)).astype(np.int64)
         self.labels = lines_of(man, sec, 'label')[:base]
@@ -784,6 +881,7 @@ class Zeiban:
         terms = self.terms(lex)
         docs, vals = self.bmx_top(terms)
         lam = lam_of(r['lam'], self.lam_long, len(terms), is_ja(lex, JA6_SHARE))
+        words = self.words.read(text) if self.words else None
         s = np.zeros(sum(self.n_nodes), np.float32)
         for t in range(3):
             at, n = self.offs[t], self.n_nodes[t]
@@ -792,9 +890,11 @@ class Zeiban:
             x = r['scale'][t] * ((self.node[at:at + n] @ q[t]) * self.node_s[at:at + n]) + lam[t] * bm
             if self.node_bias is not None:
                 x = x + self.node_bias[at:at + n]
+            if words is not None:
+                x = x + self.words.add(words, at, n)
             x = x.astype(np.float64)
             s[at:at + n] = (x - (x.max() + math.log(np.exp(x - x.max()).sum()))).astype(np.float32)
-        return {'q': q, 'docs': docs, 'vals': vals, 'r': r, 'lam': lam, 'ja': r is self.ja, 's': s}
+        return {'q': q, 'docs': docs, 'vals': vals, 'r': r, 'lam': lam, 'ja': r is self.ja, 's': s, 'words': words}
 
     def by_core(self, tr, ja):
         """6 桁を 2・4・6 桁の段だけで決めるか: コアか木の目録の decode が hs6、または分けた形の一式への日本語の入力。"""
@@ -814,6 +914,8 @@ class Zeiban:
             x = r['scale'][t] * ((tr.node[at:at + n_u] @ q[t]) * tr.node_s[at:at + n_u]) + rd['lam'][t] * bm
             if tr.node_bias is not None:
                 x = x + tr.node_bias[at:at + n_u]
+            if tr.words and rd['words'] is not None:
+                x = x + tr.words.add(rd['words'], at, n_u)
             if not hs6:
                 x = x.astype(np.float64)
                 x = x - (x.max() + math.log(np.exp(x - x.max()).sum()))
@@ -1239,6 +1341,46 @@ class Zeiban:
         return o
 
 
+def toy_words():
+    """語 9 つ・節 5 つ・代表 2 つの小さな部品（rs/src/words.rs の試験の toy と同じもの）"""
+    def keys(ws):
+        v = sorted((zlib.crc32(w.encode()) >> 8, i) for i, w in enumerate(ws))
+        return np.array([c for c, _ in v], np.uint32), [i for _, i in v]
+    (h, hi), (t, ti) = keys(['steel', 'bolt', '綿の', 'steel hex']), keys(['zinc', 'hex bolt', 'schlauch', 'シャツ', 'резина'])
+    c, r = np.arange(W_DIM), np.arange(7)[:, None]
+    q = (np.array(hi)[:, None] * 3 + c * (c + 1)) % 4
+    n4 = (r * 7 + c * 5 + r * c) % 15 + 1
+    S = {'w.head': h, 'w.vec': (q[:, 0::4] | q[:, 1::4] << 2 | q[:, 2::4] << 4 | q[:, 3::4] << 6).astype(np.uint8), 'w.code': np.array([[40 * i + 10, 30 * i + 5] for i in hi], np.uint8),
+         'w.tail': t, 'w.to': np.array([i % 7 | (i + 1) % 8 << 13 for i in ti], np.uint16),
+         'w.node4': (n4[:, 0::2] | n4[:, 1::2] << 4).astype(np.uint8), 'w.node.s': np.arange(1, 8, dtype=np.float32) * np.float32(0.01), 'w.node.b': np.arange(5, dtype=np.float32) * np.float32(0.1) - np.float32(0.2)}
+    return Words({'words': {'w': 0.7, 'idf': [1.0, 1.01], 'scale': [0.001, 1.02], 'force': [0.5, 1.5], 'tidf': 9.0}}, S.__getitem__, 5)
+
+
+# (文, 文のベクトルの 1・2・128 番目, 節の点)。rs/src/words.rs の試験 same_as_py と同じ
+TOY_WORDS = [
+    ('title: Steel hex bolts | description: a zinc steel bolt, M8', [-0.11709, 0.56480, -0.32667], [0.10492, 3.02559, -0.86449, 0.28499, 3.98441]),
+    ('綿のシャツ steel', [-0.32731, 2.29320, -1.64033], [0.36395, 0.12236, 7.24442, 22.17387, -4.40959]),
+    ('Schlauch aus резина, steel', [4.21953, -0.14286, -3.79152], [-0.56294, 7.74535, 7.09649, -1.66819, 43.69258]),
+    ('title: БОЛТ Kautschuk schlauch | description: zinc zinc bolt резина', [2.24282, -0.14541, -1.94640], [-0.26577, 3.03542, 6.26771, 1.21919, 19.35391]),
+    ('unknown steel words in a long text about something else', [-0.00036, 0.00012, -0.00036], [-0.13975, -0.06995, -0.00003, 0.07013, 0.14000]),
+]
+
+
+def demo_words():
+    assert word_terms("Men's 100% cotton T-shirts, 5.5 oz") == ['men', '100%', 'men 100%', 'cotton', '100% cotton', 'shirt', 'cotton shirt', '5.5', 'shirt 5.5', 'oz', '5.5 oz']
+    assert word_terms('a 5. x2 b glass 3.a 7%%') == ['5', 'x2', '5 x2', 'glass', 'x2 glass', '3', 'glass 3', '7%', '3 7%']
+    assert word_terms('Hose clamps stainless 12345678') == ['hose', 'clamp', 'hose clamp', 'stainless', '^stain', 'nless$', 'clamp stainless', '12345678', 'stainless 12345678']
+    assert word_terms('Café ﬁt ＡＢＳ Μπλούζα Памучна綿Tシャツ 灯') == ['cafe', 'fit', 'cafe fit', 'abs', 'fit abs', 'μπλουζα', '^μπλου', 'λουζα$', 'abs μπλουζα', 'памучна', '^памуч', 'мучна$', 'μπλουζα памучна', '綿', 'シャ', 'ャツ', 'シャツ', '灯']
+    assert word_terms('Ti\xadtel Kunst\u200bstoff MİKROFON sách tiếng tħin') == ['titel', 'kunststoff', '^kunst', 'stoff$', 'titel kunststoff', 'mikrofon', '^mikro', 'rofon$', 'kunststoff mikrofon', 'sach', 'mikrofon sach', 'tieng', 'sach tieng', 'thin', 'tieng thin']
+    assert list(word_ids('title: steel bolt | description: a steel hex bolt').values()) == [True] * 3 + [False] * 3 and len(word_ids('綿' * (W_CAP + 5))) == 2
+    w = toy_words()
+    for text, h, p in TOY_WORDS:
+        t = w.read(text)
+        got = [*t[[0, 1, 127]], *w.add(t, 0, 1), *w.add(t, 1, 4)]
+        assert np.allclose(got, [*h, *p], rtol=2e-5, atol=2e-5), (text, got)
+    assert w.read('unknown things only') is None and w.read('') is None
+
+
 def demo():
     assert build({'name': ' cotton t-shirt ', 'material': 'cotton', 'categories': ['apparel', 'tops']}) == ('title: cotton t-shirt | material: cotton | category: apparel tops', 'cotton t-shirt cotton apparel tops')
     assert build({'text': 'title: a', 'lex': 'a'}) == ('title: a', 'a') and build({'text': 'x'}) == ('x', 'x')
@@ -1316,6 +1458,7 @@ def demo():
         except ValueError:
             continue
         raise SystemExit(f'おかしい目録を見逃した: {bad}')
+    demo_words()
     # 6 桁候補の合計確率降順（sum6）と複数国 max_p6 統合・1 位保護
     s_codes = ['300001', '300002', '300002', '300003', '300003', '300004', '300005', '300006', '300007']
     s_reps, s_more = rank_single_h6(list(range(len(s_codes))), [0.06, 0.15, 0.15, 0.14, 0.14, 0.10, 0.09, 0.09, 0.08], lambda i: s_codes[i], 5)
