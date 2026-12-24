@@ -35,6 +35,16 @@ Earlier bundles (`v0.1.0`–`v0.10.0`) remain in the releases. The `v0.11.0` bin
 - The Python implementation (`py/zeiban.py`) also loads `v0.3.0` bundles (`8/8` agreement with the native binary) and `v0.2.x` bundles (`Zeiban('bundle', 'zeiban-encoder')`).
 - On Hugging Face, earlier versions are at revisions `v0.10.0`, `v0.9.0`, `v0.8.2`, `v0.8.0`, `v0.7.0`, `v0.6.2`, `v0.6.1`, `v0.6.0`, `v0.5.1`, `v0.5.0`, `v0.4.0`, and `v0.2.1` (`v0.3.0` is on GitHub Releases only).
 
+## Unreleased
+
+**Every tariff now returns the same 6 digits.** Up to `v0.11.0`, English input to the US pack was the one case that decided the 6 digits from the sum of the 10-digit scores, so the same item could get different 6 digits for the US and for the EU (or with no pack): `13.3%` of the English development rows.
+
+- **The core alone decides the 6 digits and their confidence in the first response.** They are the same for the US, for the EU and with no pack; the 8 and 10 digits are picked inside those 6 digits. The core's manifest (`zeiban.json`) carries the mark `"decode": "hs6"`. A bundle from an earlier version has no mark, and today's executable still answers it the earlier way (conversely, executables up to `v0.11.0` do not read the mark and answer a new core the earlier way).
+- **The lexical match weighs 1.5 times as much in longer texts** (English texts with 20 or more terms that the lexical index knows; `lamLong` in the manifest). In long descriptions the lexical match is the more reliable part.
+- **A photo does not make the 6 digits differ between tariffs either.** The photo weights at the 2-, 4- and 6-digit levels come from one formula for every tariff.
+- **The check on revised packs** (`hts/rev_verify.py pack`) now requires, for the US as well, that the 6-digit answers and confidence match the previous pack exactly.
+- The questions keep their form (the 10 digits directly for the US, the 8 digits first for the EU).
+
 ## v0.11.0
 
 2026-12-23. **A smaller core with the same answers.** The index, the token embeddings and the names are compressed without loss: `zeiban.bin` went from `74,985,864` to `65,895,496` bytes (the pip and npm download from about `59` to `56 MB`). Only the terms in use are unpacked, during the computation. Weights and confidence coefficients are unchanged ([how it works](docs/architecture.en.md#compression-of-the-core-format-2-in-the-manifest-since-v0110)).

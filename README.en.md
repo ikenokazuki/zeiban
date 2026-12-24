@@ -7,10 +7,10 @@ A small model that predicts tariff codes from a product text (name, material, ca
 The current version is `v0.11.0`. This file describes the current version only. What changed in each version, comparisons with earlier versions, and experiments that were not adopted are in [CHANGELOG.en.md](CHANGELOG.en.md). How the core and the packs work is in [docs/architecture.en.md](docs/architecture.en.md).
 
 - **Compact**: a `65.9 MB` core (`zeiban.bin`, `65,895,496` bytes) plus the packs you need (US `6.3 MB`, EU `5.8 MB`); about `118 MB` peak resident memory, `0.12 s` median per item (AVX2; p95 `0.45 s`; see [Speed and size](#speed-and-size)).
-- **Choose the country**: `"tariff"` in the request picks `"us"` or `"eu"`; a list (`["us", "eu"]`) returns both in one call. Without a pack, it answers up to 6 digits ([Countries and packs](#countries-and-packs)).
+- **Choose the country**: `"tariff"` in the request picks `"us"` or `"eu"`; a list (`["us", "eu"]`) returns both in one call. Without a pack, it answers up to 6 digits. **The 6 digits and their confidence are the same whichever country you pick** ([Countries and packs](#countries-and-packs)).
 - **Answers with its doubts**: the code, calibrated confidence, alternates, the basic duty rate (US only), and **clarifying questions**: attribute → 6 digits → 10 digits (for the EU, 8 digits → 10 digits after the 6), at most 5 options each (with several tariffs, the top-level `questions` also offers a unified 6-digit question before the 6 digits are settled); the question text, and names up to 6 digits, also come in Japanese (the wording of Japan's tariff schedule; 8 and 10 digits are English only, see [Japanese names](#japanese-names)); when no option fits, "none of these" moves on to the next candidates ([Questions and follow-up calls](#questions-and-follow-up-calls)).
 - **Follows tariff revisions**: watchers archive every US release (daily) and the EU tariff (weekly) with their diffs. The tables (tree, row texts, duty rates, attributes) are data, not weights; on a revision, only that country's pack is rebuilt, without retraining ([Following tariff revisions](#following-tariff-revisions)).
-- **English and Japanese** product texts, read by one multilingual reader. For Japanese input, the core decides the 6 digits for every country ([Japanese](#japanese)).
+- **English and Japanese** product texts, read by one multilingual reader ([Japanese](#japanese)).
 - **Runtimes + optional reference companion**: native Rust binary and WebAssembly (the pip and npm packages wrap one of them), plus an optional stdlib-only SQLite FTS5 companion (**`zeiban-ref.sqlite`**, `22.2 MB`, `py/zeiban_ref.py`) for offline search of USITC legal notes (`117`) and public CBP rulings (`38,824`).
 
 This file is a shorter English version of the [Japanese README](README.md), which is the complete write-up.
@@ -229,13 +229,12 @@ A second argument to the binary changes the number of top answers (default 5).
 | Codes | 10 digits (HTS) | 8 digits (CN), 10 digits (TARIC; a CN-only line is the 8 digits followed by `00`) |
 | 8-digit nodes, 10-digit lines | 11,414 / 19,926 | 9,791 / 16,709 |
 | Size | `6.3 MB` | `5.8 MB` |
-| How the 6 digits are decided | From the 10-digit scores (as in `v0.7.0`; only Japanese input uses the core) | By the core (the 2-, 4- and 6-digit levels only) |
+| How the 6 digits are decided | By the core (the 2-, 4- and 6-digit levels only) | The same |
 | 8 and 10 digits | Trained | Trained (training side of UK rulings; used with questions) |
 | Duty rates, units | Yes | No |
 
-- **English US first-turn answers are those of `v0.7.0`.** First-turn top-1, alternates, `sixDigit`, scores and calibrated confidence match `v0.7.0` / `v0.8.2` (`v0.9.0` changed only Stage-2 `heading6` option ordering to summed 6-digit probability mass `sum6` and added top-level `questions` for multi-tariff calls).
-- **The 6 digits can differ by country.** Deciding the 6 digits with the core alone roughly halved the share of English US items given a confidence of 0.9 or more, compared with `v0.7.0`. So the US pack alone keeps deciding the 6 digits with the 8- and 10-digit levels, as in `v0.7.0`; the EU and the no-pack case use the core. With English input, US and EU can therefore give different 6 digits (`13.3%`, 238 of 1,791 of the English development rows).
-- **For Japanese input the core decides, for the US as well.** Input in which kana and kanji make up at least 20% of the non-space characters. The core is better there (6-digit top-1 `0.756 → 0.796` on the Japan Customs development items; it also rose on the test items for all three input forms, see [Japanese](#japanese)). English input is unchanged.
+- **The 6 digits are the same for every country.** The first 6 digits (the HS subheading) are shared internationally, so the core alone decides them. The same item gets the same 6 digits and confidence (first response) for the US, for the EU and with no pack; the 8 and 10 digits are then picked inside those 6 digits.
+- **What changed from `v0.11.0`**: in earlier versions, English input to the US pack was the one case that decided the 6 digits from the 10-digit scores (the US and EU 6 digits differed on `13.3%` of the English development rows). If you load a core from an earlier version, today's executable still answers the earlier way.
 - **The EU 8 and 10 digits are trained on the training side of UK rulings only.** With the core frozen, a linear projection + L2-regularized node residuals (`M2`) over the official row embeddings and structure priors ("Other" and last-branch) are trained, and the remapped 8/10-digit `doc_leaf` BMX is disabled. They remain meant to be settled with questions ([EU results](#eu-results)).
 - Details (sections, how an answer is formed, confidence, rebuilding a pack) are in [docs/architecture.en.md](docs/architecture.en.md).
 
@@ -666,7 +665,7 @@ Measured on GitHub-hosted runners with the same 64 public inputs for every runti
 
 ## How it works
 
-How the files are split (a core up to 6 digits and one pack per tariff for the 8 and 10 digits), why the US and the EU decide the 6 digits differently, the runtimes and packages, and how revisions are rebuilt are described in [docs/architecture.en.md](docs/architecture.en.md). This section covers the reader and the scoring.
+How the files are split (a core up to 6 digits and one pack per tariff for the 8 and 10 digits), how the 6 digits are decided, the runtimes and packages, and how revisions are rebuilt are described in [docs/architecture.en.md](docs/architecture.en.md). This section covers the reader and the scoring.
 
 ```
 product text (name, material, categories, description)

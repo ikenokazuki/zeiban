@@ -23,7 +23,7 @@ core (zeiban.bin, zeiban.json; 65.9 MB) ── shared by every tariff
 - The first 6 digits of a tariff schedule are the international HS, so the core holds them once. The 8- and 10-digit levels differ by country and live in one pack per tariff.
 - All of the computation is one Rust source file (`rs/src/main.rs`), built as a native executable and as WebAssembly. The pip and npm packages wrap these.
 - The input is text only. The base model, `google/embeddinggemma-2`, also reads images and audio (a 16-layer vision encoder and a 12-layer audio encoder), but zeiban retrains and uses only its 24 text layers; the vision and audio parts are not in the bundle.
-- A request picks the tariff with `"tariff"`. US answers to English input are kept identical to v0.7.0, and for Japanese input the core decides the 6 digits (see [Why the 6 digits are decided differently](#why-the-6-digits-are-decided-differently-per-tariff)).
+- A request picks the tariff with `"tariff"`. **The core decides the 6 digits, so they are the same whichever tariff you pick, and also with no pack** (see [How the 6 digits are decided](#how-the-6-digits-are-decided)).
 
 ## Files
 
@@ -41,7 +41,9 @@ core (zeiban.bin, zeiban.json; 65.9 MB) ── shared by every tariff
 Besides the section table, the manifest (`zeiban.json`) has:
 
 - `treeId`: a fingerprint of the core's tree (sha256 of the 6-digit node codes and each document's path). A pack is loaded only when its `coreTreeId` equals this, so a pack built for another core is refused at load time.
+- `decode` (`"hs6"`): the mark that the core decides the 6 digits. With it, every tariff's 6 digits come from the 2-, 4- and 6-digit levels alone (see [How the 6 digits are decided](#how-the-6-digits-are-decided)).
 - `calib6`: the 6-digit calibration (see [Confidence](#confidence)).
+- `lamLong` (`{"terms": 20, "mul": 1.5}`): the multiplier on the lexical-match weight for longer texts (step 4 of "From text to answer" below).
 - `tariffs`: for each pack, the release and the sha256 of its manifest, checked when a pack is downloaded. Written at release time by `hts/split.py pin`.
 
 ### Compression of the core (`format: 2` in the manifest, since `v0.11.0`)
@@ -67,8 +69,8 @@ The released `zeiban.bin` is `65.9 MB` instead of `75.0 MB`, with the same answe
 | Leaves (10-digit codes) and each leaf's 5-level path (the 2/4/6-digit entries are core node numbers) | `leaves`, `leaf_path` |
 | Duty rates and units of quantity (where the schedule has them) | `duty`, `leaf_duty`, `units`, `leaf_units` |
 | Attribute table (for attribute questions) | `leaf_attr`, manifest `attrSchema` |
-| Calibration (the 8- and 10-digit levels; for the US also the 6 digits) | manifest `calib`, `calib2`, `calibPrefix` |
-| Decoding mode (EU only) | manifest `decode`: `"hs6"` |
+| Calibration (the 8- and 10-digit levels, and every level after a question has been answered) | manifest `calib`, `calib2`, `calibPrefix` |
+| Question form (EU only) | manifest `decode`: `"hs6"` (asks the 8 digits first once the 6 digits are settled; in a bundle whose core has no mark, it also means that the core decides the 6 digits) |
 | Trained biases and metadata for 8 and 10 digits (EU only) | section `node.bias`, manifest `q146` (`nodeBias` on earlier untrained packs) |
 | Mapping from index documents to this tariff's leaves (EU only) | `doc_leaf` (all `0xFFFF` from `v0.8.2` to disable 8/10-digit BMX) |
 | Schedule version | manifest `htsRelease` (returned as `htsRelease`) |
@@ -79,7 +81,7 @@ The released `zeiban.bin` is `65.9 MB` instead of `75.0 MB`, with the same answe
 | Version (current bundle) | `2026HTSRev24` | `XI-20261221` (date fetched) |
 | 8-digit nodes, 10-digit leaves | 11,414; 19,926 | 9,791; 16,709 |
 | Size | 6.3 MB | 5.8 MB |
-| How the 6 digits are chosen | leaf scores (no `decode`; same as v0.7.0) | 2-, 4- and 6-digit levels only (`decode: hs6`) |
+| Questions once the 6 digits are settled | the 10 digits directly | the 8 digits first (`decode: hs6`) |
 | 8- and 10-digit node vectors | trained | trained on training split of UK rulings (see [The EU 8- and 10-digit levels](#the-eu-8--and-10-digit-levels)) |
 | Duty rates, units | yes | no (`dutyRate` fields are empty strings, `units` is an empty list) |
 
@@ -99,26 +101,27 @@ Needed only for photos. It holds the image side of `google/siglip2-base-patch16-
 1. **Build the text.** The input fields become `title: name | material: material | category: categories | description: description`.
 2. **Lexical match (core).** After NFKC and lower-casing, the text is split into terms and the BMX index returns the top 64 documents with scores. The documents are US leaves, so for the US they score leaves directly; for the EU, `doc_leaf` is designed to map them onto EU leaves, and from `v0.8.2` every entry is set to `0xFFFF` to disable 8/10-digit BMX while leaving the core's 2/4/6-digit BMX intact.
 3. **Semantic path (core).** The text is split into at most 256 BPE tokens, read by the 24-layer reader and turned into five query vectors, one per level (2, 4, 6, 8 and 10 digits).
-4. **Level scores.** `s_t = scale_t × cos(q_t, e_t) + λ_t × BMX_t`. The 2/4/6-digit nodes `e_t` come from the core, the 8/10-digit nodes from the pack (in the trained EU pack, `node4.n` carries the learned `alpha8`/`alpha10` multipliers). For the EU, `node.bias` (learned structure priors for "Other" and last branches plus node residuals) is added to the 8- and 10-digit nodes.
-5. **Pick the answer.** Each level's scores go through a log softmax and are summed along each leaf's path.
-   - **No pack**: the 6-digit candidates are ranked by the sum of the 2/4/6-digit levels; the answer has 6 digits.
-   - **US** (no `decode`): the leaf with the highest 5-level sum is first, and `sixDigit` is its first 6 digits. This is the v0.7.0 computation. For **Japanese input** (kana and kanji make up at least 20% of the characters), the US uses the EU way (`hs6`) instead.
-   - **EU** (`decode: hs6`): the 6 digits are chosen from the 2/4/6-digit levels alone, giving the same 6 digits as the no-pack answer. The 8/10-digit sums are normalized among the leaves of the same 6-digit code, and the best leaf within the chosen 6 digits is first.
+4. **Level scores.** `s_t = scale_t × cos(q_t, e_t) + λ_t × BMX_t`. The 2/4/6-digit nodes `e_t` come from the core, the 8/10-digit nodes from the pack (in the trained EU pack, `node4.n` carries the learned `alpha8`/`alpha10` multipliers). When a text has 20 or more distinct terms that are in the lexical index, `λ_t` is multiplied by 1.5 at all 5 levels (the manifest's `lamLong`; never for Japanese input): in long descriptions the lexical match is the more reliable part. For the EU, `node.bias` (learned structure priors for "Other" and last branches plus node residuals) is added to the 8- and 10-digit nodes.
+5. **Pick the answer.** Each level's scores go through a log softmax and are summed along the path in the tree.
+   - **The core decides the 6 digits for every tariff**: the code whose 2-, 4- and 6-digit sum is highest. With no pack, this is the answer.
+   - **The 8 and 10 digits are picked inside those 6 digits**: the 8/10-digit sums are normalized among the leaves of the same 6-digit code, and the best leaf within the chosen 6 digits is first. The US and the EU work the same way.
+   - The candidates from second place down follow the leaf scores (the 2/4/6-digit sum plus the log probability among the leaves of the same 6 digits), so leaves under other 6-digit codes appear too.
 6. **Add confidence, questions and duty rates**, and respond.
 
 ### With a photo
 
 1. The photo is scaled to 224 × 224 the way the training did it (long side to 256, then both sides to 224; bicubic). It is turned according to its EXIF orientation, and transparent parts become white.
 2. The image reader gives one vector per level (2, 4, 6, 8 and 10 digits).
-3. The text alone is scored once, and that decides the weight of the photo at each level (0 to 2.5): the more the text hesitates, the larger. In requests that use the US pack, levels where the text alone is already confident ignore the photo.
+3. The text alone is scored once, and that decides the weight of the photo at each level (0 to 2.5): the more the text hesitates, the larger. The weights at the 2-, 4- and 6-digit levels come from one formula for every tariff, so a photo does not make the 6 digits differ between tariffs either. The US 8- and 10-digit levels have a formula of their own, which ignores the photo where the text alone is already confident.
 4. The weighted photo vector is added to the text vector, the length is set back to 1, and scoring runs again. Questions and confidence then work as they do for text.
 
 The weights come from the scores before `prefix`, `skip` and `attrs` are applied, so answering a question does not change them. The 8- and 10-digit levels of tariffs other than the US are scored with the vector without the photo.
 
 ### Confidence
 
-- **Core calibration (`calib6`)**: from the top 6-digit candidates, a logistic regression per level (2, 4, 6 digits) gives the probability that the first answer is right up to that level. Its features are the share of probability held by candidates in the same node as the first answer, among the top 5 and the top 50, plus the first answer's score. It is used for no-pack answers and for EU answers (on the first call). EU confidence at 8 and 10 digits comes from the pack's calibration and is capped at the 6-digit confidence.
-- **US**: the pack's calibration (`calib`, `calib2`, `calibPrefix`) gives both the 6- and 10-digit confidence, as in v0.7.0. For Japanese input it uses the core calibration, as the EU does.
+- **6 digits (first response)**: the core calibration (`calib6`) gives the same value for every tariff. From the top 6-digit candidates, a logistic regression per level (2, 4, 6 digits) gives the probability that the first answer is right up to that level. Its features are the share of probability held by candidates in the same node as the first answer, among the top 5 and the top 50, plus the first answer's score.
+- **8 and 10 digits (first response)**: the pack's calibration (`calib2`), capped at the 6-digit confidence.
+- **Calls after a question has been answered**: the pack's calibration (`calibPrefix`).
 - On a follow-up call with `prefix`, the levels already answered have confidence 1.
 
 ### Questions
@@ -128,32 +131,23 @@ With `"questionMode": "guided"` (the default), up to three steps ask about the l
 - Single-tariff 6-digit questions (`kind: "heading6"`) rank options by summed 6-digit probability mass descending (ties broken by 6-digit code ascending), keeping the top-1 6-digit code in the first slot (`sum6`).
 - When several tariffs are named (`"tariff": ["us", "eu"]`, `"questionMode": "guided"`, `prefix` shorter than 6 digits), the top-level `questions` list skips country-specific attribute questions and returns one unified 6-digit question merged by `max_p` across each country's 6-digit probability sums (ties by sum descending, then 6-digit code ascending). Every requested country's top-1 6-digit code is kept inside the 5 options; `probabilityMass` is `max_p / sum(max_p)`, `ask` is the logical OR across countries, `confidence` is the minimum across countries, and labels come from the core (`label6`, `labelJa`, `diffLabelJa`) with no single-country `code` or `dutyRate`. It expects the caller to use `noneOfThese` (without it, US 10-digit accuracy drops). When `prefix` has 6 or more digits, `tariff` has only one entry (e.g. `["us"]`), or `"questionMode": "prefix"`, top-level `questions` is `[]`, and after the 6 digits are settled follow `tariffs.<name>.questions`.
 - The US pack (and earlier one-file bundles) asks the 10 digits directly once the 6 digits are settled, as in v0.7.0.
-- The EU pack (a tree decoded by 6 digits) asks **the 8 digits first** when the subheading has more than 5 leaves and at least two 8-digit nodes, then the 10 digits. The candidates are all leaves under the settled leading digits, with "none of these" when they do not fit. This form was tried for the US too, but within 3 questions it lowered 10-digit accuracy (0.720 → 0.681 on development items).
+- The EU pack (a tree whose manifest has `decode: hs6`) asks **the 8 digits first** when the subheading has more than 5 leaves and at least two 8-digit nodes, then the 10 digits. The candidates are all leaves under the settled leading digits, with "none of these" when they do not fit. This form was tried for the US too, but within 3 questions it lowered 10-digit accuracy (0.720 → 0.681 on development items).
 - To answer, call again with the chosen option's `prefix` (or the `skip` of `noneOfThese`). The executable keeps no state between calls.
 - `"questionMode": "prefix"` (questions by digit level) still works.
 
 ### Response shape
 
 - One tariff named (or only one pack installed): the v0.7.0 fields plus `tariff`, the tariff's name.
-- Several tariffs named (`"tariff": ["us", "eu"]`): `tariffs` holds one answer per tariff, the top-level `sixDigit` and `sixDigitConfidence` are the core's answer, and the top-level `questions` holds the unified 6-digit question before `prefix` reaches 6 digits (`[]` once settled). `tariffs.<name>.questions` stays unchanged. **For English input, the `sixDigit` inside the US answer can differ from it**, because the US decides its 6 digits from leaf scores; for Japanese input they are the same.
+- Several tariffs named (`"tariff": ["us", "eu"]`): `tariffs` holds one answer per tariff, the top-level `sixDigit` and `sixDigitConfidence` are the core's answer, and the top-level `questions` holds the unified 6-digit question before `prefix` reaches 6 digits (`[]` once settled). `tariffs.<name>.questions` stays unchanged. The `sixDigit` and `sixDigitConfidence` inside each tariff's answer are the same as these.
 - No `tariff` in the request: the one installed pack if there is exactly one, 6 digits if there is none, and an error asking to pick one if there are several.
 
-## Why the 6 digits are decided differently per tariff
+## How the 6 digits are decided
 
-- **The US keeps the v0.7.0 answers.** With the core calibration alone, the share of English product names that get a 6-digit confidence of 0.9 or more fell to about half of v0.7.0 (measured on development items). The core's 6-digit features leave out the 8- and 10-digit levels, which v0.7.0 drew on. So the US pack decides the 6 digits and their confidence the v0.7.0 way. On the English development rows (1,791), first-turn US responses (top-1, alternates, scores, confidence) match the v0.7.0 release character for character (`v0.9.0` changed only Stage-2 `heading6` option ordering to `sum6`). Japanese input is the exception: there the core decides the 6 digits (see below).
-- **The EU leaves the 6 digits to the core.** With the core frozen, the EU 8- and 10-digit levels are trained only on UK rulings (which cover only part of the EU tree); summing leaf scores would shift 6-digit choices and confidence. So the 6 digits come from the core's trained 2-, 4- and 6-digit levels alone, keeping 6-digit accuracy and calibration unchanged.
-- **Trade-offs**: for the same input, the US and the EU (and the no-pack answer) can give different 6 digits; on the English development rows they differed for `13.3%` (238 of 1,791) (for Japanese input every country uses the core's 6 digits, so they agree).
-- **Where each way does better** (6-digit top-1 on development items):
+**The same item gets the same 6 digits and the same confidence for every tariff, and also with no pack.** The first 6 digits are the internationally shared part of the code, so there is no reason to answer differently per country. Adding a country only means adding nodes below the 6 digits.
 
-  | | Core (no pack, EU) | v0.7.0 way (US) |
-  |---|---|---|
-  | English e-commerce titles (344 items) | 0.590 | 0.599 |
-  | US rulings (1,447 rows) | 0.602 | 0.609 |
-  | Japanese customs items, in Japanese (858 items × 3 formats) | 0.796 | 0.756 |
-  | UK rulings (283 held-out) | 0.700 | 0.678 |
-
-  On English US items the v0.7.0 way is slightly better and gives more confidence of 0.9 or more; on Japanese text and UK rulings the core is better. Deciding the 6 digits the v0.7.0 way for every tariff was measured and not adopted, because it lowered Japanese and the EU 8 and 10 digits.
-- **For Japanese input the core decides, also for the US.** As the table shows, the core does better on Japanese, so input whose characters are at least 20% kana and kanji gets the core's 6 digits and confidence with the US pack too (on the development rows, the kana and kanji share is at most 0.034 in English rows and at least 0.477 in Japanese rows). Chinese text also falls in this share (its accuracy has not been measured).
+- **Rule**: only the 2-, 4- and 6-digit levels decide; the 8- and 10-digit levels are not used. Those nodes differ per country, and so does the number of items available to train them, so mixing them in would make the 6 digits depend on the country.
+- **One exception**: when a tariff does not have the core's 6 digits. Then the answer is the highest-scoring 6-digit code that the tariff does have. (The current US and EU schedules both hold every 6-digit code of the core, so this does not happen today.)
+- **Up to `v0.11.0`**, English input to the US pack was the one case that used the sum over 10-digit leaves for the 6 digits too, because deciding with the core alone gave fewer items a confidence of 0.9 or more (as measured for `v0.8.0`). As a result, the US and EU 6 digits differed on `13.3%` of the English development rows. With a core that has no `decode` mark (earlier versions), today's executable still answers the earlier way.
 
 ## The EU 8- and 10-digit levels
 
@@ -191,7 +185,7 @@ The core (the 24-layer reader and the 2-, 4- and 6-digit nodes) stays frozen; fr
 |---|---|---|
 | Watch (`.github/workflows/watch.yml`) | job `watch`, daily: saves new USITC versions to `releases/` and `diffs/` | job `eu-watch`, every Monday and on 2 January (yearly CN changes take effect on 1 January): saves `releases/eu/XI-<date>.json.gz` and `diffs/eu/` only when product lines changed |
 | Rebuild (job `rebuild`) | `hts/split.py rebuild`: turns the pack back into a single bundle (`join`), moves it to the new tree with `rev_update.py update --strategy blend`, and splits it again; nodes and leaves with the same code keep their vectors | `hts/split.py rebuild`: for a trained EU pack (`q146`), keeps surviving and renamed nodes' trained vectors (with `alpha8`/`alpha10` scaling), `node.bias`, disabled `doc_leaf`, and `calib2`, and initializes added nodes with `blend` (parent + official text) and learned structure-prior biases (untrained `v0.8.0` packs fall back to `--strategy parent --fresh-levels 8,10 --bmx-hs6 b2`) |
-| Checks (`hts/rev_verify.py pack`) | the core is unchanged, the leaves equal the new tree, the executable and WebAssembly agree, and more; because added or removed leaves can move the 6 digits, it reports how many first answers are kept | all of that, plus the 6-digit answers and confidence must match the previous pack exactly (the core decides them) |
+| Checks (`hts/rev_verify.py pack`) | the core is unchanged, the leaves equal the new tree, the executable and WebAssembly agree, the 6-digit answers and confidence match the previous pack exactly (the core decides them), and more; it also reports how many 10-digit first answers are kept | the same |
 
 - **The core does not change.** A revision rebuilds only that tariff's pack (`tariff-<name>.json`, `.bin`). If the checks pass, it goes to a draft release (`<base version>-hts-<schedule version>`), and a person decides whether to publish it. On publishing, `.github/workflows/wheels.yml` puts `zeiban-tariff-<name>` `<base version>.post<n>` on PyPI and publishes `<base version>-hts.<n>` to npm directly via Trusted Publishing.
 
@@ -201,7 +195,7 @@ The core (the 24-layer reader and the 2-, 4- and 6-digit nodes) stays frozen; fr
 |---|---|---|
 | Files | one `zeiban.bin` (81.2 MB, US only) | core 65.9 MB + tariff packs (US 6.3 MB, EU 5.8 MB) |
 | Tariffs | US | US and EU (chosen per request with `tariff`; a list gives both) |
-| US answers | — | English first-turn answers (top-1, alternates, scores, confidence): identical to v0.7.0 (`v0.9.0` updated Stage-2 `heading6` ordering to `sum6`); Japanese input: the core decides the 6 digits |
+| US answers | — | up to `v0.11.0`, English first-turn answers (top-1, alternates, scores, confidence) are identical to v0.7.0 (`v0.9.0` updated Stage-2 `heading6` ordering to `sum6`); in later versions the core decides the 6 digits for every tariff |
 | Plain `pip install zeiban` | US 10 digits | 6 digits (`zeiban[us]` for US 10 digits) |
 | Questions after the 6 digits are settled | 10 digits | Same for the US; for the EU, 8 digits first when there are at least two 8-digit nodes |
 | Rebuild on a revision | the whole bundle | that tariff's pack only |
