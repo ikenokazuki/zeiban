@@ -422,34 +422,40 @@ def read_postings(ptr, post):
 
 
 def read_sections(man, raw):
-    """目録と中身 → 区画の名前から並びを読む関数。圧縮したコア（目録の "format": 2。書き手は hts/pack_core.py）も、もとの区画の名前と並びで読める。
+    """目録と中身 → 区画の名前から並びを読む関数。圧縮した一式（書き手は hts/pack_core.py。コアの目録の "format": 2 か 3）も、もとの区画の名前と並びで読める。
     圧縮していない区画は写さない。圧縮した区画は、初めて読むときに展開して覚えておく。関数の names は、もとの区画の名前の並び。"""
-    if man.get('format') not in (None, 2, 'zeiban-tariff'):
+    if man.get('format') not in (None, 2, 3, 'zeiban-tariff'):
         raise ValueError(f"この版の zeiban では読めない一式（format {man['format']}）。zeiban を新しくする")
     ss, cache = man['sections'], {}
 
-    def plain(name):
+    def stored(name):
+        """置いてある区画の並び（zlib で縮めた区画は、展開して、もとの型と形にしたもの）"""
         s = ss[name]
-        return np.frombuffer(raw, s['dtype'], int(np.prod(s['shape'])), s['offset']).reshape(s['shape'])
+        if s.get('codec') != 'zlib':
+            return np.frombuffer(raw, s['dtype'], int(np.prod(s['shape'])), s['offset']).reshape(s['shape'])
+        z = zlib.decompressobj()
+        b = z.decompress(bytes(raw[s['offset']:s['offset'] + s['size']]), s['raw'])
+        if len(b) != s['raw'] or z.decompress(z.unconsumed_tail, 1) or not z.eof:
+            raise ValueError(f'区画 {name} が壊れている')
+        if 'shuffle' in s:                                                             # 同じ位のバイトを集めて並べてあるので、数ごとに戻す
+            b = np.frombuffer(b, np.uint8).reshape(s['shuffle'], -1).T.tobytes()
+        a = np.frombuffer(b, s['dtype'])
+        return a if man.get('format') == 2 else a.reshape(s['shape'])                  # format 2 の品名の shape は、縮めたあとの大きさ
 
     def sec(name):
         if name in cache:
             return cache[name]
-        if name.startswith('bmx.') and 'bmx.post' in ss and name in ('bmx.ptr', 'bmx.doc', 'bmx.tf', 'bmx.big'):
-            cache.update(read_postings(plain('bmx.ptr'), plain('bmx.post')))
+        if name in ('bmx.ptr', 'bmx.doc', 'bmx.tf', 'bmx.big') and 'bmx.post' in ss:
+            cache.update(read_postings(stored('bmx.ptr'), stored('bmx.post')))
             return cache[name]
         codec = ss[name].get('codec')
         if codec is None:
-            return plain(name)
+            return stored(name)
         if codec == 'zlib':
-            z = zlib.decompressobj()
-            b = z.decompress(plain(name).tobytes(), ss[name]['raw'])
-            if len(b) != ss[name]['raw'] or z.decompress(z.unconsumed_tail, 1) or not z.eof:
-                raise ValueError(f'区画 {name} が壊れている')
-            cache[name] = np.frombuffer(b, np.uint8)
+            cache[name] = stored(name)
         elif codec == 'huff8-rows':
             n = ss[name + '.s']['shape'][0]
-            cache[name] = huff_rows(plain(name + '.len'), plain(name + '.ptr'), plain(name), ss[name]['raw'] // n)
+            cache[name] = huff_rows(stored(name + '.len'), stored(name + '.ptr'), stored(name), ss[name]['raw'] // n)
         else:
             raise ValueError(f'区画 {name} の圧縮の形 {codec} を、この版の zeiban では読めない')
         return cache[name]

@@ -60,6 +60,7 @@ mod vision;
 
 use anyhow::{bail, Context, Result};
 use enc::D;
+use rayon::prelude::*;
 use serde_json::{json, Value};
 #[cfg(not(target_arch = "wasm32"))]
 use std::{
@@ -67,6 +68,7 @@ use std::{
     path::Path,
     time::Instant,
 };
+use std::collections::HashMap;
 
 #[cfg(target_endian = "big")]
 compile_error!("一式の数はリトルエンディアンで書いてある（マップしたまま読むので、ビッグエンディアンの台では読めない）");
@@ -77,6 +79,7 @@ const NONE: u16 = 0xFFFF; // tok.term: 語彙の点に使わない片
 pub struct Bundle {
     map: &'static [u8],
     pub man: Value,
+    inflated: HashMap<String, &'static [u8]>, // zlib で縮めてある区画を、読み込むときに展開したもの
 }
 
 pub trait Num: Copy {
@@ -103,7 +106,15 @@ impl Bundle {
         if man["bytes"].as_u64() != Some(map.len() as u64) {
             bail!("一式の大きさが目録と合わない");
         }
-        Ok(Box::leak(Box::new(Self { map, man }))) // 終わりまで使うので、解放しない（区画の参照を 'static で持てる）
+        // 区画ごとに展開する（スレッドが使えるときは並べて行う）
+        let secs: Vec<_> = man["sections"].as_object().context("目録の sections")?.iter().collect();
+        let open = |&(k, s): &(&String, &Value)| match s["codec"].as_str() {
+            None | Some("huff8-rows") => Ok(None), // huff8-rows は、使う行だけを enc_g.rs が展開する
+            Some("zlib") => Ok(Some((k.clone(), inflate(s, map).with_context(|| format!("{k} 区画が壊れている"))?))),
+            Some(c) => bail!("{k} 区画の圧縮の形 {c} を、この版の zeiban では読めない"),
+        };
+        let inflated = secs.par_iter().filter_map(|x| open(x).transpose()).collect::<Result<_>>()?;
+        Ok(Box::leak(Box::new(Self { map, man, inflated }))) // 終わりまで使うので、解放しない（区画の参照を 'static で持てる）
     }
 
     // 本体の中身の指紋（国の小包と画像パックの coreSha256 と照らす値）。縮めた本体では、縮める前のもの
@@ -115,24 +126,12 @@ impl Bundle {
         self.man["sections"][name].is_object()
     }
 
-    // 改行で区切った文の区画 → 文の並び。区画の無い一式では空。目録の "codec": "zlib" なら展開する（hts/pack_core.py）
+    // 改行で区切った文の区画 → 文の並び。区画の無い一式では空
     fn lines(&'static self, name: &str) -> Result<Vec<&'static str>> {
         if !self.has(name) {
             return Ok(Vec::new());
         }
-        let s = &self.man["sections"][name];
-        let b: &'static [u8] = match s["codec"].as_str() {
-            None => self.get(name),
-            Some("zlib") => {
-                let raw = s["raw"].as_u64().filter(|&n| n < 1 << 28).with_context(|| format!("目録の {name}.raw"))? as usize;
-                match miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(self.get(name), raw) {
-                    Ok(v) if v.len() == raw => v.leak(), // 一式と同じく、終わりまで使う
-                    _ => bail!("{name} 区画が壊れている"),
-                }
-            }
-            Some(c) => bail!("{name} 区画の圧縮の形 {c} を、この版の zeiban では読めない"),
-        };
-        Ok(std::str::from_utf8(b).with_context(|| format!("{name} 区画が UTF-8 でない"))?.split('\n').collect())
+        Ok(std::str::from_utf8(self.get(name)).with_context(|| format!("{name} 区画が UTF-8 でない"))?.split('\n').collect())
     }
 
     // 区画を型つきの並びとして読む（写さない）
@@ -140,11 +139,44 @@ impl Bundle {
         let s = &self.man["sections"][name];
         assert!(s["dtype"] == T::DTYPE, "区画 {name} が無いか、型が違う");
         let (at, n) = (s["offset"].as_u64().unwrap() as usize, s["size"].as_u64().unwrap() as usize);
+        let raw = self.inflated.get(name).copied().unwrap_or_else(|| &self.map[at..at + n]);
         // SAFETY: 数の型はどのビットの並びも有効。前後に余りが出ない（境界がそろっている）ことは下で確かめる
-        let (a, b, c) = unsafe { self.map[at..at + n].align_to::<T>() };
+        let (a, b, c) = unsafe { raw.align_to::<T>() };
         assert!(a.is_empty() && c.is_empty(), "区画 {name} の境界");
         b
     }
+}
+
+// zlib で縮めた区画の中身（書き手は hts/rev_update.py の zlib_form）。目録の raw = もとの大きさ。shuffle（1 つの数のバイト数）があれば、
+// 同じ位のバイトを集めて並べてあるので、数ごとに戻す。get が型つきで読めるよう 8 バイトの境界に置き、終わりまで使う（解放しない）
+fn inflate(s: &Value, map: &[u8]) -> Result<&'static [u8]> {
+    let num = |k: &str| s[k].as_u64().map(|x| x as usize).with_context(|| format!("目録の {k}"));
+    let (at, n, raw) = (num("offset")?, num("size")?, num("raw")?);
+    let z = at.checked_add(n).and_then(|e| map.get(at..e)).context("位置")?;
+    if raw >= 1 << 28 {
+        bail!("もとの大きさ");
+    }
+    let buf: &'static mut [u64] = vec![0u64; raw.div_ceil(8)].leak();
+    // SAFETY: u64 の並びを、同じ場所のバイトの並びとして使う（境界は常にそろい、どのビットの並びも有効）
+    let out: &'static mut [u8] = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast(), raw) };
+    let fill = |to: &mut [u8]| matches!(miniz_oxide::inflate::decompress_slice_iter_to_slice(to, std::iter::once(z), true, false), Ok(k) if k == raw);
+    let ok = match s["shuffle"].as_u64().unwrap_or(1) as usize {
+        1 => fill(out),
+        w if w <= 8 && w > 0 && raw % w == 0 => {
+            let mut t = vec![0u8; raw];
+            let ok = fill(&mut t);
+            let m = raw / w;
+            for (i, x) in out.chunks_exact_mut(w).enumerate() {
+                x.iter_mut().enumerate().for_each(|(j, y)| *y = t[j * m + i]);
+            }
+            ok
+        }
+        _ => false,
+    };
+    if !ok {
+        bail!("展開できない");
+    }
+    Ok(out)
 }
 
 // numpy の和（pairwise sum）と同じ足し方。BMX の ebar を Python の実装と同じ値にする
@@ -814,8 +846,8 @@ impl Model {
     }
 
     fn from_bundle(b: &'static Bundle, #[cfg(not(target_arch = "wasm32"))] dir: std::path::PathBuf) -> Result<Self> {
-        // 目録の format: 無ければもとの形。2 は、索引・語の埋め込み・品名を縮めた形（hts/pack_core.py）
-        if !matches!(&b.man["format"], Value::Null) && b.man["format"].as_u64() != Some(2) {
+        // 目録の format: 無ければもとの形。2 と 3 は縮めた形（hts/pack_core.py。3 は、読み手の重みのほかの縮む区画も zlib）
+        if !matches!(&b.man["format"], Value::Null) && !matches!(b.man["format"].as_u64(), Some(2 | 3)) {
             bail!("この版の zeiban では読めない一式（format {}）。zeiban を新しくする", b.man["format"]);
         }
         let num = |k: &str| b.man[k].as_u64().map(|x| x as usize).with_context(|| format!("目録の {k}"));
@@ -2272,6 +2304,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_inflate() {
+        let nums: Vec<u32> = (0..1000).map(|i| i * 7).collect();
+        let raw: Vec<u8> = nums.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let planes: Vec<u8> = (0..4).flat_map(|j| raw.iter().skip(j).step_by(4).copied()).collect();
+        let z = |b: &[u8]| miniz_oxide::deflate::compress_to_vec_zlib(b, 6);
+        let (a, b) = (z(&raw), z(&planes));
+        let map: &'static [u8] = [&a[..], &b[..]].concat().leak();
+        let sec = |at: usize, n: usize, raw: usize| json!({ "offset": at, "size": n, "raw": raw });
+        assert_eq!(inflate(&sec(0, a.len(), 4000), map).unwrap(), &raw[..]);
+        let mut s = sec(a.len(), b.len(), 4000);
+        s["shuffle"] = json!(4);
+        let man = json!({ "bytes": map.len(), "sections": { "x": s.clone() } });
+        let mut m2 = man.clone();
+        for (k, v) in [("codec", json!("zlib")), ("dtype", json!("uint32"))] {
+            m2["sections"]["x"][k] = v;
+        }
+        assert_eq!(Bundle::from_parts(m2.clone(), map).unwrap().get::<u32>("x"), &nums[..]);
+        // 大きさの違い・割り切れない shuffle・位置の外・壊れた中身・知らない圧縮の形は、エラーになる
+        assert!(inflate(&sec(0, a.len(), 3999), map).is_err() && inflate(&sec(0, a.len(), 4001), map).is_err());
+        assert!(inflate(&sec(map.len(), 8, 4000), map).is_err() && inflate(&sec(3, a.len(), 4000), map).is_err());
+        s["shuffle"] = json!(3);
+        assert!(inflate(&s, map).is_err());
+        m2["sections"]["x"]["codec"] = json!("lz4");
+        assert!(Bundle::from_parts(m2, map).is_err());
+    }
+
     // 縮めたコアの全部の語・行・品名が、もとのコアと同じ: ZEIBAN_RAW=<もと> ZEIBAN_PACKED=<縮めた形> cargo test --release packed_core -- --ignored
     #[test]
     #[ignore = "コアのフォルダが 2 つ要る"]
@@ -2279,8 +2338,23 @@ mod tests {
         let dir = |k: &str| std::path::PathBuf::from(std::env::var(k).unwrap());
         let (a, b) = (Bundle::open(&dir("ZEIBAN_RAW"), "zeiban").unwrap(), Bundle::open(&dir("ZEIBAN_PACKED"), "zeiban").unwrap());
         assert_eq!(Bundle::core_sha(&a.man), Bundle::core_sha(&b.man));
-        for k in ["label", "label_ja"] {
-            assert!(a.lines(k).unwrap() == b.lines(k).unwrap(), "{k}");
+        // 形を変えていない区画は、バイト単位で同じ（コアと、両方のフォルダにある小包）
+        let bytes = |m: &Bundle, k: &str| {
+            let s = &m.man["sections"][k];
+            let (at, n) = (s["offset"].as_u64().unwrap() as usize, s["size"].as_u64().unwrap() as usize);
+            m.inflated.get(k).copied().unwrap_or(&m.map[at..at + n]).to_vec()
+        };
+        let same = |a: &Bundle, b: &Bundle| {
+            let mut n = 0;
+            for k in b.man["sections"].as_object().unwrap().keys().filter(|k| !["bmx.ptr", "bmx.post", "g.emb", "g.emb.len", "g.emb.ptr"].contains(&k.as_str())) {
+                assert!(bytes(a, k) == bytes(b, k), "{k}");
+                n += 1;
+            }
+            n
+        };
+        assert!(same(a, b) > 100);
+        for t in ["tariff-us", "tariff-eu"] {
+            assert!(same(Bundle::open(&dir("ZEIBAN_RAW"), t).unwrap(), Bundle::open(&dir("ZEIBAN_PACKED"), t).unwrap()) >= 9);
         }
         let (ma, mb) = (Model::from_bundle(a, dir("ZEIBAN_RAW")).unwrap(), Model::from_bundle(b, dir("ZEIBAN_PACKED")).unwrap());
         for w in 0..ma.bmx.ptr.len() - 1 {

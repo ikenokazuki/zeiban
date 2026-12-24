@@ -1,20 +1,21 @@
-"""コア（zeiban.bin・zeiban.json）を、答えを変えずに縮めて配布の形（目録の "format": 2）にする。もとの形にも戻せる。
+"""配る一式（コア zeiban.json・.bin と、国の小包 tariff-<国>.json・.bin）を、答えを変えずに縮める。もとの形にも戻せる。
 
-    python hts/pack_core.py <もとのコアのフォルダ> <出力のフォルダ>
-    python hts/pack_core.py unpack <配布の形のコアのフォルダ> <出力のフォルダ>
+    python hts/pack_core.py <もとのフォルダ> <出力のフォルダ>        （コアと、同じフォルダにある小包）
+    python hts/pack_core.py unpack <縮めた一式のフォルダ> <出力のフォルダ>
     python hts/pack_core.py demo
 
-縮めるのは 3 つ。ほかの区画は、そのまま置く:
+コア（目録の "format": 3）:
   語の索引（bmx.doc・bmx.tf・bmx.big → bmx.post）: 語ごとに、文書の番号の差を可変長で並べる。bmx.ptr は、件数ではなくバイトの位置になる。
   語の埋め込み（g.emb）: 1 語（1 行）ずつの Huffman の流れ。符号の長さの表は全体で 1 つ（g.emb.len）、行の位置は g.emb.ptr。使う語だけを展開できる。
-  品名（label・label_ja）: zlib。
-目録の sha256・bytes は縮めたあとのファイルのもの。rawSha256・rawBytes は、もとの zeiban.bin のもの（画像パックの coreSha256 は、こちらと照らす）。
-書いたあとに読み直し、もとの zeiban.bin とバイト単位で同じものに戻ることを確かめる（戻らなければ、何も残さずに止まる）。
-道具（split.py・rev_update.py など）は、もとの形を作る。改訂の小包は、どちらの形のコアからも同じものができる。
+コアの残りの区画と小包: 縮むものだけ zlib（rev_update.py の zlib_form）。読み込むときに 1 回だけ展開する。読み手の重みは縮めない。
+目録の sha256・bytes は縮めたあとのファイルのもの。rawSha256・rawBytes は、もとの .bin のもの（小包と画像パックの coreSha256 は、こちらと照らす）。
+書いたあとに読み直し、もとの .bin とバイト単位で同じものに戻ることを確かめる（戻らなければ、何も残さずに止まる）。
+道具（split.py・rev_update.py など）は、もとの形を作る。改訂の小包（split.py の write_pack）は、format 3 のコアに合わせるときだけ縮める。
 読み手: rs/src/main.rs・rs/src/enc_g.rs・py/zeiban.py（read_sections）。
 """
 import hashlib
 import json
+import shutil
 import sys
 import tempfile
 import zlib
@@ -71,12 +72,13 @@ def rows(emb) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     return lens, ptr.astype(np.uint32), np.packbits(bits, bitorder='little')
 
 
-def pack(src: Path, out: Path) -> dict:
-    man = json.loads((src / 'zeiban.json').read_text(encoding='utf-8'))
+def pack(src: Path, out: Path, stem: str = 'zeiban') -> dict:
+    """目録 <stem>.json と中身を縮めて out に書く。"""
+    man = json.loads((src / f'{stem}.json').read_text(encoding='utf-8'))
     raw = (src / man['file']).read_bytes()
-    assert 'format' not in man, 'もう配布の形になっている'
-    assert hashlib.sha256(raw).hexdigest() == man['sha256'] and len(raw) == man['bytes'], 'もとのコアが目録と合わない'
-    assert len(man['n_nodes']) == 3, '分けた形のコアだけ'
+    assert not [k for k in PACKED_KEYS if k in man and man[k] != 'zeiban-tariff'], 'もう縮めた形になっている'
+    assert hashlib.sha256(raw).hexdigest() == man['sha256'] and len(raw) == man['bytes'], '中身が目録と合わない'
+    assert stem != 'zeiban' or len(man['n_nodes']) == 3, '分けた形のコアだけ'
     sec, S, extra = read_all(man, raw), {}, {}
     for k, a in sec.items():
         if k == 'g.emb':
@@ -84,45 +86,45 @@ def pack(src: Path, out: Path) -> dict:
             extra[k] = {'codec': 'huff8-rows', 'raw': a.size}
         elif k == 'bmx.ptr':
             S[k], S['bmx.post'] = postings(a, sec['bmx.doc'], sec['bmx.tf'], sec['bmx.big'])
-        elif k in ('label', 'label_ja'):
-            S[k] = np.frombuffer(zlib.compress(a.tobytes(), 9), np.uint8)
-            extra[k] = {'codec': 'zlib', 'raw': a.size}
         elif k not in ('bmx.doc', 'bmx.tf', 'bmx.big'):
             S[k] = a
     assert src.resolve() != out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     part = out / (man['file'] + '.part')
     try:
-        ss, size, sha = write_sections(part, S)
+        ss, size, sha = write_sections(part, S, squeeze=True)
         for k, x in extra.items():
             ss[k].update(x)
-        new = {**man, 'format': 2, 'bytes': size, 'sha256': sha, 'rawBytes': len(raw), 'rawSha256': man['sha256'], 'sections': ss}
+        new = {**man, **({'format': 3} if stem == 'zeiban' else {}), 'bytes': size, 'sha256': sha, 'rawBytes': len(raw), 'rawSha256': man['sha256'], 'sections': ss}
         with tempfile.TemporaryDirectory(dir=out) as td:
             write_raw(new, part.read_bytes(), Path(td) / 'back')
         part.replace(out / man['file'])
     finally:
         part.unlink(missing_ok=True)
-    (out / 'zeiban.json').write_text(json.dumps(new, ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
+    (out / f'{stem}.json').write_text(json.dumps(new, ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
     return {'bytes': size, 'rawBytes': len(raw), 'sha256': sha, 'rawSha256': man['sha256']}
 
 
 def write_raw(man: dict, raw: bytes, path: Path) -> dict:
-    """配布の形 → もとの zeiban.bin を path に書く。もとの sha256 と違えば止まる。戻り値は、もとの目録の sections。"""
+    """縮めた形 → もとの .bin を path に書く。もとの sha256 と違えば止まる。戻り値は、もとの目録の sections。"""
     ss, size, sha = write_sections(path, read_all(man, raw))
-    assert (size, sha) == (man['rawBytes'], man['rawSha256']), 'もとの zeiban.bin に戻らない'
+    assert (size, sha) == (man['rawBytes'], man['rawSha256']), 'もとの .bin に戻らない'
     return ss
 
 
-def unpack(src: Path, out: Path) -> dict:
-    man = json.loads((src / 'zeiban.json').read_text(encoding='utf-8'))
-    assert man.get('format') == 2, '配布の形のコアでない'
+def unpack(src: Path, out: Path, stem: str = 'zeiban') -> dict:
+    man = json.loads((src / f'{stem}.json').read_text(encoding='utf-8'))
     raw = (src / man['file']).read_bytes()
-    assert hashlib.sha256(raw).hexdigest() == man['sha256'], 'コアが目録と合わない'
+    assert hashlib.sha256(raw).hexdigest() == man['sha256'], '中身が目録と合わない'
     assert src.resolve() != out.resolve()
     out.mkdir(parents=True, exist_ok=True)
+    if 'rawSha256' not in man:                 # 縮めていない小包（v0.11.0 まで）は、そのまま写す
+        for f in (f'{stem}.json', man['file']):
+            shutil.copy2(src / f, out / f)
+        return {'bytes': man['bytes'], 'sha256': man['sha256']}
     ss = write_raw(man, raw, out / man['file'])
-    new = {**{k: v for k, v in man.items() if k not in PACKED_KEYS}, 'bytes': man['rawBytes'], 'sha256': man['rawSha256'], 'sections': ss}
-    (out / 'zeiban.json').write_text(json.dumps(new, ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
+    new = {**{k: v for k, v in man.items() if k not in PACKED_KEYS or v == 'zeiban-tariff'}, 'bytes': man['rawBytes'], 'sha256': man['rawSha256'], 'sections': ss}
+    (out / f'{stem}.json').write_text(json.dumps(new, ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
     return {'bytes': new['bytes'], 'sha256': new['sha256']}
 
 
@@ -139,20 +141,25 @@ def demo() -> None:
         'g.emb': np.clip(rng.normal(128, 30, (300, 256)), 0, 255).astype(np.uint8), 'g.emb.s': rng.random(300, np.float32),
         'label': np.frombuffer('馬\nHorses > Other\n'.encode() * 50, np.uint8), 'label_ja': np.frombuffer('生きている動物\n'.encode() * 50, np.uint8),
         'bmx.ptr': ptr, 'bmx.doc': doc, 'bmx.tf': np.where(cnt > 255, 0, cnt).astype(np.uint8), 'bmx.big': np.stack([pos, cnt[pos]], 1).astype(np.uint32),
-        'bmx.len': np.arange(n_docs, dtype=np.uint32),
+        'bmx.len': np.arange(n_docs, dtype=np.uint32), 'tok.score': np.linspace(-20, 0, 4000).astype(np.float32).astype(np.float64), 'g.q_proj': np.zeros((200, 100), np.uint8),
     }
+    T = {'node4': np.zeros((500, 128), np.uint8), 'node4.n': rng.random(500, np.float32), 'leaf_path': np.arange(10000, dtype=np.uint16).reshape(2000, 5), 'units': np.zeros(0, np.uint8)}
     with tempfile.TemporaryDirectory() as td:
         a, b, c = (Path(td) / x for x in 'abc')
         a.mkdir()
         ss, size, sha = write_sections(a / 'zeiban.bin', S)
         (a / 'zeiban.json').write_text(json.dumps({'file': 'zeiban.bin', 'n_nodes': [1, 1, 1], 'bytes': size, 'sha256': sha, 'sections': ss}, ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
-        r = pack(a, b)
-        assert r['bytes'] < size and sorted(p.name for p in b.iterdir()) == ['zeiban.bin', 'zeiban.json']
-        unpack(b, c)
-        assert all((a / f).read_bytes() == (c / f).read_bytes() for f in ('zeiban.bin', 'zeiban.json'))
+        ss, tb, th = write_sections(a / 'tariff-xx.bin', T)
+        (a / 'tariff-xx.json').write_text(json.dumps({'format': 'zeiban-tariff', 'file': 'tariff-xx.bin', 'bytes': tb, 'sha256': th, 'sections': ss}, ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
+        r = both(pack, a, b)['zeiban']
+        assert r['bytes'] < size and sorted(p.name for p in b.iterdir()) == ['tariff-xx.bin', 'tariff-xx.json', 'zeiban.bin', 'zeiban.json']
+        both(unpack, b, c)
+        assert all(p.read_bytes() == (c / p.name).read_bytes() for p in a.iterdir())
+        ms = {f: json.loads((b / f'{f}.json').read_text(encoding='utf-8'))['sections'] for f in ('zeiban', 'tariff-xx')}
+        assert ms['zeiban']['tok.score']['shuffle'] == 8 and ms['tariff-xx']['leaf_path']['codec'] == 'zlib' and not [k for k in ('g.q_proj', 'units') if 'codec' in {**ms['zeiban'], **ms['tariff-xx']}[k]]
         man, raw = json.loads((b / 'zeiban.json').read_text(encoding='utf-8')), (b / 'zeiban.bin').read_bytes()
         broken = 0
-        for k in ('g.emb', 'g.emb.len', 'g.emb.ptr', 'bmx.ptr', 'bmx.post', 'label'):       # 壊れた区画は、ValueError か zlib.error で止まるか、違う値になる（ほかの落ち方をしない）
+        for k in ('g.emb', 'g.emb.len', 'g.emb.ptr', 'bmx.ptr', 'bmx.post', 'label', 'tok.score'):       # 壊れた区画は、ValueError か zlib.error で止まるか、違う値になる（ほかの落ち方をしない）
             for _ in range(20):
                 x, s = bytearray(raw), man['sections'][k]
                 x[s['offset'] + int(rng.integers(s['size']))] ^= 1 << int(rng.integers(8))
@@ -165,14 +172,19 @@ def demo() -> None:
     print('pack_core demo ok', {'size': (size, r['bytes']), 'broken': broken})
 
 
+def both(f, src: Path, out: Path) -> dict:
+    """コアと、同じフォルダにある小包の全部に f を当てる。"""
+    return {p.stem: f(src, out, p.stem) for p in [*src.glob('zeiban.json'), *sorted(src.glob('tariff-*.json'))]}
+
+
 def main():
     a = sys.argv[1:]
     if a == ['demo']:
         demo()
     elif len(a) == 3 and a[0] == 'unpack':
-        print(json.dumps(unpack(Path(a[1]), Path(a[2]))))
+        print(json.dumps(both(unpack, Path(a[1]), Path(a[2]))))
     elif len(a) == 2:
-        print(json.dumps(pack(Path(a[0]), Path(a[1]))))
+        print(json.dumps(both(pack, Path(a[0]), Path(a[1]))))
     else:
         sys.exit(__doc__)
 

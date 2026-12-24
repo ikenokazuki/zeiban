@@ -21,6 +21,7 @@ import json
 import re
 import subprocess
 import sys
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -44,6 +45,22 @@ SAME_SCORE = 1e-5                                          # 葉の増減が無�
 KEEP_MIN, AGREE_MIN = 0.5, 0.8                              # 1 位が保たれた割合・実行ファイルと WASM の 1 位の一致の、下限（大きな壊れを止めるための線）
 
 
+def section(raw, s):
+    """区画の中身のバイト列。zlib で縮めた区画は展開する（shuffle = 同じ位のバイトを集めて並べてあるので、数ごとに戻す）。"""
+    b = raw[s['offset']:s['offset'] + s['size']]
+    if s.get('codec') == 'zlib':
+        b, w = zlib.decompress(b), s.get('shuffle', 1)
+        n = len(b) // w
+        b = bytes(b[j * n + i] for i in range(n) for j in range(w)) if w > 1 else b
+    return b
+
+
+def leaves_of(raw, man):
+    """葉の番号の並び"""
+    b, (n, w) = section(raw, man['sections']['leaves']).decode('ascii'), man['sections']['leaves']['shape']
+    return [b[i * w:(i + 1) * w] for i in range(n)]
+
+
 def bundle_leaves(d):
     """一式のフォルダ → (目録, 葉の番号の並び)。目録の大きさと sha256 が zeiban.bin と合わない・類か項の文が空なら止める。"""
     man = json.loads((d / 'zeiban.json').read_text(encoding='utf-8'))
@@ -52,11 +69,9 @@ def bundle_leaves(d):
     assert hashlib.sha256(raw).hexdigest() == man['sha256'], 'sha256 が目録と違う'
     s = man['sections'].get('label')
     if s:                                                   # label は 1 行 1 節（類・項・号・8 桁・10 桁の順）。類と項には必ず文がある
-        head = raw[s['offset']:s['offset'] + s['size']].decode('utf-8').split('\n')[:sum(man['n_nodes'][:2])]
+        head = section(raw, s).decode('utf-8').split('\n')[:sum(man['n_nodes'][:2])]
         assert all(head), f"類か項の文が空: {sum(not x for x in head)} 行"
-    s = man['sections']['leaves']
-    n, w = s['shape']
-    return man, [raw[s['offset'] + i * w:s['offset'] + (i + 1) * w].decode('ascii') for i in range(n)]
+    return man, leaves_of(raw, man)
 
 
 def bundle_units(d, man):
@@ -64,9 +79,9 @@ def bundle_units(d, man):
     if 'units' not in man['sections']:
         return None
     raw = (d / man['file']).read_bytes()
-    s, t = man['sections']['units'], man['sections']['leaf_units']
-    kinds = [tuple(u for u in line.split('\t') if u) for line in raw[s['offset']:s['offset'] + s['size']].decode('utf-8').split('\n')]
-    return [kinds[int.from_bytes(raw[i:i + 2], 'little')] for i in range(t['offset'], t['offset'] + t['size'], 2)]
+    s, t = (section(raw, man['sections'][k]) for k in ('units', 'leaf_units'))
+    kinds = [tuple(u for u in line.split('\t') if u) for line in s.decode('utf-8').split('\n')]
+    return [kinds[int.from_bytes(t[i:i + 2], 'little')] for i in range(0, len(t), 2)]
 
 
 def tree_units(recs):
@@ -178,9 +193,7 @@ def pack_leaves(d, tariff):
         raw = (d / m['file']).read_bytes()
         assert len(raw) == m['bytes'] and hashlib.sha256(raw).hexdigest() == m['sha256'], f"{m['file']} の大きさか sha256 が目録と違う"
     assert man['coreTreeId'] == cman['treeId'], '小包がこのコアのものでない（coreTreeId）'
-    s = man['sections']['leaves']
-    n, w = s['shape']
-    return cman, man, [raw[s['offset'] + i * w:s['offset'] + (i + 1) * w].decode('ascii') for i in range(n)]
+    return cman, man, leaves_of(raw, man)
 
 
 def check_pack(a):
@@ -249,10 +262,15 @@ def demo():
     with tempfile.TemporaryDirectory() as td:
         d = Path(td)
         raw = b'\0' * 64 + b'01012100000101290010'
-        man = {'file': 'zeiban.bin', 'bytes': len(raw), 'sha256': hashlib.sha256(raw).hexdigest(), 'htsRelease': 'X', 'sections': {'leaves': {'offset': 64, 'shape': [2, 10]}}}
+        man = {'file': 'zeiban.bin', 'bytes': len(raw), 'sha256': hashlib.sha256(raw).hexdigest(), 'htsRelease': 'X', 'sections': {'leaves': {'offset': 64, 'size': 20, 'shape': [2, 10]}}}
         (d / 'zeiban.bin').write_bytes(raw)
         (d / 'zeiban.json').write_text(json.dumps(man), encoding='utf-8')
         assert bundle_leaves(d)[1] == ['0101210000', '0101290010']
+        # 縮めた区画も同じ並びになる（2 バイトの数は、下の位のバイトを先に集めた形）
+        z = [zlib.compress(x) for x in (raw[64:], b'kg\tNo.\n\nkg', b'\2\0\1' + b'\0\0\0')]
+        zm = {'file': 'z.bin', 'sections': {k: {'codec': 'zlib', 'offset': sum(map(len, z[:i])), 'size': len(z[i]), **x} for i, (k, x) in enumerate((('leaves', {'shape': [2, 10]}), ('units', {}), ('leaf_units', {'shuffle': 2})))}}
+        (d / 'z.bin').write_bytes(b''.join(z))
+        assert leaves_of(b''.join(z), zm) == ['0101210000', '0101290010'] and bundle_units(d, zm) == [('kg',), ('kg', 'No.'), ()]
         (d / 'zeiban.bin').write_bytes(raw[:-1] + b'9')         # 中身が変われば、sha256 で止まる
         try:
             bundle_leaves(d)
