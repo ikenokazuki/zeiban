@@ -196,7 +196,7 @@ def split(src: Path, out: Path, tariff: str = 'us') -> dict:
 
 def join(core_dir: Path, tariff: str, out: Path) -> dict:
     """コアと、コアを作ったときの国の小包（doc_leaf なし = 文書が葉）から、前の 1 つの一式を組み直す（改訂で小包を作り直すときの、rev_update.py update のもと）。
-    split の逆。コアの calib6・treeId・tariffs は落とす（1 つの一式の目録に無い欄）。"""
+    split の逆。コアの calib6・treeId・tariffs は落とす（1 つの一式の目録に無い欄）。コアの decode も落とす（1 つの一式の decode は、木の印）。"""
     cman = json.loads((core_dir / 'zeiban.json').read_text(encoding='utf-8'))
     pman = json.loads((core_dir / f'tariff-{tariff}.json').read_text(encoding='utf-8'))
     craw, praw = (core_dir / cman['file']).read_bytes(), (core_dir / pman['file']).read_bytes()
@@ -235,7 +235,7 @@ def join(core_dir: Path, tariff: str, out: Path) -> dict:
             except OSError:
                 shutil.copy2(f, out / f.name)
     ms, mb, mh = write_sections(out / 'zeiban.bin', sec)
-    man = {k: v for k, v in cman.items() if k not in ('sections', 'bytes', 'sha256', 'treeId', 'calib6', 'tariffs', 'n_nodes', 'file', 'format', 'rawSha256', 'rawBytes')}
+    man = {k: v for k, v in cman.items() if k not in ('sections', 'bytes', 'sha256', 'treeId', 'calib6', 'decode', 'tariffs', 'n_nodes', 'file', 'format', 'rawSha256', 'rawBytes')}
     man.update({k: pman[k] for k in TREE_KEYS if k in pman})
     man.update({'file': 'zeiban.bin', 'bytes': mb, 'sha256': mh, 'n_nodes': nn, 'sections': ms})
     (out / 'zeiban.json').write_text(json.dumps(man, ensure_ascii=False, indent=1) + '\n', encoding='utf-8')

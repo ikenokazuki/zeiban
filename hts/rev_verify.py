@@ -185,8 +185,8 @@ def pack_leaves(d, tariff):
 
 def check_pack(a):
     """split.py rebuild で作った改訂の小包の確かめ。もとのリリース（コアと小包）と比べる。上の 1〜5 に加えて:
-    コアのファイルがもとのリリースと同じ・読み方（decode）がもとの小包と同じ・目録が decode: hs6 の小包（6 桁はコアが決める。EU）では、6 桁の答えと確度が、もとの小包の答えと 1 文字も違わない。
-    decode の無い小包（米国。6 桁も葉の点で決める）は、版の葉の増減で 6 桁も動きうるので、この確かめはしない（1 位が保たれた割合は見る）。"""
+    コアのファイルがもとのリリースと同じ・小包の印（decode）がもとの小包と同じ・6 桁をコアが決める小包（コアか小包の目録が decode: hs6）では、6 桁の答えと確度が、もとの小包の答えと 1 文字も違わない。
+    どちらにも印の無い小包（v0.11.0 までのコアの米国。6 桁も葉の点で決める）は、版の葉の増減で 6 桁も動きうるので、この確かめはしない（1 位が保たれた割合は見る）。"""
     t = a.tariff
     cman0, man0, leaves0 = pack_leaves(a.base, t)
     cman, man, leaves = pack_leaves(a.new, t)
@@ -214,7 +214,7 @@ def check_pack(a):
     n_new, w_new = ask(native, a.new, reqs), ask(wasm, a.new, reqs)
     bad += [f'実行ファイル {x}' for x in sane(n_new, release, tree)] + [f'WASM {x}' for x in sane(w_new, release, tree)]
     keep = diff = agree = None
-    hs6 = man.get('decode') == 'hs6'
+    hs6 = 'hs6' in (cman.get('decode'), man.get('decode'))
     if not bad:
         n_base = ask(native, a.base, reqs)
         six = sum(x.get('sixDigit') != y.get('sixDigit') or x.get('sixDigitConfidence') != y.get('sixDigitConfidence') for x, y in zip(n_base, n_new)) if hs6 else 0
