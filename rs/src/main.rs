@@ -109,7 +109,11 @@ impl Bundle {
         // 区画ごとに展開する（スレッドが使えるときは並べて行う）
         let secs: Vec<_> = man["sections"].as_object().context("目録の sections")?.iter().collect();
         let open = |&(k, s): &(&String, &Value)| match s["codec"].as_str() {
-            None | Some("huff8-rows") => Ok(None), // huff8-rows は、使う行だけを enc_g.rs が展開する
+            // huff8-rows は、使う行だけを enc_g.rs が展開する
+            None | Some("huff8-rows") => match s["offset"].as_u64().zip(s["size"].as_u64()).and_then(|(a, n)| a.checked_add(n)) {
+                Some(e) if e <= map.len() as u64 => Ok(None),
+                _ => bail!("{k} 区画の位置が、一式の外にある"),
+            },
             Some("zlib") => Ok(Some((k.clone(), inflate(s, map).with_context(|| format!("{k} 区画が壊れている"))?))),
             Some(c) => bail!("{k} 区画の圧縮の形 {c} を、この版の zeiban では読めない"),
         };
@@ -975,6 +979,18 @@ impl Model {
         Ok(m)
     }
 
+    // 小包がこのコアのものか（読み込む前に、目録だけで確かめる）
+    fn fits(&self, man: &Value) -> Result<()> {
+        if self.core_id.is_empty() || man["coreTreeId"].as_str() != Some(self.core_id.as_str()) {
+            bail!("小包 {} は、このコアの木（treeId）に合わない", man["tariff"].as_str().unwrap_or("?"));
+        }
+        // 節のベクトルと係数は、コアの重みに合わせて作ってある。木が同じでも、重みの違う版のコアとは組まない（印のあるコアは、指紋の無い前の版の小包も受けない）
+        if man["coreSha256"].as_str().map_or(self.hs6, |x| x != self.core_sha) {
+            bail!("小包 {} と本体の版が違う（同じ版の zeiban-bundle と zeiban-tariff を使う）", man["tariff"].as_str().unwrap_or("?"));
+        }
+        Ok(())
+    }
+
     // 国の木の番号。まだ読んでいない小包は、フォルダの tariff-<国>.json・.bin から読む（WebAssembly では zb_load_tariff で先に渡す）
     fn tree(&mut self, id: &str) -> Result<usize> {
         if let Some(i) = self.trees.iter().position(|t| t.id == id) {
@@ -985,7 +1001,9 @@ impl Model {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(d) = self.pack_dirs().into_iter().find(|d| d.join(format!("tariff-{id}.json")).is_file()) {
-            let tr = Tree::from_bundle(Bundle::open(&d, &format!("tariff-{id}"))?, self)?;
+            let stem = format!("tariff-{id}");
+            self.fits(&serde_json::from_str(&std::fs::read_to_string(d.join(format!("{stem}.json")))?)?)?;
+            let tr = Tree::from_bundle(Bundle::open(&d, &stem)?, self)?;
             if tr.id != id {
                 bail!("小包 tariff-{id} の目録の tariff が {}", tr.id);
             }
@@ -1341,12 +1359,8 @@ impl Tree {
         };
         let fine = n_fine[0] + n_fine[1];
         let pack = skip == 0;
-        if pack && (core.core_id.is_empty() || b.man["coreTreeId"].as_str() != Some(core.core_id.as_str())) {
-            bail!("小包 {} は、このコアの木（treeId）に合わない", b.man["tariff"].as_str().unwrap_or("?"));
-        }
-        // 節のベクトルと係数は、コアの重みに合わせて作ってある。木が同じでも、重みの違う版のコアとは組まない（印のあるコアは、指紋の無い前の版の小包も受けない）
-        if pack && b.man["coreSha256"].as_str().map_or(core.hs6, |x| x != core.core_sha) {
-            bail!("小包 {} と本体の版が違う（同じ版の zeiban-bundle と zeiban-tariff を使う）", b.man["tariff"].as_str().unwrap_or("?"));
+        if pack {
+            core.fits(&b.man)?;
         }
         let tr = Self {
             // 前の 1 つの一式は、目録に tariff が無ければ米国
@@ -2125,6 +2139,7 @@ mod wasm {
         let load = || -> Result<()> {
             let m = MODEL.as_mut().context("zb_load がまだ")?;
             let man: Value = serde_json::from_slice(std::slice::from_raw_parts(man, man_len))?;
+            m.fits(&man)?;
             let tr = Tree::from_bundle(Bundle::from_parts(man, std::slice::from_raw_parts(bin, bin_len))?, m)?;
             if m.trees.iter().any(|t| t.id == tr.id) {
                 bail!("国 {} の小包はもう読んである", tr.id);
