@@ -488,6 +488,15 @@ def group_lse(x, h, n6):
     return mx, sm
 
 
+def six_of_leaves(leaf, h, n6):
+    """葉の点を 6 桁の節 h ごとにまとめた候補 (点, 節)（Zeiban.six と同じ形。点は、同じ 6 桁の葉の確率の和の対数）。絞りの無い葉の点からは、six と同じ点になる。"""
+    mx, sm = group_lse(leaf, h, n6)
+    idx = np.flatnonzero(mx > -np.inf)
+    sc = (mx[idx].astype(np.float64) + np.log(sm[idx])).astype(np.float32)
+    o = np.lexsort((idx, -sc))
+    return sc[o], idx[o]
+
+
 def pick(leaf, n, keep=None):
     """葉の点（-inf は対象の外）から、keep の葉の上位 n 件の番号（点の高い順、同じ点は番号の小さい順）。"""
     ok = leaf > -np.inf
@@ -549,6 +558,10 @@ class Tree:
             self.n_fine = [int(nf[0]), int(nf[1])]
             if not core.core_id or man.get('coreTreeId') != core.core_id:
                 raise ValueError(f"小包 {man.get('tariff', '?')} は、このコアの木（treeId）に合わない")
+            # 節のベクトルと係数は、コアの重みに合わせて作ってある。木が同じでも、重みの違う版のコアとは組まない（印のあるコアは、指紋の無い前の版の小包も受けない）
+            sha = man.get('coreSha256')
+            if core.hs6 if sha is None else sha != core.core_sha:
+                raise ValueError(f"小包 {man.get('tariff', '?')} と本体の版が違う（同じ版の zeiban-bundle と zeiban-tariff を使う）")
         fine = sum(self.n_fine)
         self.id = man.get('tariff') or 'us'                                           # 前の 1 つの一式は、目録に tariff が無ければ米国
         self.release = man.get('htsRelease') or ''
@@ -651,9 +664,12 @@ class Zeiban:
             self.ja, self.ja_share = reader(route['prefix'], encoder / 'ja', route.get('calib'), route.get('calibPrefix')), route['share']
         self.calib = [man['calib'], man['calibPrefix']] if man.get('calib') else None   # 確度の係数（[0] は最初の応答、[1] は prefix つきの呼び直し）。無ければ、合わせ込みをしない
         self.calib2 = man.get('calib2')
-        self.calib6 = man.get('calib6')                                               # 6 桁の確度の係数（分けた形のコア）。最初の英語の応答で、6 桁を hs6 で決めるときだけに使う
+        self.calib6 = man.get('calib6')                                               # 6 桁の確度の係数（分けた形のコア）。prefix の無い応答で、6 桁を hs6 で決めるときだけに使う（日本語用の 2 つ目の層で読んだ入力には使わない）
         self.core_id = '' if mono else man['treeId']
+        self.core_sha = man.get('rawSha256') or man.get('sha256') or ''               # 本体の中身の指紋（縮めた本体では、縮める前のもの）。小包の coreSha256 と照らす
         self.hs6 = decode_hs6(man)                                                    # コアの目録の印: どの木でも、6 桁を 2・4・6 桁の段だけで決める
+        if self.hs6 and not mono and not self.calib6:
+            raise ValueError('目録の decode が hs6 のコアには、6 桁の確度の係数 calib6 が要る')
         self.lam_long = lam_long_of(man)                                              # 語の多い文での λ の倍率
         # BMX の文書ごとの 2・4・6 桁の節の番号。前の 1 つの一式では、葉の道筋（文書 = 葉）
         self.doc_path = (sec('leaf_path').reshape(-1, LEVELS)[:, :3] if mono else sec('doc_path').reshape(-1, 3)).astype(np.int64)
@@ -917,7 +933,7 @@ class Zeiban:
     # 応答（国の木）-----------------------------------------------------------------------------------------
     def respond(self, tr, six, top, leaf, wide, cpool, fixed=0, skip=(), ja=False, confirm=False, guided=False, attr_mode='wsoft', asked_attrs=(), h6_out=None):
         """上位の候補（葉の番号。点は leaf）→ 応答の欄。fixed は呼び手がもう答えた段の数（prefix の桁 ÷ 2）。wide は質問を作る広い候補、cpool は確度の式の m2 を数える広い候補（calib2 の pool 件）。
-        six は、コアの 6 桁の確度（最初の英語の応答で、6 桁を hs6 で決めるとき）。あれば 2・4・6 桁の段の確度はこれにし、8・10 桁の段は 6 桁の確度を超えないようにする。"""
+        six は、6 桁の確度（prefix の無い応答で、6 桁を hs6 で決めるとき）。あれば 2・4・6 桁の段の確度はこれにし、8・10 桁の段は 6 桁の確度を超えないようにする。"""
         temp, tau, lp = self.man['temp'], self.man['tau'], tr.leaf_path
         out = {}
         if not len(top):
@@ -1006,7 +1022,7 @@ class Zeiban:
                         q6['noneOfThese'] = {'label': 'None of these', 'labelJa': 'どれでもない', 'skip': list(skip) + [r[0] for r in reps]}
                     qs.append(q6)
                     emitted = True
-            # Stage 3（6 桁で決める読み方でない木。米国の小包・前の 1 つの一式）: v0.7.0 と同じ（上位 5 葉・どれでもないは無し）
+            # Stage 3（木の目録に decode の印が無い国。米国の小包・前の 1 つの一式）: v0.7.0 と同じ（上位 5 葉・どれでもないは無し）
             if not emitted and fixed < 5 and not tr.hs6:
                 leaves5 = wt[:shortlist]
                 if len(leaves5) > 1:
@@ -1154,7 +1170,7 @@ class Zeiban:
             raise ValueError('tariff は国の名前か、名前の並び')
         rd = self.read(text, lex)
         cand = self.six(rd, prefix, skip)
-        c6 = self.six_conf(cand) if not prefix and not rd['ja'] else None             # 6 桁の確度の係数は、最初の英語の応答だけ
+        c6 = self.six_conf(cand) if not prefix and not rd['ja'] else None             # 6 桁の確度の係数は、prefix の無い応答だけ（日本語用の 2 つ目の層で読んだ入力には使わない）
         ja6 = is_ja(lex, JA6_SHARE)
         o = self.respond6(cand, k, len(prefix) // 2, c6) if not trees else {}
         outs = {}
@@ -1169,7 +1185,11 @@ class Zeiban:
             top, leaf = self.score(rd, tr, hs6, max(k, pool_size, cal), prefix, skip, attr_filters, attr_mode)
             t = {'codes': [str(tr.codes[i]) for i in top[:k]], 'scores': [float(leaf[i]) for i in top[:k]], 'htsRelease': tr.release}
             all_guided = all_guided and guided
-            t.update(self.respond(tr, c6 if hs6 else None, top[:k], leaf, top[:max(k, pool_size)], top[:cal], len(prefix) // 2, skip, rd['ja'],
+            six = c6 if hs6 else None
+            # 属性の答え・8 桁からの skip で葉を絞ったときと、コアの 1 位の 6 桁が国の表に無いときは、残った葉から出し直す（絞る前の確度を、別の 6 桁に付けない）
+            if six and self.hs6 and len(top) and (attr_filters or any(len(x) > 6 for x in skip) or tr.leaf_path[top[0], 2] != cand[1][0]):
+                six = self.six_conf(six_of_leaves(leaf, tr.leaf_path[:, 2], self.n_nodes[2]))
+            t.update(self.respond(tr, six, top[:k], leaf, top[:max(k, pool_size)], top[:cal], len(prefix) // 2, skip, rd['ja'],
                                   item.get('confirm') is True, guided, attr_mode, asked_attrs, h6_out=h6_parts))
             if multi:
                 outs[tr.id] = t
@@ -1271,6 +1291,8 @@ def demo():
     gx = np.array([0.0, -1.0, -np.inf, 2.0], np.float32)
     gm, gs = group_lse(gx, np.array([0, 0, 1, 2]), 4)
     assert list(gm[:3]) == [0.0, -np.inf, 2.0] and abs(gs[0] - (1 + math.exp(-1))) < 1e-12 and gs[1] == 0 and gm[3] == -np.inf
+    ss, sh = six_of_leaves(gx, np.array([0, 0, 1, 2]), 4)                             # 葉の無い 6 桁・全部外した 6 桁は、候補に入らない
+    assert list(sh) == [2, 0] and ss[0] == 2.0 and abs(ss[1] - math.log(1 + math.exp(-1))) < 1e-6
     assert list(pick(np.array([1.0, 3.0, 3.0, -np.inf], np.float32), 3)) == [1, 2, 0]
     assert list(pick(np.array([1.0, 3.0, 3.0, -np.inf], np.float32), 5, np.array([True, False, True, True]))) == [2, 0]
     lc = level_conf([[0.0, 1.0, 0.0, 0.0, 0.0]] * 5, [0.9, 0.8, 0.7, 0.6, 0.5], None, 0.0, 2)

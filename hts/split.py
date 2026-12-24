@@ -87,9 +87,10 @@ def fine_sections(sec: dict, nn: list[int]) -> tuple[dict, dict]:
     return core, pack
 
 
-def write_pack(out: Path, tariff: str, man: dict, pack: dict, tid: str) -> int:
+def write_pack(out: Path, tariff: str, man: dict, pack: dict, core: dict) -> int:
+    """国の小包を書く。core はコアの目録: 木の指紋（coreTreeId）と、重みの指紋（coreSha256。縮めたコアでは、縮める前のもの）を小包に残す。実行系は、違うコアと組もうとすると止まる。"""
     ps, pb, ph = write_sections(out / f'tariff-{tariff}.bin', pack)
-    pman = {'format': 'zeiban-tariff', 'tariff': tariff, 'file': f'tariff-{tariff}.bin', 'bytes': pb, 'sha256': ph, 'coreTreeId': tid, 'n_fine': man['n_nodes'][3:]}
+    pman = {'format': 'zeiban-tariff', 'tariff': tariff, 'file': f'tariff-{tariff}.bin', 'bytes': pb, 'sha256': ph, 'coreTreeId': core['treeId'], 'coreSha256': core.get('rawSha256', core['sha256']), 'n_fine': man['n_nodes'][3:]}
     pman.update({k: man[k] for k in TREE_KEYS if k in man})
     pman['sections'] = ps
     (out / f'tariff-{tariff}.json').write_text(json.dumps(pman, ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
@@ -161,7 +162,7 @@ def pack_other(tree_dir: Path, core_dir: Path, us_dir: Path, us_tree: Path, new_
             b = other_bias(pack, nn[3:], prev['nodeBias']['other8'], prev['nodeBias']['other10'])
             if b.any():
                 pack['node.bias'] = b
-    pb = write_pack(core_dir, tariff, man, pack, tid)
+    pb = write_pack(core_dir, tariff, man, pack, cman)
     return {'pack_bytes': pb, 'docs_mapped': len(pairs), 'leaves_with_docs': int(len(np.unique(doc_leaf[doc_leaf != NONE]))), 'leaves': len(new_leaves)}
 
 
@@ -190,7 +191,7 @@ def split(src: Path, out: Path, tariff: str = 'us') -> dict:
     cman = {k: v for k, v in man.items() if k not in ('sections', 'bytes', 'sha256', 'attrSchema', 'decode', 'nodeBias', 'htsRelease')}
     cman.update({'file': 'zeiban.bin', 'bytes': cb, 'sha256': ch, 'n_nodes': nn[:3], 'treeId': tid, 'sections': cs})
     (out / 'zeiban.json').write_text(json.dumps(cman, ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
-    pb = write_pack(out, tariff, man, pack, tid)
+    pb = write_pack(out, tariff, man, pack, cman)
     return {'core_bytes': cb, 'pack_bytes': pb, 'treeId': tid}
 
 
@@ -496,7 +497,7 @@ def rebuild_trained_pack(
     new_man = {k: pman[k] for k in TREE_KEYS if k in pman and k != 'nodeBias'}
     new_man['htsRelease'] = new_lv['release']
     new_man['n_nodes'] = new_lv['n_nodes']
-    pb = write_pack(out, tariff, new_man, pack, cman['treeId'])
+    pb = write_pack(out, tariff, new_man, pack, cman)
 
     own_list = [p.name[len('tariff-'):-len('.json')] for p in sorted(base.glob('tariff-*.json')) if 'doc_leaf' not in json.loads(p.read_text(encoding='utf-8'))['sections']]
     return {
@@ -692,7 +693,7 @@ def demo() -> None:
             'q146': {'model': 'demo', 'alpha8': a8, 'alpha10': a10, 'docLeafDisabled': True},
             'n_nodes': lv_old['n_nodes'],
         }
-        write_pack(base, 'eu', pman_old, pack_old, tid)
+        write_pack(base, 'eu', pman_old, pack_old, json.loads((base / 'zeiban.json').read_text(encoding='utf-8')))
 
         # 1. 同一木での rebuild: tariff-eu.bin がバイト列まで一致し、q146 を保持・旧 nodeBias を除去
         out1 = root / 'out1'
@@ -701,6 +702,7 @@ def demo() -> None:
         assert r1['update'] == {'born_leaves': 0, 'gone_leaves': 0, 'copied_nodes': n8 + n10, 'zeroshot_nodes': 0}
         m1 = json.loads((out1 / 'tariff-eu.json').read_text(encoding='utf-8'))
         assert m1['q146'] == pman_old['q146'] and 'nodeBias' not in m1
+        assert m1['coreSha256'] == json.loads((out1 / 'zeiban.json').read_text(encoding='utf-8'))['sha256']      # コアの重みの指紋
 
         # 2. 差分木での rebuild_trained_pack: 存続・改番・新設・is_last 反転・alpha スケール・doc_leaf 無効化
         def mock_enc(txt: str) -> np.ndarray:

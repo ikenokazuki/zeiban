@@ -106,8 +106,7 @@ impl Bundle {
         Ok(Box::leak(Box::new(Self { map, man }))) // 終わりまで使うので、解放しない（区画の参照を 'static で持てる）
     }
 
-    // 本体の中身の指紋（画像パックの coreSha256 と照らす値）。縮めた本体では、縮める前のもの
-    #[cfg(not(target_arch = "wasm32"))]
+    // 本体の中身の指紋（国の小包と画像パックの coreSha256 と照らす値）。縮めた本体では、縮める前のもの
     pub fn core_sha(man: &Value) -> &str {
         man["rawSha256"].as_str().or(man["sha256"].as_str()).unwrap_or("")
     }
@@ -600,13 +599,12 @@ struct Model {
     alt: Option<Alt>,                  // 日本語の入力を読む 2 つ目の層（目録の route.ja。無い一式では、全部の入力をもとの層で読む）
     code6: Vec<u8>,          // 6 桁の節のコード（6 バイトずつ、節の番号の順）。分けた形のコアは区画 code6、前の 1 つの一式は葉から作る
     hs6_up: Vec<[u16; 2]>,   // 6 桁の節 → その 2・4 桁の節の番号
-    calib6: Option<(usize, [[f64; 4]; 3])>, // 6 桁の確度の係数（目録の calib6 = 候補の数 pool と、2・4・6 桁の段ごとの a・b・c・e）。最初の英語の応答だけに使う
+    calib6: Option<(usize, [[f64; 4]; 3])>, // 6 桁の確度の係数（目録の calib6 = 候補の数 pool と、2・4・6 桁の段ごとの a・b・c・e）。最初の応答だけ（日本語用の 2 つ目の層がある前の一式では、英語の応答だけ）に使う
     core_id: String, // 分けた形のコアの木の指紋（目録の treeId）。小包の coreTreeId と照らす。前の 1 つの一式では空
     trees: Vec<Tree>,                  // 国ごとの木。前の 1 つの一式では、その一式の木 1 つ。分けた形では、要求で初めて名前が出たときに読む
     #[cfg(not(target_arch = "wasm32"))]
     dir: std::path::PathBuf, // 一式のフォルダ（分けた形の小包 tariff-<国>.json・.bin を探す場所）
-    #[cfg(not(target_arch = "wasm32"))]
-    core_sha: String, // 本体の中身の sha256（目録の値）。画像パックの coreSha256 と照らす
+    core_sha: String, // 本体の中身の sha256（目録の値）。国の小包と画像パックの coreSha256 と照らす
     #[cfg(not(target_arch = "wasm32"))]
     vision: Option<vision::Vision>, // 画像パック。写真つきの要求が初めて来たときに読む
 }
@@ -757,6 +755,14 @@ fn group_lse(x: &[f32], leaf_path: &[u16], n6: usize) -> (Vec<f32>, Vec<f64>) {
     (mx, sm)
 }
 
+// 葉の点を 6 桁ごとにまとめた候補（Model::six と同じ形: 点の高い順、同点は番号の小さい順）。点は、同じ 6 桁の葉の確率の和の対数。絞りの無い葉の点からは、six と同じ点になる
+fn six_of_leaves(leaf: &[f32], leaf_path: &[u16], n6: usize) -> Vec<(f32, usize)> {
+    let (mx, sm) = group_lse(leaf, leaf_path, n6);
+    let mut v: Vec<(f32, usize)> = (0..n6).filter(|&h| mx[h] > f32::NEG_INFINITY).map(|h| ((mx[h] as f64 + sm[h].ln()) as f32, h)).collect();
+    v.sort_by(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)));
+    v
+}
+
 // 葉の点（-inf は対象の外）から、keep が真の葉の上位 n 件（点の高い順、同じ点は番号の小さい順）
 fn pick(leaf: &[f32], n: usize, keep: impl Fn(usize) -> bool) -> Vec<(f32, usize)> {
     let mut top: Vec<(f32, usize)> = leaf.iter().enumerate().filter(|&(i, x)| *x > f32::NEG_INFINITY && keep(i)).map(|(i, x)| (*x, i)).collect();
@@ -889,11 +895,13 @@ impl Model {
             trees: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             dir,
-            #[cfg(not(target_arch = "wasm32"))]
             core_sha: Bundle::core_sha(&b.man).to_string(),
             #[cfg(not(target_arch = "wasm32"))]
             vision: None,
         };
+        if m.hs6 && !mono && m.calib6.is_none() {
+            bail!("目録の decode が hs6 のコアには、6 桁の確度の係数 calib6 が要る");
+        }
         if m.scale.len() != 5 || m.lam.len() != 5 || m.doc_path.len() != n_docs * m.doc_stride {
             bail!("段の目盛り・BMX の文書の数が目録と合わない");
         }
@@ -1304,6 +1312,10 @@ impl Tree {
         if pack && (core.core_id.is_empty() || b.man["coreTreeId"].as_str() != Some(core.core_id.as_str())) {
             bail!("小包 {} は、このコアの木（treeId）に合わない", b.man["tariff"].as_str().unwrap_or("?"));
         }
+        // 節のベクトルと係数は、コアの重みに合わせて作ってある。木が同じでも、重みの違う版のコアとは組まない（印のあるコアは、指紋の無い前の版の小包も受けない）
+        if pack && b.man["coreSha256"].as_str().map_or(core.hs6, |x| x != core.core_sha) {
+            bail!("小包 {} と本体の版が違う（同じ版の zeiban-bundle と zeiban-tariff を使う）", b.man["tariff"].as_str().unwrap_or("?"));
+        }
         let tr = Self {
             // 前の 1 つの一式は、目録に tariff が無ければ米国
             id: b.man["tariff"].as_str().unwrap_or("us").to_string(),
@@ -1442,7 +1454,7 @@ impl Model {
     // wide は、質問を作る広い候補（top を頭に含む、点の高い順の QN 葉）。leaf は、葉の点の全部
     // confirm は、自信のある段も飛ばさずに、上の段から順に聞く（呼び手が入力に "confirm": true を足したとき）
     // cpool は、確度の式の m2 を数える広い候補（calib2 の pool 件。calib2 の無い一式・prefix つきの呼び直しでは空）
-    // six は、コアの 6 桁の確度（最初の英語の応答で、コアに calib6 があり、この要求の 6 桁を hs6 で決めるとき）。あれば 2・4・6 桁の段の確度はこれにし、8・10 桁の段は 6 桁の確度を超えないようにする
+    // six は、6 桁の確度（prefix の無い応答で、コアに calib6 があり、この要求の 6 桁を hs6 で決めるとき）。あれば 2・4・6 桁の段の確度はこれにし、8・10 桁の段は 6 桁の確度を超えないようにする
     fn respond(&self, tr: &Tree, six: Option<[f64; 3]>, top: &[(f32, usize)], wide: &[(f32, usize)], cpool: &[(f32, usize)], leaf: &[f32], fixed: usize, skip: &[String], ja: bool, confirm: bool, guided: bool, attr_mode: AttrMode, asked_attrs: &[usize], o: &mut Value) -> Option<TariffH6> {
         let Some(&(best, first)) = top.first() else { return None };
         let p = self.leaf_probs(top);
@@ -1599,7 +1611,7 @@ impl Model {
                     }
                 }
 
-                // Stage 3（6 桁で決める読み方でない木。米国の小包・前の 1 つの一式）: v0.7.0 と同じ質問（上位 5 葉・どれでもないは無し）。8 桁を先に聞く形は、3 問までだと 10 桁の当たりが下がった（計画 143）
+                // Stage 3（木の目録に decode の印が無い国。米国の小包・前の 1 つの一式）: v0.7.0 と同じ質問（上位 5 葉・どれでもないは無し）。8 桁を先に聞く形は、3 問までだと 10 桁の当たりが下がった（計画 143）
                 if !emitted && fixed < 5 && !tr.hs6 {
                     let leaves5 = &pool[..pool.len().min(schema.shortlist)];
                     if leaves5.len() > 1 {
@@ -1821,7 +1833,7 @@ impl Model {
         let gates: Vec<f64> = match us {
             Some(tr) => {
                 let s = self.fine(&r, tr, true);
-                // 文字だけの確度: 最初の応答と同じ式。上位の件数は、要求の k によらず 5（係数を 5 で合わせた）
+                // 文字だけの確度: 小包の calib2 の式（係数を合わせたときと同じ。応答の欄のような、6 桁の確度での頭打ちはしない）。上位の件数は、要求の k によらず 5（係数を 5 で合わせた）
                 let conf = tr.calib2.or(self.calib2).map(|(pool, c2)| {
                     let (wide, _) = self.score(&r, tr, self.by_core(tr, false), 5, b"", &[], &[], AttrMode::WSoft, pool);
                     let top = &wide[..5.min(wide.len())];
@@ -1911,7 +1923,7 @@ fn answer(m: &mut Model, line: &str, k: usize, debug: bool) -> Result<String> {
         None => (r, Vec::new()),
     };
     let cand = m.six(&r, prefix.as_bytes(), &skip);
-    // shortcut: 6 桁の確度の係数は、最初の英語の応答だけ（日本語の層・prefix つきの呼び直しは、国の木の係数のまま）
+    // shortcut: 6 桁の確度の係数は、prefix の無い応答だけ（日本語用の 2 つ目の層・prefix つきの呼び直しは、国の木の係数のまま）
     let c6 = if prefix.is_empty() && !r.ja { m.six_conf(&cand) } else { None };
     let ja6 = is_ja(&lex, JA6_SHARE);
     let mut outs = serde_json::Map::new();
@@ -1932,9 +1944,12 @@ fn answer(m: &mut Model, line: &str, k: usize, debug: bool) -> Result<String> {
         let wide = &top[..top.len().min(k.max(pool_size))]; // 質問は、広い候補から作る（件数は、calib2 の無い一式と同じ）
         let codes: Vec<&str> = head.iter().map(|&(_, i)| tr.code(i)).collect();
         let mut t = json!({ "codes": codes, "scores": head.iter().map(|x| x.0).collect::<Vec<_>>(), "htsRelease": tr.release });
-        // コアの 6 桁の確度は、6 桁をコアと同じ決め方（hs6）で選ぶときだけに使う。葉の点で決めるとき（印の無い一式の米国の木への英語の入力）は、木の係数のまま
+        // コアの 6 桁の確度は、6 桁をコアと同じ決め方（hs6）で選ぶときだけに使う。葉の点で決めるとき（印の無い一式の米国の木への英語の入力）は、木の係数のまま。
+        // 属性の答え・8 桁からの skip で葉を絞ったときと、コアの 1 位の 6 桁が国の表に無いときは、残った葉から出し直す（絞る前の確度を、別の 6 桁に付けない）
+        let moved = !attr_filters.is_empty() || skip.iter().any(|x| x.len() > 6) || top.first().zip(cand.first()).is_some_and(|(x, c)| tr.leaf_path[x.1 * 5 + 2] as usize != c.1);
+        let six = c6.filter(|_| hs6).and_then(|v| if m.hs6 && moved { m.six_conf(&six_of_leaves(&leaf, tr.leaf_path, m.n_nodes[2])) } else { Some(v) });
         all_guided &= guided;
-        if let Some(h6) = m.respond(tr, c6.filter(|_| hs6), head, wide, &top[..top.len().min(cal)], &leaf, prefix.len() / 2, &skip, r.ja, v["confirm"].as_bool().unwrap_or(false), guided, attr_mode, &asked_attrs, &mut t) {
+        if let Some(h6) = m.respond(tr, six, head, wide, &top[..top.len().min(cal)], &leaf, prefix.len() / 2, &skip, r.ja, v["confirm"].as_bool().unwrap_or(false), guided, attr_mode, &asked_attrs, &mut t) {
             h6_parts.push(h6);
         }
         if multi {
@@ -2408,6 +2423,15 @@ mod tests {
         assert_eq!(best.shown.len(), 5);
         assert_eq!(best.other.len(), 3);
         assert!(best.ig >= schema.ig_min);
+    }
+
+    #[test]
+    fn test_six_of_leaves_sums_and_drops_removed() {
+        // 葉 4 枚: 6 桁 0 に 2 枚・1 に 1 枚（外した葉）・2 に 1 枚。6 桁 3 には葉が無い
+        let lp: Vec<u16> = [[0, 0, 0, 0, 0], [0, 0, 0, 0, 1], [0, 0, 1, 1, 2], [0, 0, 2, 2, 3]].concat();
+        let v = six_of_leaves(&[0.0, -1.0, f32::NEG_INFINITY, 2.0], &lp, 4);
+        assert_eq!(v.iter().map(|x| x.1).collect::<Vec<_>>(), [2, 0]);
+        assert!(v[0].0 == 2.0 && (v[1].0 - (1.0 + (-1f32).exp()).ln()).abs() < 1e-6);
     }
 
     #[test]
