@@ -5,7 +5,7 @@ Predicts HS codes for a product text: the 6-digit HS code, and with a tariff pac
 This package is the npm build of [zeiban](https://github.com/ikenokazuki/zeiban): the model data (`zeiban.bin`, 66 MB, and `zeiban.json`), a small wrapper with no dependencies, and two ways to run the model:
 
 - **The native executable** (about 2 MB). npm installs the one for your OS and CPU as an optional dependency (`zeiban-bin-linux-x64`, `-linux-arm64`, `-darwin-x64`, `-darwin-arm64`, `-windows-x64`). It is used when present.
-- **WebAssembly** (`zeiban.wasm`, 0.7 MB), the fallback: on other platforms, with `--omit=optional`, and in browsers.
+- **WebAssembly** (`zeiban.wasm`, 0.8 MB), the fallback: on other platforms, with `--omit=optional`, and in browsers.
 
 It runs in Node 18+, Bun and Deno, and (WebAssembly only) in browsers.
 
