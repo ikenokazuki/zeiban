@@ -110,5 +110,13 @@
   "file": "v60n41.json",
   "notices": 1,
   "rulings": 3
+ },
+ {
+  "vol": 60,
+  "no": 42,
+  "date": "2026-12-23",
+  "file": "v60n42.json",
+  "notices": 2,
+  "rulings": 4
  }
 ]

@@ -1,0 +1,68 @@
+{
+ "vol": 60,
+ "no": 42,
+ "date": "2026-12-23",
+ "page": "/document/bulletins/customs-bulletin-weekly-vol-60-december-23-2026-no-42",
+ "pdf": "/sites/default/files/2026-12/26_1223_bulletin_vol_60_no_42.pdf",
+ "pdf_sha256": "9214db8547229792e2186b0d5e37fb9d6ef3d1cb2eb5c66390675b8888f1743d",
+ "notices": [
+  {
+   "kind": "final",
+   "acts": [
+    "revocation"
+   ],
+   "expected": 2,
+   "title": "REVOCATION OF TWO RULING LETTERS AND REVOCATION OF TREATMENT RELATING TO THE TARIFF CLASSIFICATION OF SHRIMP SPRING ROLLS AND BREADED SHRIMP",
+   "classification": true,
+   "effective": "2027-02-21",
+   "comments_by": "",
+   "rulings": [
+    {
+     "n": "NY L86382",
+     "act": "revoked",
+     "date": "2005-07-27"
+    },
+    {
+     "n": "NY N265988",
+     "act": "revoked",
+     "date": "2015-07-17"
+    }
+   ],
+   "new_rulings": [
+    "HQ H344666"
+   ],
+   "holding_codes": [
+    "1902.20.00"
+   ]
+  },
+  {
+   "kind": "final",
+   "acts": [
+    "revocation"
+   ],
+   "expected": 2,
+   "title": "REVOCATION OF TWO RULING LETTERS AND REVOCATION OF TREATMENT RELATING TO THE TARIFF CLASSIFICATION OF BATTLE ROPES",
+   "classification": true,
+   "effective": "2027-02-21",
+   "comments_by": "",
+   "rulings": [
+    {
+     "n": "NY N265390",
+     "act": "revoked",
+     "date": "2015-06-26"
+    },
+    {
+     "n": "NY N340713",
+     "act": "revoked",
+     "date": "2024-06-25"
+    }
+   ],
+   "new_rulings": [
+    "HQ H341079"
+   ],
+   "holding_codes": [
+    "9506.91.00"
+   ]
+  }
+ ]
+}
