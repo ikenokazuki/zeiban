@@ -137,6 +137,7 @@ def carry_words(prev: dict, pack: dict, n_fine: list[int], rename: dict | None =
                 kin[d, c[:k]].append(at + j)
         at += len(code)
     q, s, b = prev['w.node4'], prev['w.node.s'], prev['w.node.b']
+    assert at == len(q) == len(s) == len(b), '前の小包の、語の部品の節の数が木と合わない'
     v = np.concatenate([RU.unpack_node4(q) * s[:, None], b[:, None]], 1)
     nq, ns, nb, at = np.full((sum(n_fine), q.shape[1]), 0x88, np.uint8), np.zeros(sum(n_fine), np.float32), np.zeros(sum(n_fine), np.float32), 0
     for u, d in enumerate((8, 10)):

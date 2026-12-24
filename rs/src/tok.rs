@@ -22,7 +22,7 @@ pub struct Tokenizer {
 
 impl Tokenizer {
     pub fn new(b: &'static Bundle) -> Result<Self> {
-        let (blob, off, scores) = (b.get::<u8>("tok.pieces"), b.get::<u32>("tok.off"), b.get::<f64>("tok.score"));
+        let (blob, off, scores) = (b.get::<u8>("tok.pieces")?, b.get::<u32>("tok.off")?, b.get::<f64>("tok.score")?);
         let mut piece_ids = HashMap::with_capacity(scores.len());
         let mut max_piece_chars = 1;
         for i in 0..scores.len() {
@@ -142,7 +142,7 @@ impl Bpe {
         for a in e["special"].as_array().context("目録の enc.special")? {
             special.push((a[0].as_str().context("enc.special")?.to_string(), a[1].as_u64().context("enc.special")? as u32));
         }
-        let t = Self { chars: b.get("g.tok.char"), bytes: b.get("g.tok.byte"), merges: b.get("g.tok.merge"), special, bos: id("bos")?, eos: id("eos")? };
+        let t = Self { chars: b.get("g.tok.char")?, bytes: b.get("g.tok.byte")?, merges: b.get("g.tok.merge")?, special, bos: id("bos")?, eos: id("eos")? };
         if t.chars.len() % 2 != 0 || t.bytes.len() != 256 || t.merges.len() % 4 != 0 {
             anyhow::bail!("語の区切りの区画の形が違う");
         }
@@ -235,7 +235,7 @@ impl Bpe {
 
     // 文 → 頭と尻の印つきのトークンの番号（長い文は後ろを切って、全部で max_len まで）
     pub fn encode(&self, text: &str, max_len: usize) -> Vec<u32> {
-        // ponytail: 文の全部を 1 つの語として結合するので、手間は文の長さ × log。使うのは頭の max_len トークンだけなので、ここで頭の 32 KB に切る
+        // shortcut: 文の全部を 1 つの語として結合するので、手間は文の長さ × log。使うのは頭の max_len トークンだけなので、ここで頭の 32 KB に切る
         // （1 トークンは長くて 30 バイトほど。256 トークンぶんには十分で、切り口の近くの結合の違いは、使う範囲に届かない）
         let mut cut = text.len().min(32 * 1024);
         while !text.is_char_boundary(cut) {
@@ -273,8 +273,8 @@ pub struct Nfkc {
 }
 
 impl Nfkc {
-    pub fn new(b: &'static Bundle) -> Self {
-        Self { dec_cp: b.get("nfkc.dec_cp"), dec_off: b.get("nfkc.dec_off"), dec_seq: b.get("nfkc.dec_seq"), ccc: b.get("nfkc.ccc"), comp: b.get("nfkc.comp") }
+    pub fn new(b: &'static Bundle) -> Result<Self> {
+        Ok(Self { dec_cp: b.get("nfkc.dec_cp")?, dec_off: b.get("nfkc.dec_off")?, dec_seq: b.get("nfkc.dec_seq")?, ccc: b.get("nfkc.ccc")?, comp: b.get("nfkc.comp")? })
     }
 
     // 記号つきの字の、もとの字（分解した 1 文字目。分解の無い字はそのまま）

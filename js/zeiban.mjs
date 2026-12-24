@@ -22,12 +22,15 @@ export async function load(wasm, manifest, bundle) {
     return p;
   };
   const out = () => new TextDecoder().decode(new Uint8Array(ex.memory.buffer, ex.zb_out_ptr(), ex.zb_out_len()));
-  // 目録と中身を渡す（中身の場所は、wasm の側が持ち続ける）
+  // 目録と中身を渡す（中身の場所は、成功すれば wasm の側が持ち続ける。失敗なら返す）
   const give = (fn, m, b) => {
     const mp = put(m);
-    const rc = fn(mp, m.length, put(b), b.length);
+    const bp = put(b);
+    const rc = fn(mp, m.length, bp, b.length);
     ex.zb_free(mp, m.length);
-    if (rc !== 0) throw new Error(`zeiban: ${out()}`);
+    if (rc === 0) return;
+    ex.zb_free(bp, b.length);
+    throw new Error(`zeiban: ${out()}`);
   };
   give(ex.zb_load, manifest, bundle);
   const enc = new TextEncoder();

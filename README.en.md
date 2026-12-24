@@ -678,7 +678,7 @@ product text (name, material, categories, description)
                         → five query vectors q_t (2, 4, 6, 8, 10 digits)
                         → cosine with the node vectors e_t
    ▼
-(3) level score   s_t = scale_t × cos(q_t, e_t) + λ_t × BMX_t
+(3) level score   s_t = scale_t × cos(q_t, e_t) + λ_t × BMX_t + w × word-table score (from the words in the text)
 (4) 6-digit score = sum of log softmax(s_t) over the 2-, 4- and 6-digit levels along the path (same for every country)
 (5) leaf score    = 6-digit score + the 8- and 10-digit scores normalised among the leaves of that 6-digit code
    ▼
@@ -733,6 +733,7 @@ The packs of release `v0.11.0` were built from `2026HTSRev24` (US) and the table
 - Code and the bundle (which contains weights) are under the Apache License 2.0 (`LICENSE`, `NOTICE`).
 - The EU pack (`tariff-eu.json`, `tariff-eu.bin`) and the tables in `releases/eu/`: HM Revenue & Customs Trade Tariff (Northern Ireland edition, <https://www.trade-tariff.service.gov.uk/>). Contains public sector information licensed under the [Open Government Licence v3.0](https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/).
 - Optional reference companion `zeiban-ref.sqlite` (`NOTICE.ref-pack.txt`) bundles USITC `2026HTSRev22` legal notes (Public Domain) and non-reserved training rulings (`< 2025-10-01`) from `fklc/cbp-rulings-past-2012` under the MIT License (Copyright (c) 2026 Fatih Kilic).
+- Training data of the word tables (since the release after `v0.11.0`): the European Commission's open data [European Binding Tariff Information (EBTI)](https://data.europa.eu/data/datasets/european-binding-tariff-information) (© European Union, 1995–2026; reuse is authorised provided the source is acknowledged; only decisions written in English were used, without tariff numbers and classification reasons), and the US customs rulings (CROSS) as distributed in one file by [AMCROSS](https://amcross.us/).
 - The tariff schedule, the Customs Bulletin and the rulings are works of the US Government.
 - The Japanese names are the text of the annex of Japan's Customs Tariff Act (Act No. 54 of 1910), obtained from e-Gov Law Search. Laws are not subject to copyright in Japan (Copyright Act, Article 13).
 - Base model of the reader: [`google/embeddinggemma-2`](https://huggingface.co/google/embeddinggemma-2) (Apache-2.0). All 24 text layers are used at mixed 2/4-bit (`L0, 1, 2, 23` 4-bit, `L3–22` 2-bit), fine-tuned, with the vocabulary reduced to 49,106 tokens (the `v0.3.0` bundle uses the first 6 layers at 4 bits). Upstream model card: "Deployments must adhere to the [Gemma Prohibited Use Policy](https://ai.google.dev/gemma/prohibited_use_policy)".

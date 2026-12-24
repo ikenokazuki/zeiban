@@ -164,6 +164,7 @@ At 10 digits, `confidenceScore >= 0.9` is given to `20` of `622` US test items (
 - "CROSS Rulings HTS Dataset for Tariff Classification by Flexify.AI Inc. (https://www.flexify.ai)" (Apache-2.0, with changes).
 - [`fklc/cbp-rulings-past-2012`](https://huggingface.co/datasets/fklc/cbp-rulings-past-2012) (MIT): training split (`< 2025-10-01`) used for training and redistributed in optional `zeiban-ref.sqlite` (`NOTICE.ref-pack.txt`).
 - Product texts from Amazon ESCI and `Shopify/product-catalogue` (Apache-2.0), labelled with an LLM. US CBP rulings rewritten into product texts with an LLM.
+- Word tables (since the release after `v0.11.0`): the European Commission's open data [European Binding Tariff Information (EBTI)](https://data.europa.eu/data/datasets/european-binding-tariff-information) (© European Union, 1995–2026; reuse authorised provided the source is acknowledged; decisions written in English only, without tariff numbers and classification reasons), and US customs rulings (CROSS) from [AMCROSS](https://amcross.us/).
 - Japan Customs Advance Classification Ruling Cases (<https://www.customs.go.jp/>); UK HMRC Advance Tariff Rulings ([Open Government Licence v3.0](https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/)).
 - See `NOTICE`, `NOTICE.ref-pack.txt`, and `LICENSE`.
 

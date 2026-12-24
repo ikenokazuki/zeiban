@@ -19,6 +19,7 @@ import gzip
 import hashlib
 import json
 import re
+import struct
 import subprocess
 import sys
 import zlib
@@ -196,9 +197,24 @@ def pack_leaves(d, tariff):
     return cman, man, leaves_of(raw, man)
 
 
+def word_rows(d, man, leaves):
+    """小包 → 8・10 桁の番号 → 語の部品の節（hts/words.py の w.node4・w.node.s・w.node.b）のバイト。部品の無い小包なら空。"""
+    if 'words' not in man:
+        return {}
+    raw, s, (n8, n10) = (d / man['file']).read_bytes(), man['sections'], man['n_fine']
+    path, *parts = (section(raw, s[k]) for k in ('leaf_path', 'w.node4', 'w.node.s', 'w.node.b'))
+    width = [len(b) // (n8 + n10) for b in parts]
+    row = lambda j: [b[j * w:(j + 1) * w] for b, w in zip(parts, width)]
+    out = {}
+    for i, c in enumerate(leaves):
+        j8, j10 = struct.unpack_from('<2H', path, i * 10 + 6)       # 葉の道筋 = 2・4・6・8・10 桁の節の番号（u16 が 5 つ）
+        out[c[:8]], out[c] = row(j8), row(n8 + j10)
+    return out
+
+
 def check_pack(a):
     """split.py rebuild で作った改訂の小包の確かめ。もとのリリース（コアと小包）と比べる。上の 1〜5 に加えて:
-    コアのファイルがもとのリリースと同じ・小包の印（decode）と語の部品の重み（words）がもとの小包と同じ・6 桁をコアが決める小包（コアか小包の目録が decode: hs6）では、6 桁の答えと確度が、もとの小包の答えと 1 文字も違わない。
+    コアのファイルがもとのリリースと同じ・小包の印（decode）と語の部品の重み（words）がもとの小包と同じ・両方の版にある番号の、語の部品の節がもとの小包と同じ・6 桁をコアが決める小包（コアか小包の目録が decode: hs6）では、6 桁の答えと確度が、もとの小包の答えと 1 文字も違わない。
     どちらにも印の無い小包（v0.11.0 までのコアの米国。6 桁も葉の点で決める）は、版の葉の増減で 6 桁も動きうるので、この確かめはしない（1 位が保たれた割合は見る）。"""
     t = a.tariff
     cman0, man0, leaves0 = pack_leaves(a.base, t)
@@ -215,6 +231,10 @@ def check_pack(a):
             bad.append(f'小包の {k} がもとの小包と違う: {man0.get(k)} → {man.get(k)}')
     if leaves != sorted(tree):
         bad.append(f'葉の並びが新しい版の木と違う（小包 {len(leaves)}・木 {len(tree)}）')
+    w0, w1 = word_rows(a.base, man0, leaves0), word_rows(a.new, man, leaves)
+    same = w0.keys() & w1.keys()
+    wrong = sum(w0[c] != w1[c] for c in same)
+    bad += [f'語の部品の節が、もとの小包と違う番号: {wrong} / {len(same)}'] if wrong else []
     units = bundle_units(a.new, man)
     if units is None:
         bad += ['もとの小包にある数量の単位が、新しい小包に無い'] if 'units' in man0['sections'] else []
@@ -272,6 +292,16 @@ def demo():
         zm = {'file': 'z.bin', 'sections': {k: {'codec': 'zlib', 'offset': sum(map(len, z[:i])), 'size': len(z[i]), **x} for i, (k, x) in enumerate((('leaves', {'shape': [2, 10]}), ('units', {}), ('leaf_units', {'shuffle': 2})))}}
         (d / 'z.bin').write_bytes(b''.join(z))
         assert leaves_of(b''.join(z), zm) == ['0101210000', '0101290010'] and bundle_units(d, zm) == [('kg',), ('kg', 'No.'), ()]
+        # 語の部品の節は、番号で引く（節の並びが変わっても同じ・1 行ずれれば違う）
+        lv = ['0101210000', '0101290010', '0101290090']
+        def rows(path, node):
+            z = [struct.pack('<15H', *(x for p in path for x in (0, 0, 0, *p))), node, b'']
+            pm = {'file': 'p.bin', 'words': {'w': 1.0}, 'n_fine': [2, 3], 'sections': {k: {'offset': sum(map(len, z[:i])), 'size': len(z[i])} for i, k in ((0, 'leaf_path'), (1, 'w.node4'), (2, 'w.node.s'), (2, 'w.node.b'))}}
+            (d / 'p.bin').write_bytes(b''.join(z))
+            return word_rows(d, pm, lv)
+        one = rows([(0, 0), (1, 1), (1, 2)], b'aAbBcCdDeE')
+        assert one == {'01012100': [b'aA', b'', b''], '01012900': [b'bB', b'', b''], '0101210000': [b'cC', b'', b''], '0101290010': [b'dD', b'', b''], '0101290090': [b'eE', b'', b'']}
+        assert one == rows([(1, 2), (0, 0), (0, 1)], b'bBaAdDeEcC') and one != rows([(0, 0), (1, 1), (1, 2)], b'aAbBeEcCdD') and word_rows(d, {}, lv) == {}
         (d / 'zeiban.bin').write_bytes(raw[:-1] + b'9')         # 中身が変われば、sha256 で止まる
         try:
             bundle_leaves(d)

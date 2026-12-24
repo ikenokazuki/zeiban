@@ -78,9 +78,20 @@ const US: &str = "us"; // 米国の小包の名前。写真は、8・10 桁の�
 const NONE: u16 = 0xFFFF; // tok.term: 語彙の点に使わない片
 
 pub struct Bundle {
-    map: &'static [u8],
+    map: Box<dyn std::ops::Deref<Target = [u8]> + Send + Sync>, // 一式の中身（ファイルのマップか、WebAssembly の呼び手が置いた場所）
     pub man: Value,
-    inflated: HashMap<String, &'static [u8]>, // zlib で縮めてある区画を、読み込むときに展開したもの
+    inflated: HashMap<String, Buf>, // zlib で縮めてある区画を、読み込むときに展開したもの
+}
+
+// 8 バイトの境界に置いたバイト列（1 は長さ）。区画を、数の型つきで読めるようにする
+struct Buf(Vec<u64>, usize);
+
+impl std::ops::Deref for Buf {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        // SAFETY: u64 の並びを、同じ場所のバイトの並びとして読む（並びは、長さを 8 で割って切り上げた個数で作る）
+        unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast(), self.1) }
+    }
 }
 
 pub trait Num: Copy {
@@ -94,16 +105,16 @@ num!(i8 = "int8", u8 = "uint8", u16 = "uint16", u32 = "uint32", f32 = "float32",
 impl Bundle {
     #[cfg(not(target_arch = "wasm32"))]
     // stem は目録の名前（zeiban・tariff-<国>）。中身のファイルは目録の file
-    fn open(dir: &Path, stem: &str) -> Result<&'static Self> {
+    fn open(dir: &Path, stem: &str) -> Result<Box<Self>> {
         let man: Value = serde_json::from_str(&std::fs::read_to_string(dir.join(format!("{stem}.json")))?)?;
         let file = std::fs::File::open(dir.join(man["file"].as_str().context("目録の file")?))?;
         // SAFETY: 読むだけのマップ。動いている間にファイルを書き換えないこと
-        let map: &'static [u8] = Box::leak(Box::new(unsafe { memmap2::Mmap::map(&file)? }));
-        Self::from_parts(man, map)
+        Self::from_parts(man, unsafe { memmap2::Mmap::map(&file)? })
     }
 
-    // 目録と、一式の中身（64 バイトの境界にそろえて置いたもの）から作る。WebAssembly では、こちらだけを使う
-    fn from_parts(man: Value, map: &'static [u8]) -> Result<&'static Self> {
+    // 目録と、一式の中身（64 バイトの境界にそろえて置いたもの）から作る。WebAssembly では、こちらだけを使う。
+    // 使うときは終わりまで解放しない（Box::leak。区画の参照を 'static で持てる）
+    fn from_parts(man: Value, map: impl std::ops::Deref<Target = [u8]> + Send + Sync + 'static) -> Result<Box<Self>> {
         if man["bytes"].as_u64() != Some(map.len() as u64) {
             bail!("一式の大きさが目録と合わない");
         }
@@ -115,11 +126,11 @@ impl Bundle {
                 Some(e) if e <= map.len() as u64 => Ok(None),
                 _ => bail!("{k} 区画の位置が、一式の外にある"),
             },
-            Some("zlib") => Ok(Some((k.clone(), inflate(s, map).with_context(|| format!("{k} 区画が壊れている"))?))),
+            Some("zlib") => Ok(Some((k.clone(), inflate(s, &map).with_context(|| format!("{k} 区画が壊れている"))?))),
             Some(c) => bail!("{k} 区画の圧縮の形 {c} を、この版の zeiban では読めない"),
         };
         let inflated = secs.par_iter().filter_map(|x| open(x).transpose()).collect::<Result<_>>()?;
-        Ok(Box::leak(Box::new(Self { map, man, inflated }))) // 終わりまで使うので、解放しない（区画の参照を 'static で持てる）
+        Ok(Box::new(Self { map: Box::new(map), man, inflated }))
     }
 
     // 本体の中身の指紋（国の小包と画像パックの coreSha256 と照らす値）。縮めた本体では、縮める前のもの
@@ -136,21 +147,17 @@ impl Bundle {
         if !self.has(name) {
             return Ok(Vec::new());
         }
-        Ok(std::str::from_utf8(self.get(name)).with_context(|| format!("{name} 区画が UTF-8 でない"))?.split('\n').collect())
+        Ok(std::str::from_utf8(self.get(name)?).with_context(|| format!("{name} 区画が UTF-8 でない"))?.split('\n').collect())
     }
 
-    // 区画を型つきの並びとして読む（写さない）。無ければ止まる
-    pub fn get<T: Num>(&self, name: &str) -> &[T] {
-        self.section(name).unwrap_or_else(|e| panic!("{e}"))
-    }
-
-    pub fn section<T: Num>(&self, name: &str) -> Result<&[T]> {
+    // 区画を型つきの並びとして読む（写さない）
+    pub fn get<T: Num>(&self, name: &str) -> Result<&[T]> {
         let s = &self.man["sections"][name];
         if s["dtype"] != T::DTYPE {
             bail!("区画 {name} が無いか、型が違う");
         }
         let (at, n) = (s["offset"].as_u64().unwrap() as usize, s["size"].as_u64().unwrap() as usize);
-        let raw = self.inflated.get(name).copied().unwrap_or_else(|| &self.map[at..at + n]);
+        let raw = self.inflated.get(name).map_or_else(|| &self.map[at..at + n], |x| &x[..]);
         // SAFETY: 数の型はどのビットの並びも有効。前後に余りが出ない（境界がそろっている）ことは下で確かめる
         let (a, b, c) = unsafe { raw.align_to::<T>() };
         if !a.is_empty() || !c.is_empty() {
@@ -161,17 +168,17 @@ impl Bundle {
 }
 
 // zlib で縮めた区画の中身（書き手は hts/rev_update.py の zlib_form）。目録の raw = もとの大きさ。shuffle（1 つの数のバイト数）があれば、
-// 同じ位のバイトを集めて並べてあるので、数ごとに戻す。get が型つきで読めるよう 8 バイトの境界に置き、終わりまで使う（解放しない）
-fn inflate(s: &Value, map: &[u8]) -> Result<&'static [u8]> {
+// 同じ位のバイトを集めて並べてあるので、数ごとに戻す
+fn inflate(s: &Value, map: &[u8]) -> Result<Buf> {
     let num = |k: &str| s[k].as_u64().map(|x| x as usize).with_context(|| format!("目録の {k}"));
     let (at, n, raw) = (num("offset")?, num("size")?, num("raw")?);
     let z = at.checked_add(n).and_then(|e| map.get(at..e)).context("位置")?;
     if raw >= 1 << 28 {
         bail!("もとの大きさ");
     }
-    let buf: &'static mut [u64] = vec![0u64; raw.div_ceil(8)].leak();
+    let mut buf = Buf(vec![0u64; raw.div_ceil(8)], raw);
     // SAFETY: u64 の並びを、同じ場所のバイトの並びとして使う（境界は常にそろい、どのビットの並びも有効）
-    let out: &'static mut [u8] = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast(), raw) };
+    let out: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(buf.0.as_mut_ptr().cast(), raw) };
     let fill = |to: &mut [u8]| matches!(miniz_oxide::inflate::decompress_slice_iter_to_slice(to, std::iter::once(z), true, false), Ok(k) if k == raw);
     let ok = match s["shuffle"].as_u64().unwrap_or(1) as usize {
         1 => fill(out),
@@ -189,7 +196,7 @@ fn inflate(s: &Value, map: &[u8]) -> Result<&'static [u8]> {
     if !ok {
         bail!("展開できない");
     }
-    Ok(out)
+    Ok(buf)
 }
 
 // numpy の和（pairwise sum）と同じ足し方。BMX の ebar を Python の実装と同じ値にする
@@ -858,7 +865,7 @@ fn log_softmax(s: &mut [f32]) {
 impl Model {
     #[cfg(not(target_arch = "wasm32"))]
     fn load(dir: &Path) -> Result<Self> {
-        Self::from_bundle(Bundle::open(dir, "zeiban")?, dir.to_path_buf())
+        Self::from_bundle(Box::leak(Bundle::open(dir, "zeiban")?), dir.to_path_buf())
     }
 
     fn from_bundle(b: &'static Bundle, #[cfg(not(target_arch = "wasm32"))] dir: std::path::PathBuf) -> Result<Self> {
@@ -879,18 +886,18 @@ impl Model {
         let g6 = matches!(b.man["enc"]["kind"].as_str(), Some("g6" | "g24m"));
         let has = |k: &str| b.has(k);
         let head = |v: Vec<&'static str>| v.into_iter().take(base).collect::<Vec<_>>();
-        let n_docs = b.get::<u32>("bmx.len").len();
+        let n_docs = b.get::<u32>("bmx.len")?.len();
         let mut m = Self {
             tok: tok::Tokenizer::new(b)?,
-            nfkc: tok::Nfkc::new(b),
-            term: b.get("tok.term"),
+            nfkc: tok::Nfkc::new(b)?,
+            term: b.get("tok.term")?,
             bmx: Bmx {
-                ptr: b.get("bmx.ptr"),
-                post: if has("bmx.post") { Postings::Packed(b.get("bmx.post")) } else { Postings::Plain { doc: b.get("bmx.doc"), tf: b.get("bmx.tf"), big: b.get("bmx.big") } },
-                len: b.get("bmx.len"),
-                idf: b.get("bmx.idf"),
-                ent: b.get("bmx.ent"),
-                cst: b.get("bmx.const"),
+                ptr: b.get("bmx.ptr")?,
+                post: if has("bmx.post") { Postings::Packed(b.get("bmx.post")?) } else { Postings::Plain { doc: b.get("bmx.doc")?, tf: b.get("bmx.tf")?, big: b.get("bmx.big")? } },
+                len: b.get("bmx.len")?,
+                idf: b.get("bmx.idf")?,
+                ent: b.get("bmx.ent")?,
+                cst: b.get("bmx.const")?,
                 acc: vec![[0.0; 3]; n_docs],
             },
             enc: if g6 {
@@ -898,17 +905,17 @@ impl Model {
             } else {
                 Reader::Mb(enc::Engine::new(b)?)
             },
-            node: if g6 { &[] } else { b.get::<i8>("node").get(..base * D).context("節のベクトルが短い")? },
-            node4: if g6 { b.get::<u8>("node4").get(..base * D / 2).context("節のベクトルが短い")? } else { &[] },
-            node_s: b.get::<f32>(if g6 { "node4.n" } else { "node.s" }).get(..base).context("節の数が短い")?,
-            node_bias: if has("node.bias") { b.get::<f32>("node.bias").get(..base).context("node.bias が短い")? } else { &[] },
+            node: if g6 { &[] } else { b.get::<i8>("node")?.get(..base * D).context("節のベクトルが短い")? },
+            node4: if g6 { b.get::<u8>("node4")?.get(..base * D / 2).context("節のベクトルが短い")? } else { &[] },
+            node_s: b.get::<f32>(if g6 { "node4.n" } else { "node.s" })?.get(..base).context("節の数が短い")?,
+            node_bias: if has("node.bias") { b.get::<f32>("node.bias")?.get(..base).context("node.bias が短い")? } else { &[] },
             n_nodes,
-            scale: b.get(if g6 { "g.scale" } else { "scale" }),
-            lam: b.get(if g6 { "g.lam" } else { "lam" }),
+            scale: b.get(if g6 { "g.scale" } else { "scale" })?,
+            lam: b.get(if g6 { "g.lam" } else { "lam" })?,
             lam_long: lam_long_of(&b.man)?,
             words: words::Words::new(b, base)?,
             hs6: decode_hs6(&b.man)?,
-            doc_path: if mono { b.get("leaf_path") } else { b.get("doc_path") },
+            doc_path: if mono { b.get("leaf_path")? } else { b.get("doc_path")? },
             doc_stride: if mono { 5 } else { 3 },
             q_len: num("q_len")?,
             k: num("k")?,
@@ -924,8 +931,8 @@ impl Model {
                     let pre = r["prefix"].as_str().context("目録の route.ja.prefix")?;
                     Some(Alt {
                         enc: enc::Engine::with_prefix(b, pre)?,
-                        scale: b.get(&format!("{pre}scale")),
-                        lam: b.get(&format!("{pre}lam")),
+                        scale: b.get(&format!("{pre}scale"))?,
+                        lam: b.get(&format!("{pre}lam"))?,
                         calib: match (&r["calib"], &r["calibPrefix"]) {
                             (Value::Null, _) => None,
                             (a, p) => Some([serde_json::from_value(a.clone()).context("目録の route.ja.calib")?, serde_json::from_value(p.clone()).context("目録の route.ja.calibPrefix")?]),
@@ -968,10 +975,10 @@ impl Model {
             m.hs6_up[p[2] as usize] = [p[0], p[1]];
         }
         m.code6 = if has("code6") {
-            b.get::<u8>("code6").to_vec()
+            b.get::<u8>("code6")?.to_vec()
         } else if mono {
             // 前の 1 つの一式: 文書 = 葉なので、葉のコードの頭 6 桁
-            let (lv, mut c) = (b.get::<u8>("leaves"), vec![0u8; n_nodes[2] * 6]);
+            let (lv, mut c) = (b.get::<u8>("leaves")?, vec![0u8; n_nodes[2] * 6]);
             for (i, p) in m.doc_path.chunks_exact(5).enumerate() {
                 c[p[2] as usize * 6..][..6].copy_from_slice(lv.get(i * 10..i * 10 + 6).context("葉のコードが短い")?);
             }
@@ -979,15 +986,11 @@ impl Model {
         } else {
             bail!("コアに code6 区画が無い");
         };
-        if m.code6.len() != n_nodes[2] * 6 || m.hs6_up.iter().any(|u| u[0] == NONE) {
+        if m.code6.len() != n_nodes[2] * 6 || !m.code6.iter().all(u8::is_ascii_digit) || m.hs6_up.iter().any(|u| u[0] == NONE) {
             bail!("6 桁の節のコード・道筋が合わない（文書の無い 6 桁の節がある）");
         }
         if mono {
-            let tr = Tree::from_bundle(b, &m)?;
-            if tr.leaves.len() / 10 != n_docs {
-                bail!("BMX の文書の数が葉の数と合わない");
-            }
-            m.trees.push(tr);
+            m.trees.push(Tree::from_bundle(b, &m)?);
         }
         Ok(m)
     }
@@ -1015,12 +1018,12 @@ impl Model {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(d) = self.pack_dirs().into_iter().find(|d| d.join(format!("tariff-{id}.json")).is_file()) {
             let stem = format!("tariff-{id}");
-            self.fits(&serde_json::from_str(&std::fs::read_to_string(d.join(format!("{stem}.json")))?)?)?;
-            let tr = Tree::from_bundle(Bundle::open(&d, &stem)?, self)?;
-            if tr.id != id {
-                bail!("小包 tariff-{id} の目録の tariff が {}", tr.id);
+            let man = serde_json::from_str(&std::fs::read_to_string(d.join(format!("{stem}.json")))?)?;
+            self.fits(&man)?;
+            if tariff_of(&man) != id {
+                bail!("小包 {stem} の目録の tariff が {}", tariff_of(&man));
             }
-            self.trees.push(tr);
+            self.trees.push(Tree::open(Bundle::open(&d, &stem)?, self)?);
             return Ok(self.trees.len() - 1);
         }
         Err(Missing(id.to_string()).into())
@@ -1215,7 +1218,7 @@ impl Model {
         let mut terms = Vec::new();
         for id in self.tok.encode(&self.nfkc.lex_norm(lex)) {
             let t = self.term[id as usize];
-            // ponytail: contains は語の数の 2 乗。何万トークンもの文を受けるなら、見た語の印（語の数の長さの並び）に替える
+            // shortcut: contains は語の数の 2 乗。何万トークンもの文を受けるなら、見た語の印（語の数の長さの並び）に替える
             if t != NONE && !terms.contains(&t) {
                 terms.push(t);
             }
@@ -1370,7 +1373,19 @@ impl Model {
     }
 }
 
+// 目録の国の名前。前の 1 つの一式は、目録に tariff が無ければ米国
+fn tariff_of(man: &Value) -> &str {
+    man["tariff"].as_str().unwrap_or(US)
+}
+
 impl Tree {
+    // 小包から木を作る。作れなければ、小包に使ったメモリを返す（壊れた小包の国を何度要求されても、メモリが増えない）
+    fn open(b: Box<Bundle>, core: &Model) -> Result<Self> {
+        let p = Box::into_raw(b);
+        // SAFETY: 作れた木は終わりまで使い、小包は解放しない。作れなかったときは、区画を指すものが残らない（理由の文は写し）
+        unsafe { Self::from_bundle(&*p, core).inspect_err(|_| drop(Box::from_raw(p))) }
+    }
+
     // 木を読む。前の 1 つの一式（目録の n_nodes が 5 段）では区画の後ろの分（頭の 2・4・6 桁の節の分はコア）。小包（目録の n_fine）では全部
     fn from_bundle(b: &'static Bundle, core: &Model) -> Result<Self> {
         let has = |k: &str| b.has(k);
@@ -1389,25 +1404,24 @@ impl Tree {
             core.fits(&b.man)?;
         }
         let tr = Self {
-            // 前の 1 つの一式は、目録に tariff が無ければ米国
-            id: b.man["tariff"].as_str().unwrap_or("us").to_string(),
+            id: tariff_of(&b.man).to_string(),
             release: b.man["htsRelease"].as_str().unwrap_or("").to_string(),
             n_fine,
-            node: if g6 { &[] } else { b.get::<i8>("node").get(skip * D..).context("節のベクトルが短い")? },
-            node4: if g6 { b.get::<u8>("node4").get(skip * D / 2..).context("節のベクトルが短い")? } else { &[] },
-            node_s: b.get::<f32>(if g6 { "node4.n" } else { "node.s" }).get(skip..).context("節の数が短い")?,
-            node_bias: if has("node.bias") { b.get::<f32>("node.bias").get(skip..).context("node.bias が短い")? } else { &[] },
+            node: if g6 { &[] } else { b.get::<i8>("node")?.get(skip * D..).context("節のベクトルが短い")? },
+            node4: if g6 { b.get::<u8>("node4")?.get(skip * D / 2..).context("節のベクトルが短い")? } else { &[] },
+            node_s: b.get::<f32>(if g6 { "node4.n" } else { "node.s" })?.get(skip..).context("節の数が短い")?,
+            node_bias: if has("node.bias") { b.get::<f32>("node.bias")?.get(skip..).context("node.bias が短い")? } else { &[] },
             hs6: decode_hs6(&b.man)?,
-            leaf_path: b.get("leaf_path"),
-            leaves: b.get("leaves"),
+            leaf_path: b.get("leaf_path")?,
+            leaves: b.get("leaves")?,
             labels: b.lines("label")?.into_iter().skip(skip).collect(),
             duty: b.lines("duty")?,
-            leaf_duty: if has("leaf_duty") { b.get("leaf_duty") } else { &[] },
+            leaf_duty: if has("leaf_duty") { b.get("leaf_duty")? } else { &[] },
             units: b.lines("units")?,
-            leaf_units: if has("leaf_units") { b.get("leaf_units") } else { &[] },
-            leaf_attr: if has("leaf_attr") { b.get("leaf_attr") } else { &[] },
+            leaf_units: if has("leaf_units") { b.get("leaf_units")? } else { &[] },
+            leaf_attr: if has("leaf_attr") { b.get("leaf_attr")? } else { &[] },
             attr_schema: attr_schema(&b.man)?,
-            doc_leaf: if has("doc_leaf") { b.get("doc_leaf") } else { &[] },
+            doc_leaf: if has("doc_leaf") { b.get("doc_leaf")? } else { &[] },
             calib: if pack { calib_of(&b.man)? } else { None },
             calib2: if pack { calib2_of(&b.man)? } else { None },
             words: if pack { words::Nodes::new(b, fine)? } else { None },
@@ -1416,14 +1430,19 @@ impl Tree {
         if tr.node.len() + tr.node4.len() * 2 != fine * D || tr.node_s.len() != fine || tr.leaf_path.len() != n_leaves * 5 || n_leaves != n_fine[1] {
             bail!("節・葉の数が目録と合わない");
         }
+        if !tr.leaves.iter().all(u8::is_ascii_digit) {
+            bail!("葉のコードが数字でない");
+        }
         if (0..n_leaves).any(|i| (0..3).any(|t| tr.leaf_path[i * 5 + t] as usize >= core.n_nodes[t]) || tr.leaf_path[i * 5 + 3] as usize >= n_fine[0] || tr.leaf_path[i * 5 + 4] as usize >= n_fine[1]) {
             bail!("葉の道筋が節の数を超える（小包とコアが合わない）");
         }
         if !tr.node_bias.is_empty() && tr.node_bias.len() != fine {
             bail!("node.bias の数が節の数と合わない");
         }
-        if !tr.doc_leaf.is_empty() && (tr.doc_leaf.len() != core.bmx.len.len() || tr.doc_leaf.iter().any(|&l| l != NONE && l as usize >= n_leaves)) {
-            bail!("doc_leaf の数がコアの BMX の文書の数と合わない");
+        // doc_leaf の無い木では、BMX の文書がそのまま葉（コアを作ったときの国）
+        let n_docs = core.bmx.len.len();
+        if tr.doc_leaf.is_empty() && n_leaves != n_docs || !tr.doc_leaf.is_empty() && tr.doc_leaf.len() != n_docs || tr.doc_leaf.iter().any(|&l| l != NONE && l as usize >= n_leaves) {
+            bail!("葉か doc_leaf の数がコアの BMX の文書の数と合わない");
         }
         if tr.leaf_attr.is_empty() != tr.attr_schema.is_none() {
             bail!("leaf_attr 区画と attrSchema の片方だけが在る");
@@ -1907,10 +1926,11 @@ impl Model {
             Some(tr) => {
                 let s = self.fine(&r, tr, true);
                 // 文字だけの確度: 小包の calib2 の式（係数を合わせたときと同じ。応答の欄のような、6 桁の確度での頭打ちはしない）。上位の件数は、要求の k によらず 5（係数を 5 で合わせた）
-                let conf = tr.calib2.or(self.calib2).map(|(pool, c2)| {
+                let conf = tr.calib2.or(self.calib2).and_then(|(pool, c2)| {
                     let (wide, _) = self.score(&r, tr, self.by_core(tr, false), 5, b"", &[], &[], AttrMode::WSoft, pool);
                     let top = &wide[..5.min(wide.len())];
-                    level_conf(&c2, &tr.mass(top, &self.leaf_probs(top)), Some(&tr.mass(&wide, &self.leaf_probs(&wide))), top[0].0 as f64, 0)
+                    let best = top.first()?.0 as f64; // 点が全部、数でない（壊れた一式）なら、候補が無い
+                    Some(level_conf(&c2, &tr.mass(top, &self.leaf_probs(top)), Some(&tr.mass(&wide, &self.leaf_probs(&wide))), best, 0))
                 });
                 (0..5)
                     .map(|t| {
@@ -2107,7 +2127,7 @@ fn answer(m: &mut Model, line: &str, k: usize, debug: bool) -> Result<String> {
 
 // WebAssembly の口。呼び手の手順:
 //   1. zb_alloc で場所を 2 つ取り、目録（zeiban.json）と一式（zeiban.bin）の中身を書く
-//   2. zb_load（0 なら成功。一式の場所は、そのまま持ち続けるので、解放しない。目録の場所は zb_free で返してよい）
+//   2. zb_load（0 なら成功。一式の場所は、成功したら持ち続けるので、解放しない。目録の場所と、失敗したときの一式の場所は、zb_free で返す）
 //   （分けた形）国の小包は、同じ手順で目録（tariff-<国>.json）と中身を書いて zb_load_tariff（0 なら成功）
 //   3. 1 件ごとに: 入力の JSON を zb_alloc した場所に書く → zb_classify（0 なら成功）→ zb_out_ptr・zb_out_len の場所から応答（失敗のときは理由の文）を読む → 入力の場所を zb_free
 //      zb_classify が 2 のときは、要求された国の小包がまだ無い（応答の場所には国の名前）。zb_load_tariff で渡してから呼び直す
@@ -2139,12 +2159,12 @@ mod wasm {
     }
 
     /// # Safety
-    /// man・bin は、zb_alloc で取って中身を書いた場所であること。bin は、このあと解放しないこと。
+    /// man・bin は、zb_alloc で取って中身を書いた場所であること。0 を返したら、bin は解放しないこと。
     #[no_mangle]
     pub unsafe extern "C" fn zb_load(man: *const u8, man_len: usize, bin: *const u8, bin_len: usize) -> i32 {
         let load = || -> Result<Model> {
             let man: Value = serde_json::from_slice(std::slice::from_raw_parts(man, man_len))?;
-            Model::from_bundle(Bundle::from_parts(man, std::slice::from_raw_parts(bin, bin_len))?)
+            Model::from_bundle(Box::leak(Bundle::from_parts(man, std::slice::from_raw_parts(bin, bin_len))?))
         };
         match load() {
             Ok(m) => {
@@ -2160,18 +2180,17 @@ mod wasm {
     }
 
     /// # Safety
-    /// man・bin は、zb_alloc で取って中身を書いた場所であること。bin は、このあと解放しないこと。
+    /// man・bin は、zb_alloc で取って中身を書いた場所であること。0 を返したら、bin は解放しないこと。
     #[no_mangle]
     pub unsafe extern "C" fn zb_load_tariff(man: *const u8, man_len: usize, bin: *const u8, bin_len: usize) -> i32 {
         let load = || -> Result<()> {
             let m = MODEL.as_mut().context("zb_load がまだ")?;
             let man: Value = serde_json::from_slice(std::slice::from_raw_parts(man, man_len))?;
             m.fits(&man)?;
-            let tr = Tree::from_bundle(Bundle::from_parts(man, std::slice::from_raw_parts(bin, bin_len))?, m)?;
-            if m.trees.iter().any(|t| t.id == tr.id) {
-                bail!("国 {} の小包はもう読んである", tr.id);
+            if m.trees.iter().any(|t| t.id == tariff_of(&man)) {
+                bail!("国 {} の小包はもう読んである", tariff_of(&man));
             }
-            m.trees.push(tr);
+            m.trees.push(Tree::open(Bundle::from_parts(man, std::slice::from_raw_parts(bin, bin_len))?, m)?);
             Ok(())
         };
         match load() {
@@ -2355,7 +2374,7 @@ mod tests {
         let (a, b) = (z(&raw), z(&planes));
         let map: &'static [u8] = [&a[..], &b[..]].concat().leak();
         let sec = |at: usize, n: usize, raw: usize| json!({ "offset": at, "size": n, "raw": raw });
-        assert_eq!(inflate(&sec(0, a.len(), 4000), map).unwrap(), &raw[..]);
+        assert_eq!(&inflate(&sec(0, a.len(), 4000), map).unwrap()[..], &raw[..]);
         let mut s = sec(a.len(), b.len(), 4000);
         s["shuffle"] = json!(4);
         let man = json!({ "bytes": map.len(), "sections": { "x": s.clone() } });
@@ -2363,7 +2382,7 @@ mod tests {
         for (k, v) in [("codec", json!("zlib")), ("dtype", json!("uint32"))] {
             m2["sections"]["x"][k] = v;
         }
-        assert_eq!(Bundle::from_parts(m2.clone(), map).unwrap().get::<u32>("x"), &nums[..]);
+        assert_eq!(Bundle::from_parts(m2.clone(), map).unwrap().get::<u32>("x").unwrap(), &nums[..]);
         // 大きさの違い・割り切れない shuffle・位置の外・壊れた中身・知らない圧縮の形は、エラーになる
         assert!(inflate(&sec(0, a.len(), 3999), map).is_err() && inflate(&sec(0, a.len(), 4001), map).is_err());
         assert!(inflate(&sec(map.len(), 8, 4000), map).is_err() && inflate(&sec(3, a.len(), 4000), map).is_err());
@@ -2378,13 +2397,14 @@ mod tests {
     #[ignore = "コアのフォルダが 2 つ要る"]
     fn test_packed_core_equals_raw() {
         let dir = |k: &str| std::path::PathBuf::from(std::env::var(k).unwrap());
-        let (a, b) = (Bundle::open(&dir("ZEIBAN_RAW"), "zeiban").unwrap(), Bundle::open(&dir("ZEIBAN_PACKED"), "zeiban").unwrap());
+        let open = |k: &str, stem: &str| -> &'static Bundle { Box::leak(Bundle::open(&dir(k), stem).unwrap()) };
+        let (a, b) = (open("ZEIBAN_RAW", "zeiban"), open("ZEIBAN_PACKED", "zeiban"));
         assert_eq!(Bundle::core_sha(&a.man), Bundle::core_sha(&b.man));
         // 形を変えていない区画は、バイト単位で同じ（コアと、両方のフォルダにある小包）
         let bytes = |m: &Bundle, k: &str| {
             let s = &m.man["sections"][k];
             let (at, n) = (s["offset"].as_u64().unwrap() as usize, s["size"].as_u64().unwrap() as usize);
-            m.inflated.get(k).copied().unwrap_or(&m.map[at..at + n]).to_vec()
+            m.inflated.get(k).map_or(&m.map[at..at + n], |x| &x[..]).to_vec()
         };
         let same = |a: &Bundle, b: &Bundle| {
             let mut n = 0;
@@ -2396,7 +2416,7 @@ mod tests {
         };
         assert!(same(a, b) > 100);
         for t in ["tariff-us", "tariff-eu"] {
-            assert!(same(Bundle::open(&dir("ZEIBAN_RAW"), t).unwrap(), Bundle::open(&dir("ZEIBAN_PACKED"), t).unwrap()) >= 9);
+            assert!(same(open("ZEIBAN_RAW", t), open("ZEIBAN_PACKED", t)) >= 9);
         }
         let (ma, mb) = (Model::from_bundle(a, dir("ZEIBAN_RAW")).unwrap(), Model::from_bundle(b, dir("ZEIBAN_PACKED")).unwrap());
         for w in 0..ma.bmx.ptr.len() - 1 {
@@ -2408,7 +2428,7 @@ mod tests {
             assert_eq!(row(&ma), row(&mb), "語 {w}");
         }
         let (Reader::G6 { eng: ea, .. }, Reader::G6 { eng: eb, .. }) = (&ma.enc, &mb.enc) else { panic!() };
-        assert_eq!(ea.same_emb(eb).unwrap(), a.get::<f32>("g.emb.s").len());
+        assert_eq!(ea.same_emb(eb).unwrap(), a.get::<f32>("g.emb.s").unwrap().len());
     }
 
     #[test]

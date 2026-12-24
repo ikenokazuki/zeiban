@@ -57,7 +57,7 @@ struct Packed {
 
 impl Packed {
     fn load(b: &'static Bundle, name: &str, out: usize, inp: usize) -> Result<Self> {
-        let (p, s) = (b.get::<i8>(name), b.get::<f32>(&format!("{name}.s")));
+        let (p, s) = (b.get::<i8>(name)?, b.get::<f32>(&format!("{name}.s"))?);
         if p.len() != out * inp || s.len() != out || out % 16 != 0 {
             bail!("{name}: 形が [{out}, {inp}] でない");
         }
@@ -564,23 +564,23 @@ impl Engine {
         let mut layers = Vec::new();
         for i in 0..3 {
             layers.push(Layer {
-                attn_norm: (i > 0).then(|| b.get(&format!("{pre}l{i}.attn_norm"))),
+                attn_norm: (i > 0).then(|| b.get(&format!("{pre}l{i}.attn_norm"))).transpose()?,
                 qkv: Packed::load(b, &format!("{pre}l{i}.qkv"), QKV, D)?,
                 proj: Packed::load(b, &format!("{pre}l{i}.proj"), D, D)?,
-                mlp_norm: b.get(&format!("{pre}l{i}.mlp_norm")),
+                mlp_norm: b.get(&format!("{pre}l{i}.mlp_norm"))?,
                 wi: Packed::load(b, &format!("{pre}l{i}.wi"), 2 * FF, D)?,
                 wo: Packed::load(b, &format!("{pre}l{i}.wo"), D, FF)?,
                 window: (i > 0).then_some(WINDOW),
             });
         }
         Ok(Self {
-            emb: b.get("emb"),
-            emb_s: b.get("emb.s"),
-            emb_norm: b.get(&format!("{pre}emb_norm")),
+            emb: b.get("emb")?,
+            emb_s: b.get("emb.s")?,
+            emb_norm: b.get(&format!("{pre}emb_norm"))?,
             layers,
-            final_norm: b.get(&format!("{pre}final_norm")),
+            final_norm: b.get(&format!("{pre}final_norm"))?,
             q_proj: Packed::load(b, &format!("{pre}q_proj"), 5 * D, D)?,
-            q_bias: b.get(&format!("{pre}q_proj.b")),
+            q_bias: b.get(&format!("{pre}q_proj.b"))?,
             rope_global: Rope::new(160000.0),
             rope_local: Rope::new(10000.0),
         })

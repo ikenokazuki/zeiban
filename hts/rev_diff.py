@@ -23,7 +23,7 @@ def diff(old, new):
     both = set(A) & set(B)
     text = sorted(c for c in both if A[c][0] != B[c][0])
     path = sorted(c for c in both if A[c][0] == B[c][0] and A[c][1] != B[c][1])
-    # ponytail: 消えた葉と増えた葉は 8 桁の頭でしかまとめない。項をまたぐ付け替え（HS の大きな改訂）は「消えた」＋「増えた」に見える。
+    # shortcut: 消えた葉と増えた葉は 8 桁の頭でしかまとめない。項をまたぐ付け替え（HS の大きな改訂）は「消えた」＋「増えた」に見える。
     #           HS 2028 の前に、USITC・WCO の対応表を読む形に上げる。
     g = collections.defaultdict(lambda: ([], []))
     for c in gone:

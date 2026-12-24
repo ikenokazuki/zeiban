@@ -695,7 +695,7 @@ def update_bundle(
     old_ch = sorted({bytes(r[:2]).decode('ascii') for r in old_sec['leaves']})
     assert len(old_ch) == bman['n_nodes'][0], '類の数が目録と合わない'
     # label の頭の n_nodes[0] 行が、類の題名。
-    # ponytail: 項が 1 つしか無い類は、この行が「題名 > 項の文」になる（いまの関税表には無い）。出てきたら、題名を別の欄で持つ
+    # shortcut: 項が 1 つしか無い類は、この行が「題名 > 項の文」になる（いまの関税表には無い）。出てきたら、題名を別の欄で持つ
     titles = dict(zip(old_ch, old_sec['label'].tobytes().decode('utf-8').split('\n')))
     new_lv = build_canonical_levels(new_tr, new_recs, titles)
 

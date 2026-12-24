@@ -723,7 +723,7 @@ GitHub のランナーで、同じ公開の入力 `64` 件を、実行系ごと�
                     → 5 段の問いのベクトル q_t（2・4・6・8・10 桁）
                     → 節のベクトル e_t との cos
    ▼
-(3) 段ごとの点   s_t = scale_t × cos(q_t, e_t) + λ_t × BMX_t
+(3) 段ごとの点   s_t = scale_t × cos(q_t, e_t) + λ_t × BMX_t + w × 語の部品の点（文に出る語の表から）
 (4) 6 桁の点     = 2・4・6 桁の段の log softmax(s_t) を、道筋に沿って足したもの（どの国でも同じ）
 (5) 葉の点       = 6 桁の点 ＋ その 6 桁の葉の中での、8・10 桁の段の点（s_t の和の log softmax）
    ▼
@@ -874,7 +874,7 @@ GitHub のランナーで、同じ公開の入力 `64` 件を、実行系ごと�
 | 場所 | 中身 |
 |---|---|
 | `docs/` | 仕組みの説明（[architecture.md](docs/architecture.md)。コアと国の小包・答えができるまで・実行系とパッケージ・改訂の作り直し） |
-| `rs/` | 実行ファイルのソース（Rust）。`main.rs`（読み込み・採点・応答・WebAssembly の口）・`enc_g.rs`（24 層混合 2/4-bit / 6 層 4-bit 読み手の CPU 推論）・`vision.rs`（画像の読み手）・`image_in.rs`（画像ファイルの読み取りと縮小）・`fuse.rs`（文字と写真の合わせ方）・`huff.rs`（画像パックの重みの展開）・`enc.rs`（前の版の一式用の 3 層エンコーダ）・`tok.rs`（語の区切り）・`build-wasm.sh`（WebAssembly の組み立て） |
+| `rs/` | 実行ファイルのソース（Rust）。`main.rs`（読み込み・採点・応答・WebAssembly の口）・`enc_g.rs`（24 層混合 2/4-bit / 6 層 4-bit 読み手の CPU 推論）・`vision.rs`（画像の読み手）・`image_in.rs`（画像ファイルの読み取りと縮小）・`fuse.rs`（文字と写真の合わせ方）・`huff.rs`（画像パックの重みの展開）・`enc.rs`（前の版の一式用の 3 層エンコーダ）・`tok.rs`（語の区切り）・`words.rs`（語の部品の点）・`build-wasm.sh`（WebAssembly の組み立て） |
 | `js/` | `zeiban.mjs`: `zeiban.wasm` を読む小さな包み（JavaScript。依存なし）と、そのコマンド。npm のパッケージ `zeiban` の中身（`package.json`・`README.md`） |
 | `bench/` | 実行系ごとの速さ・メモリ・答えを、同じ公開の入力で比べる台本（`run.py`）と入力（`inputs.jsonl`） |
 | `py/zeiban.py` | Python の参照用の実装（読み手は torch、残りは numpy） |
@@ -887,7 +887,7 @@ GitHub のランナーで、同じ公開の入力 `64` 件を、実行系ごと�
 | `releases/` | 関税率表の版ごとの JSON（gzip）と、索引 `index.json`（版の名前・日付・sha256・葉の数・型）。EU の表は `releases/eu/`。リリースのファイルの sha256 は `releases/zeiban-<タグ>.sha256`（パッケージを組むときに照らす） |
 | `diffs/` | となり合う版の差分（増えた葉・消えた葉・文が変わった葉・消えた葉の行き先・型） |
 | `bulletins/` | 税関の公報から抜き出した、判例の取り消し・変更の告示 |
-| `hts/` | `tree.py`（JSON から木を作る）・`rev_diff.py`（差分）・`rev_remap.py`（正解の付け替え）・`rev_update.py`（再学習なし版更新）・`rev_verify.py`（組み立て直した一式の確かめ）・`split.py`（コアと国の小包に分ける・改訂の小包）・`pack_core.py`（コアを配布の形に縮める・戻す）・`eu_tree.py`（EU の表を取って木にする・EU の見張り）・`watch.py`（版の見張り）・`bulletin.py`（公報の見張り）・`ja_labels.py`（日本の関税率表の品名。表は `ja/hs6_ja.json`）・`ja_verify.py`（日本語の欄の確かめ） |
+| `hts/` | `tree.py`（JSON から木を作る）・`rev_diff.py`（差分）・`rev_remap.py`（正解の付け替え）・`rev_update.py`（再学習なし版更新）・`rev_verify.py`（組み立て直した一式の確かめ）・`split.py`（コアと国の小包に分ける・改訂の小包）・`words.py`（語の部品をコアと小包に入れる）・`pack_core.py`（コアを配布の形に縮める・戻す）・`eu_tree.py`（EU の表を取って木にする・EU の見張り）・`watch.py`（版の見張り）・`bulletin.py`（公報の見張り）・`ja_labels.py`（日本の関税率表の品名。表は `ja/hs6_ja.json`）・`ja_verify.py`（日本語の欄の確かめ） |
 | `.github/workflows/` | 見張りの定期実行（米国の版は毎日、EU の表・公報・日本の関税率表は毎週）と、改訂の小包の作り直し・パッケージの組み立て |
 
 道具の自己確認:
@@ -898,6 +898,7 @@ python3 hts/rev_remap.py demo
 python3 hts/rev_update.py demo
 python3 hts/rev_verify.py demo
 python3 hts/split.py demo
+python3 hts/words.py demo
 python3 hts/pack_core.py demo
 python3 hts/huff8.py
 python3 hts/eu_tree.py demo
@@ -926,6 +927,7 @@ python3 py/zeiban_ref.py demo
 - 学習と索引に使ったデータ: “CROSS Rulings HTS Dataset for Tariff Classification by Flexify.AI Inc. (https://www.flexify.ai)”（Apache-2.0。問いの決まり文句を外し、コードを現行の版に付け替えて使った）、Amazon の Shopping Queries Dataset（ESCI、Apache-2.0）、Shopify の product-catalogue（Apache-2.0）、[`fklc/cbp-rulings-past-2012`](https://huggingface.co/datasets/fklc/cbp-rulings-past-2012)（MIT）。
 - 学習と、日本語の評価に使ったデータ: 出典「税関ホームページ（<https://www.customs.go.jp/>）事前教示回答事例（品目分類関係）」。検索結果の一覧を加工して作成した。
 - 学習と、EU の小包の学習・当てはめ・評価に使ったデータ: 英国歳入関税庁（HMRC）の Advance Tariff Rulings（<https://www.tax.service.gov.uk/search-for-advance-tariff-rulings>）。Contains public sector information licensed under the [Open Government Licence v3.0](https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/).
+- 語の部品の学習に使ったデータ（`v0.11.0` の次の版から）: 欧州委員会の公開データ [European Binding Tariff Information (EBTI)](https://data.europa.eu/data/datasets/european-binding-tariff-information)（© European Union, 1995–2026。出どころを書けば再利用できる。番号・分類の理由などの文を除き、英語の裁定だけを使った）と、米国の税関の判例（CROSS）の全件を 1 つのファイルで配る [AMCROSS](https://amcross.us/)。
 - EU の小包（`tariff-eu.json`・`tariff-eu.bin`）と `releases/eu/` の表: 英国歳入関税庁（HMRC）の Trade Tariff（北アイルランド版。<https://www.trade-tariff.service.gov.uk/>）。Contains public sector information licensed under the [Open Government Licence v3.0](https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/).
 - 学習データの一部は、LLM（Anthropic の Claude Haiku 5.5・Google の Gemini Decision 1）の出力から作った。
 - `releases/` の 2025HTSBasic〜2026HTSRev21 の写しは、Budget-Lab-Yale/tariff-rate-tracker のもの（MIT。`releases/LICENSE.Budget-Lab-Yale`）。

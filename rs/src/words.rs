@@ -132,9 +132,12 @@ impl Nodes {
         if b.man["words"].is_null() {
             return Ok(None);
         }
-        let x = Self { q: b.section("w.node4")?, s: b.section("w.node.s")?, b: b.section("w.node.b")?, w: above0(&b.man["words"]["w"]).context("目録の words.w（0 より大きい数）")? };
+        let x = Self { q: b.get("w.node4")?, s: b.get("w.node.s")?, b: b.get("w.node.b")?, w: above0(&b.man["words"]["w"]).context("目録の words.w（0 より大きい数）")? };
         if x.b.len() != n || x.s.len() < n || x.q.len() != x.s.len() * DIM / 2 {
             bail!("語の部品の節の数が合わない");
+        }
+        if !x.s.iter().chain(x.b).all(|v| v.is_finite()) {
+            bail!("語の部品の節に、数でない値がある");
         }
         Ok(Some(x))
     }
@@ -157,7 +160,11 @@ fn above0(v: &Value) -> Option<f32> {
 // 目盛りの表: 目録の [最小, 比] の等比の n 個
 fn steps(m: &Value, k: &str, n: usize) -> Result<Vec<f32>> {
     let (lo, r) = above0(&m[k][0]).zip(above0(&m[k][1])).with_context(|| format!("目録の words.{k}（0 より大きい 2 つの数）"))?;
-    Ok((0..n).map(|i| (lo as f64 * (r as f64).powi(i as i32)) as f32).collect())
+    let v: Vec<f32> = (0..n).map(|i| (lo as f64 * (r as f64).powi(i as i32)) as f32).collect();
+    if !v[n - 1].is_finite() {
+        bail!("目録の words.{k} が大きすぎる");
+    }
+    Ok(v)
 }
 
 pub struct Words {
@@ -181,11 +188,11 @@ impl Words {
         };
         let m = &b.man["words"];
         let s = Self {
-            head: b.section("w.head")?,
-            vec: b.section("w.vec")?,
-            code: b.section::<u8>("w.code")?.as_chunks().0,
-            tail: b.section("w.tail")?,
-            to: b.section("w.to")?,
+            head: b.get("w.head")?,
+            vec: b.get("w.vec")?,
+            code: b.get::<u8>("w.code")?.as_chunks().0,
+            tail: b.get("w.tail")?,
+            to: b.get("w.to")?,
             node,
             idf: steps(m, "idf", 256)?,
             scale: steps(m, "scale", 256)?,
@@ -262,8 +269,8 @@ mod tests {
         assert_eq!(ids(&"綿".repeat(CAP + 5), &n).len(), 2); // 同じ 2 文字・3 文字は 1 つだけ。長い文は途中で切る
     }
 
-    // py/zeiban.py demo と同じ例: 語 9 つ・節 5 つ・代表 2 つの小さな部品。区画 without は入れない
-    fn toy(without: &str) -> Result<Option<Words>> {
+    // py/zeiban.py demo と同じ例: 語 9 つ・節 5 つ・代表 2 つの小さな部品。区画 without は入れない。節の定数の 1 つ目に bad を足す。idf の比は ratio
+    fn toy(without: &str, bad: f32, ratio: f64) -> Result<Option<Words>> {
         let id = |x: &str| crc32fast::hash(x.as_bytes());
         // 番号の順に並べた語 → (番号, もとの並びでの場所)
         let keys = |w: &[&str]| {
@@ -287,7 +294,7 @@ mod tests {
             ("w.to", "uint16", to.iter().flat_map(|x| x.to_le_bytes()).collect()),
             ("w.node4", "uint8", node),
             ("w.node.s", "float32", f32s((1..8).map(|r| r as f32 * 0.01).collect())),
-            ("w.node.b", "float32", f32s((0..5).map(|r| r as f32 * 0.1 - 0.2).collect())),
+            ("w.node.b", "float32", f32s((0..5).map(|r| r as f32 * 0.1 - 0.2 + if r == 0 { bad } else { 0.0 }).collect())),
         ];
         let (mut raw, mut man) = (Vec::<u8>::new(), serde_json::Map::new());
         for (k, t, b) in secs.into_iter().filter(|x| x.0 != without) {
@@ -295,17 +302,18 @@ mod tests {
             man.insert(k.into(), serde_json::json!({ "offset": raw.len(), "size": b.len(), "dtype": t }));
             raw.extend(b);
         }
-        let words = serde_json::json!({ "w": 0.7, "idf": [1.0, 1.01], "scale": [0.001, 1.02], "force": [0.5, 1.5], "tidf": 9.0 });
+        let words = serde_json::json!({ "w": 0.7, "idf": [1.0, ratio], "scale": [0.001, 1.02], "force": [0.5, 1.5], "tidf": 9.0 });
         let map: &'static mut [u64] = vec![0u64; raw.len().div_ceil(8)].leak();
         // SAFETY: u64 の並びを、同じ場所のバイトの並びとして使う
         let map = unsafe { std::slice::from_raw_parts_mut(map.as_mut_ptr().cast::<u8>(), raw.len()) };
         map.copy_from_slice(&raw);
-        Words::new(Bundle::from_parts(serde_json::json!({ "bytes": raw.len(), "sections": man, "words": words }), map)?, 5)
+        let map: &'static [u8] = map;
+        Words::new(Box::leak(Bundle::from_parts(serde_json::json!({ "bytes": raw.len(), "sections": man, "words": words }), map)?), 5)
     }
 
     #[test]
     fn same_as_py() {
-        let (w, n) = (toy("").unwrap().unwrap(), Nfkc::empty());
+        let (w, n) = (toy("", 0.0, 1.01).unwrap().unwrap(), Nfkc::empty());
         let near = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 2e-5 * (1.0 + y.abs()));
         for (text, h, s) in PY {
             let t = w.read(text, &n).unwrap();
@@ -315,7 +323,9 @@ mod tests {
             assert!(near(&[t[0], t[1], t[127]], &h) && near(&p, &s), "{text}: {:?} {p:?}", [t[0], t[1], t[127]]);
         }
         assert!(w.read("unknown things only", &n).is_none() && w.read("", &n).is_none());
-        assert!(["w.head", "w.to", "w.node4"].iter().all(|k| toy(k).is_err())); // 区画が欠けた一式は、止まらずにエラー
+        // 区画が欠けた一式・数でない値のある一式は、止まらずにエラー
+        assert!(["w.head", "w.to", "w.node4"].iter().all(|k| toy(k, 0.0, 1.01).is_err()));
+        assert!(toy("", f32::NAN, 1.01).is_err() && toy("", f32::INFINITY, 1.01).is_err() && toy("", 0.0, 2.0).is_err());
     }
 
     // (文, 文のベクトルの 1・2・128 番目, 節の点)

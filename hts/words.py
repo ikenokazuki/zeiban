@@ -46,7 +46,7 @@ def keys(ids) -> tuple[np.ndarray, np.ndarray]:
 def table(v) -> tuple[list[float], np.ndarray]:
     """0 より大きい数の並び → (等比の 256 段の表 [最小, 比], いちばん近い段の番号)"""
     lo, hi = float(v.min()), float(v.max())
-    assert lo > 0
+    assert 0 < lo and np.isfinite(hi)
     r = max((hi / lo) ** (1 / 255), 1 + 1e-6)
     return [lo, r], np.clip(np.round(np.log(v / lo) / np.log(r)), 0, 255).astype(np.uint8)
 
@@ -55,8 +55,9 @@ def nodes(p) -> dict:
     """節のベクトル・目盛り・定数 → 区画"""
     q = np.asarray(p['node']).astype(np.int64)
     assert q.shape[1] == DIM and abs(q).max() <= 7 and len(p['node_s']) == len(q) >= len(p['bias'])
-    q = (q + 8).astype(np.uint8)
-    return {'w.node4': q[:, 0::2] | q[:, 1::2] << 4, 'w.node.s': np.asarray(p['node_s'], np.float32), 'w.node.b': np.asarray(p['bias'], np.float32)}
+    q, s, b = (q + 8).astype(np.uint8), np.asarray(p['node_s'], np.float32), np.asarray(p['bias'], np.float32)
+    assert np.isfinite(s).all() and np.isfinite(b).all(), '節の目盛りか定数に、数でない値がある'
+    return {'w.node4': q[:, 0::2] | q[:, 1::2] << 4, 'w.node.s': s, 'w.node.b': b}
 
 
 def core_sections(p, n: int) -> tuple[dict, dict]:
@@ -99,7 +100,7 @@ def put(src: Path, out: Path, core, packs: dict) -> dict:
             man['words'] = meta
         ss, man['bytes'], man['sha256'] = write_sections(out / man['file'], S)
         sha = sha or man['sha256']
-        (out / f.name).write_text(json.dumps({**man, 'sections': ss}, ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
+        (out / f.name).write_text(json.dumps({**man, 'sections': ss}, ensure_ascii=False, indent=1, allow_nan=False) + '\n', encoding='utf-8')
         sizes[f.stem] = {'bytes': man['bytes'], 'words': sum(x['size'] for k, x in ss.items() if k.startswith('w.'))}
     missing = [t for t in packs if f'tariff-{t}' not in sizes]
     assert not missing, f'小包が無い: {missing}'
@@ -131,13 +132,15 @@ def demo() -> None:
         put(a, b, P, {'xx': U})
         put(b, c, P, {'xx': U})                    # 入れ直しても同じもの
         assert all(f.read_bytes() == (c / f.name).read_bytes() for f in b.iterdir()) and len(list(c.iterdir())) == 6
+        def refused(core, packs):
+            try:
+                put(a, Path(td) / 'd', core, packs)
+            except (AssertionError, ValueError):
+                return True
+        assert refused({**P, 'bias': np.r_[np.nan, P['bias'][1:]]}, {}) and refused({**P, 'tidf': np.inf}, {}) and refused(P, {'xx': {**U, 'node_s': U['node_s'] * np.inf}}), '数でない値を通した'
         x = json.loads((a / 'tariff-xx.json').read_text(encoding='utf-8'))
         (a / 'tariff-xx.json').write_text(json.dumps({**x, 'coreSha256': '0' * 64}), encoding='utf-8')
-        try:
-            put(a, Path(td) / 'd', P, {})
-            sys.exit('ほかのコアの小包を通した')
-        except AssertionError:
-            pass
+        assert refused(P, {}), 'ほかのコアの小包を通した'
         man, sec = zeiban.open_bundle(b, 'zeiban')
         (xm, xs), (ym, ys) = zeiban.open_bundle(b, 'tariff-xx'), zeiban.open_bundle(b, 'tariff-yy')
         assert list(sec('x')) == list(range(9)) and xm['coreSha256'] == ym['coreSha256'] == man['sha256'] != sha and 'words' not in ym and ys.names == ['node4']

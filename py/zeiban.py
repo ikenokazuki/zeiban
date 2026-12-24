@@ -599,6 +599,8 @@ class WordNodes:
         self.b, self.w = sec('w.node.b'), float(man['words']['w'])
         if not len(self.b) == n <= len(self.v):
             raise ValueError('語の部品の節の数が合わない')
+        if not (np.isfinite(self.v).all() and np.isfinite(self.b).all()):
+            raise ValueError('語の部品の節に、数でない値がある')
 
     def add(self, h, at, n):
         """節 at.. の n 個の点に足す分 = w ×（ベクトル・h ＋ 定数）"""
@@ -683,7 +685,7 @@ class Tree:
         pack = not skip
         self.calib = [man['calib'], man['calibPrefix']] if pack and man.get('calib') else None
         self.calib2 = man.get('calib2') if pack else None
-        self.words = WordNodes(man, sec, fine) if pack and man.get('words') else None  # 語の部品の 8・10 桁の節
+        self.words = WordNodes(man, sec, fine) if pack and man.get('words') is not None else None  # 語の部品の 8・10 桁の節
         n = len(self.codes)
         if len(self.node) != fine or len(self.node_s) != fine or len(self.leaf_path) != n or n != self.n_fine[1]:
             raise ValueError('節・葉の数が目録と合わない')
@@ -691,8 +693,12 @@ class Tree:
             raise ValueError('葉の道筋が節の数を超える（小包とコアが合わない）')
         if self.node_bias is not None and len(self.node_bias) != fine:
             raise ValueError('node.bias の数が節の数と合わない')
-        if self.doc_leaf is not None and (len(self.doc_leaf) != core.n_docs or ((self.doc_leaf != NONE) & (self.doc_leaf >= n)).any()):
-            raise ValueError('doc_leaf の数がコアの BMX の文書の数と合わない')
+        if self.doc_leaf is None:                                                     # BMX の文書がそのまま葉（コアを作ったときの国）
+            bad = n != core.n_docs
+        else:
+            bad = len(self.doc_leaf) != core.n_docs or ((self.doc_leaf != NONE) & (self.doc_leaf >= n)).any()
+        if bad:
+            raise ValueError('葉か doc_leaf の数がコアの BMX の文書の数と合わない')
         if (self.leaf_attr is None) != (self.attr_schema is None):
             raise ValueError('leaf_attr 区画と attrSchema の片方だけが在る')
         if self.leaf_attr is not None and len(self.leaf_attr) != n:
@@ -773,7 +779,7 @@ class Zeiban:
         if self.hs6 and not mono and not self.calib6:
             raise ValueError('目録の decode が hs6 のコアには、6 桁の確度の係数 calib6 が要る')
         self.lam_long = lam_long_of(man)                                              # 語の多い文での λ の倍率
-        self.words = Words(man, sec, base) if man.get('words') else None
+        self.words = Words(man, sec, base) if man.get('words') is not None else None
         # BMX の文書ごとの 2・4・6 桁の節の番号。前の 1 つの一式では、葉の道筋（文書 = 葉）
         self.doc_path = (sec('leaf_path').reshape(-1, LEVELS)[:, :3] if mono else sec('doc_path').reshape(-1, 3)).astype(np.int64)
         self.labels = lines_of(man, sec, 'label')[:base]

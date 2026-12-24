@@ -11,7 +11,7 @@ product text
    │
    ▼
 core (zeiban.bin, zeiban.json; 63.2 MB) ── shared by every tariff
-   reader (24 layers), tokenizers, lexical index (BMX),
+   reader (24 layers), tokenizers, lexical index (BMX), word tables,
    vectors and names (English, Japanese) of the 2-, 4- and 6-digit nodes,
    6-digit calibration (calib6)
    │
@@ -21,7 +21,7 @@ core (zeiban.bin, zeiban.json; 63.2 MB) ── shared by every tariff
 ```
 
 - The first 6 digits of a tariff schedule are the international HS, so the core holds them once. The 8- and 10-digit levels differ by country and live in one pack per tariff.
-- All of the computation is one Rust source file (`rs/src/main.rs`), built as a native executable and as WebAssembly. The pip and npm packages wrap these.
+- All of the computation is in Rust (`rs/src/`, starting from `main.rs`). The same source is built as a native executable and as WebAssembly. The pip and npm packages wrap these.
 - The input is text only. The base model, `google/embeddinggemma-2`, also reads images and audio (a 16-layer vision encoder and a 12-layer audio encoder), but zeiban retrains and uses only its 24 text layers; the vision and audio parts are not in the bundle.
 - A request picks the tariff with `"tariff"`. **The core decides the 6 digits, so they are the same whichever tariff you pick, and also with no pack** (see [How the 6 digits are decided](#how-the-6-digits-are-decided)).
 
@@ -60,7 +60,7 @@ The released files are compressed without changing any answer (not counting the 
 | Token embeddings (`g.emb`) | 12.57 → 10.09 MB | one Huffman stream per token with one shared code table (`g.emb.len`, `g.emb.ptr`). Only the tokens in use are unpacked |
 | Every other section that shrinks (tokenizer tables, names, node vectors, leaf tables; core and packs) | 7.96 → 2.70 MB in the core | zlib. The section table carries `codec: "zlib"` and the original size `raw`. Sections with `shuffle` (bytes per number) store the bytes of equal significance together |
 
-- The zlib sections are unpacked once, in parallel, at load. Compared with `v0.11.0`, the first answer comes about 0.1 s later and resident memory grows by about 15 MB (about 23 MB with the word tables; 125 MB at most). Later answers are as fast as before.
+- The zlib sections are unpacked once, in parallel, at load. Compared with `v0.11.0`, the first answer comes about 0.1 s later and resident memory grows by about 15 MB (about 23 MB with the word tables). The peak, long descriptions included, is about 126 MB with one pack and 137 MB with both. Later answers are as fast as before.
 - `hts/pack_core.py` builds this form and checks after writing that it unpacks to the original `.bin` files byte for byte. `unpack` restores the original form.
 - `sha256` and `bytes` in a manifest describe the released file; `rawSha256` and `rawBytes` the file before compression.
 - The native binary, WebAssembly, `py/zeiban.py` and the tools in `hts/` read the original form, the `v0.11.0` form (`format: 2`) and this form. Earlier binaries cannot read this form: they stop at load and give no answer.
@@ -180,14 +180,14 @@ The core (the 24-layer reader and the 2-, 4- and 6-digit nodes) stays frozen; fr
    - Lexical match (`doc_leaf`): cross-country remapping of US leaves onto EU leaves acted as noise at 8 and 10 digits, so `doc_leaf` is filled with `0xFFFF` to disable 8/10-digit BMX while leaving the core's 2/4/6-digit BMX untouched.
    - Learned biases (`node.bias`): trained structure priors ("Other" and last-branch indicators) combined with per-node residuals.
    - Questions about the 8 and 10 digits: **the first EU 8- and 10-digit answer remains meant to be confirmed with the questions.**
-4. **8- and 10-digit nodes of the word tables** (`w.*`, since the release after `v0.11.0`): with the text vector frozen, only the 8- and 10-digit nodes are trained, on UK rulings and on the EU rulings (EBTI) written in English (softmax over the leaves of the correct 6 digits). When the 6 digits are right, the first answer is right for 0.88 (8 digits) and 0.84 (10 digits) of the held-out UK rulings. The weight was chosen on the training split of UK rulings.
-5. **Calibration** (`calib2`) of the 8- and 10-digit levels was refitted on the training split of UK rulings.
+4. **8- and 10-digit nodes of the word tables** (`w.*`, since the release after `v0.11.0`): with the text vector frozen, only the 8- and 10-digit nodes are trained, on UK rulings and on the EU rulings (EBTI) written in English (softmax over the leaves of the correct 6 digits). Given the correct 6 digits, the first answer is right for 0.88 (8 digits) and 0.84 (10 digits) of the held-out UK rulings. The weight was chosen on the training split of UK rulings.
+5. **Calibration** (`calib2`) of the 8- and 10-digit levels was refitted on the training split of UK rulings. With the word tables, a fifth of that split (1,136 rulings) was left out of training their nodes, and the coefficients were fitted on that fifth. The nodes that ship were then retrained on the whole split.
 
 ## Runtimes and packages
 
 | Runtime | What it is | Where packs come from |
 |---|---|---|
-| Executable (`zeiban <folder>`) | built from `rs/src/main.rs`; AVX2 on x86-64, NEON on ARM64, plain Rust elsewhere | `tariff-<name>.json` in the core folder and in the folders of `ZEIBAN_TARIFFS` (a path list) |
+| Executable (`zeiban <folder>`) | built from `rs/`; AVX2 on x86-64, NEON on ARM64, plain Rust elsewhere | `tariff-<name>.json` in the core folder and in the folders of `ZEIBAN_TARIFFS` (a path list) |
 | WebAssembly (`zeiban.wasm`) | the same source, one thread | the caller passes packs with `zb_load_tariff`; `zb_classify` returns 2 when the requested pack is not loaded yet |
 | Python reference (`py/zeiban.py`) | torch and numpy, for cross-checking | as the executable (the core folder and `ZEIBAN_TARIFFS`; earlier one-file bundles too) |
 
@@ -226,6 +226,7 @@ The core (the 24-layer reader and the 2-, 4- and 6-digit nodes) stays frozen; fr
 | Path | Role |
 |---|---|
 | `rs/src/main.rs` | loading (core and packs, `treeId` check), scoring, 6-digit decoding, confidence, questions, responses, the WebAssembly interface |
+| `rs/src/words.rs` | scores of the word tables |
 | `hts/split.py` | splits a single bundle into a core and a pack (`split`), joins them back (`join`), builds another tariff's pack (`pack`), rebuilds a pack for a revision (`rebuild`), writes the download sha256 (`pin`) |
 | `hts/words.py` | puts trained word tables into the core and the packs |
 | `hts/pack_core.py` | compresses the core and the packs for release, and restores them (`unpack`) |

@@ -39,7 +39,7 @@ pub struct P4 {
 
 impl P4 {
     fn load(b: &'static Bundle, name: &str, out: usize, inp: usize) -> Result<Self> {
-        let (p, s) = (b.get::<u8>(name), b.get::<f32>(&format!("{name}.s")));
+        let (p, s) = (b.get::<u8>(name)?, b.get::<f32>(&format!("{name}.s"))?);
         if p.len() != out * inp / 2 || s.len() != out || out % 16 != 0 {
             bail!("{name}: P4 形が [{out}, {inp}] でない");
         }
@@ -57,7 +57,7 @@ pub struct P2 {
 
 impl P2 {
     fn load(b: &'static Bundle, name: &str, out: usize, inp: usize) -> Result<Self> {
-        let (p, s) = (b.get::<u8>(name), b.get::<f32>(&format!("{name}.s")));
+        let (p, s) = (b.get::<u8>(name)?, b.get::<f32>(&format!("{name}.s"))?);
         if p.len() != out * inp / 4 || s.len() != out || out % 16 != 0 {
             bail!("{name}: P2 形が [{out}, {inp}] でない");
         }
@@ -75,7 +75,7 @@ pub struct P2K {
 
 impl P2K {
     fn load(b: &'static Bundle, name: &str, out: usize, inp: usize) -> Result<Self> {
-        let (p, s) = (b.get::<u8>(name), b.get::<f32>(&format!("{name}.s")));
+        let (p, s) = (b.get::<u8>(name)?, b.get::<f32>(&format!("{name}.s"))?);
         if p.len() != out * inp / 4 || s.len() != out || out % 4 != 0 || inp % 128 != 0 {
             bail!("{name}: P2K 形が [{out}, {inp}] でない");
         }
@@ -101,7 +101,7 @@ impl<'a> P4K<'a> {
 
 impl P4K<'static> {
     fn load(b: &'static Bundle, name: &str, out: usize, inp: usize) -> Result<Self> {
-        let (p, s) = (b.get::<u8>(name), b.get::<f32>(&format!("{name}.s")));
+        let (p, s) = (b.get::<u8>(name)?, b.get::<f32>(&format!("{name}.s"))?);
         if p.len() != out * inp / 2 || s.len() != out || out % 4 != 0 || inp % 64 != 0 {
             bail!("{name}: P4K 形が [{out}, {inp}] でない");
         }
@@ -1990,16 +1990,16 @@ enum Emb {
 
 impl Emb {
     fn load(b: &'static Bundle, n: usize) -> Result<Self> {
-        let data = b.get::<u8>("g.emb");
+        let data = b.get::<u8>("g.emb")?;
         let s = &b.man["sections"]["g.emb"];
         let (e, len) = match s["codec"].as_str() {
             None => (Self::Plain(data), data.len()),
             Some("huff8-rows") => {
-                let ptr = b.get::<u32>("g.emb.ptr");
+                let ptr = b.get::<u32>("g.emb.ptr")?;
                 if ptr.len() != n + 1 {
                     bail!("語の埋め込みの行の数が合わない");
                 }
-                (Self::Rows { huff: crate::huff::Rows::new(b.get("g.emb.len"))?, ptr, data }, s["raw"].as_u64().unwrap_or(0) as usize)
+                (Self::Rows { huff: crate::huff::Rows::new(b.get("g.emb.len")?)?, ptr, data }, s["raw"].as_u64().unwrap_or(0) as usize)
             }
             Some(c) => bail!("語の埋め込みの圧縮の形 {c} を、この版の zeiban では読めない"),
         };
@@ -2068,7 +2068,7 @@ impl Engine {
             let use_k128 = k128 || (hybrid && bits == 2);
             let lin = |k: &str, out: usize, inp: usize| Mat::load(b, &format!("g.l{i}.{k}"), out, inp, bits, use_k128);
             let vec = |k: &str, n: usize| -> Result<&'static [f32]> {
-                let v = b.get::<f32>(&format!("g.l{i}.{k}"));
+                let v = b.get::<f32>(&format!("g.l{i}.{k}"))?;
                 if v.len() != n {
                     bail!("g.l{i}.{k}: 長さが {n} でない");
                 }
@@ -2103,15 +2103,15 @@ impl Engine {
             PleProj::B16(P4::load(b, "g.ple", nl * H, H)?)
         };
         let e = Self {
-            emb: Emb::load(b, b.get::<f32>("g.emb.s").len())?,
-            emb_s: b.get("g.emb.s"),
+            emb: Emb::load(b, b.get::<f32>("g.emb.s")?.len())?,
+            emb_s: b.get("g.emb.s")?,
             ple,
-            ple_norm: b.get("g.ple.norm"),
+            ple_norm: b.get("g.ple.norm")?,
             layers,
-            norm: b.get("g.norm"),
+            norm: b.get("g.norm")?,
             eproj: P4::load(b, "g.eproj", STATE, H)?,
             q_proj: P4::load(b, "g.q_proj", 5 * D, STATE)?,
-            q_bias: b.get("g.q_proj.b"),
+            q_bias: b.get("g.q_proj.b")?,
             ropes: [Rope::new(256, 10000.0), Rope::new(512, 1000000.0)],
         };
         if e.ple_norm.len() != H || e.norm.len() != H || e.q_bias.len() != 5 * D {
