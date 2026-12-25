@@ -6,7 +6,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "zeiban-bundle"
-version = "0.11.0"
+version = "0.12.0"
 description = "Model data (the bundle) for zeiban, a small CPU-only model that predicts the 10-digit US HTS code"
 readme = "README.md"
 requires-python = ">=3.9"

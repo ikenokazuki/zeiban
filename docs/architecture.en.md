@@ -50,7 +50,7 @@ Besides the section table, the manifest (`zeiban.json`) has:
 - `words`: the settings of the [word tables](#word-tables). A bundle without this field has no word tables.
 - `tariffs`: for each pack, the release and the sha256 of its manifest, checked when a pack is downloaded. Written at release time by `hts/split.py pin`.
 
-### Compression (`format: 3` in the manifest, since the release after `v0.11.0`)
+### Compression (`format: 3` in the manifest, since `v0.12.0`)
 
 The released files are compressed without changing any answer (not counting the word tables: core `75.0` → `59.7 MB`, US pack `6.3` → `2.6 MB`, EU pack `5.8` → `2.6 MB`). The reader's layers (43 MB) are stored as is and memory-mapped.
 
@@ -60,20 +60,21 @@ The released files are compressed without changing any answer (not counting the 
 | Token embeddings (`g.emb`) | 12.57 → 10.09 MB | one Huffman stream per token with one shared code table (`g.emb.len`, `g.emb.ptr`). Only the tokens in use are unpacked |
 | Every other section that shrinks (tokenizer tables, names, node vectors, leaf tables; core and packs) | 7.96 → 2.70 MB in the core | zlib. The section table carries `codec: "zlib"` and the original size `raw`. Sections with `shuffle` (bytes per number) store the bytes of equal significance together |
 
-- The zlib sections are unpacked once, in parallel, at load. Compared with `v0.11.0`, the first answer comes about 0.1 s later and resident memory grows by about 15 MB (about 23 MB with the word tables). The peak, long descriptions included, is about 126 MB with one pack and 137 MB with both. Later answers are as fast as before.
+- The zlib sections are unpacked once, in parallel, at load. Compared with `v0.11.0`, the first answer comes about 0.06 s later and peak resident memory grows by about 22 MB (0.04 s and 13 MB with the core alone), word tables included. The peak, long descriptions included, is about 133 MB with one pack and 140 MB with both. Later answers are as fast as before.
 - `hts/pack_core.py` builds this form and checks after writing that it unpacks to the original `.bin` files byte for byte. `unpack` restores the original form.
 - `sha256` and `bytes` in a manifest describe the released file; `rawSha256` and `rawBytes` the file before compression.
 - The native binary, WebAssembly, `py/zeiban.py` and the tools in `hts/` read the original form, the `v0.11.0` form (`format: 2`) and this form. Earlier binaries cannot read this form: they stop at load and give no answer.
 
 ### Word tables
 
-Since the release after `v0.11.0`. Small tables that score the nodes directly from the words in the text (the `w.*` sections and `words` in the manifest). Their scores are added to the reader's.
+Since `v0.12.0`. Small tables that score the nodes directly from the words in the text (the `w.*` sections and `words` in the manifest). Their scores are added to the reader's.
 
 - **Terms**: the text is normalized (NFKC, lower case, accented letters to base letters: `é` → `e`, `ß` → `ss`). The terms are single words, pairs of adjacent words, the first five and last five letters of words with seven or more letters, and the two- and three-character pieces of Japanese runs. A term is looked up by the top 24 bits of its CRC-32; the terms themselves are not in the bundle.
 - **Text vector**: `h = 8 Σ w v ÷ √(Σ w²)`, where `v` is the term's 128-dimensional vector and `w` its rarity (idf, doubled for terms in the title). Terms missing from the tables count only in the denominator, so a text with many unknown words gets smaller scores.
 - **Node scores**: node vector · `h` + a constant. The 2-, 4- and 6-digit nodes are in the core, the 8- and 10-digit nodes in each tariff pack. `h` does not depend on the tariff, so adding a country only adds nodes to its pack.
 - **Weight**: `words.w` in the manifest, one for the core and one for each pack.
 - **Storage**: the 40,000 terms that matter most have a 2-bit vector of 128 dimensions (about 35 bytes each after compression). Each of the other 498,000 terms points to one node or prototype vector with a strength (about 3 bytes each).
+- **Training** runs on a CPU, separately from the reader, whose weights stay as they are. The data is listed in the [README](../README.en.md#data).
 - `hts/words.py` writes the tables. A schedule revision carries the 8- and 10-digit nodes over by code; a new code gets the mean of its siblings under the same 8 digits, or else the same 6 digits (`carry_words` in `hts/split.py`).
 
 ### Tariff packs (`tariff-<name>.json`, `tariff-<name>.bin`)
@@ -180,7 +181,7 @@ The core (the 24-layer reader and the 2-, 4- and 6-digit nodes) stays frozen; fr
    - Lexical match (`doc_leaf`): cross-country remapping of US leaves onto EU leaves acted as noise at 8 and 10 digits, so `doc_leaf` is filled with `0xFFFF` to disable 8/10-digit BMX while leaving the core's 2/4/6-digit BMX untouched.
    - Learned biases (`node.bias`): trained structure priors ("Other" and last-branch indicators) combined with per-node residuals.
    - Questions about the 8 and 10 digits: **the first EU 8- and 10-digit answer remains meant to be confirmed with the questions.**
-4. **8- and 10-digit nodes of the word tables** (`w.*`, since the release after `v0.11.0`): with the text vector frozen, only the 8- and 10-digit nodes are trained, on UK rulings and on the EU rulings (EBTI) written in English (softmax over the leaves of the correct 6 digits). Given the correct 6 digits, the first answer is right for 0.88 (8 digits) and 0.84 (10 digits) of the held-out UK rulings. The weight was chosen on the training split of UK rulings.
+4. **8- and 10-digit nodes of the word tables** (`w.*`, since `v0.12.0`): with the text vector frozen, only the 8- and 10-digit nodes are trained, on UK rulings and on the EU rulings (EBTI) written in English (softmax over the leaves of the correct 6 digits). Given the correct 6 digits, the first answer is right for 0.88 (8 digits) and 0.84 (10 digits) of the held-out UK rulings. The weight was chosen on the training split of UK rulings.
 5. **Calibration** (`calib2`) of the 8- and 10-digit levels was refitted on the training split of UK rulings. With the word tables, a fifth of that split (1,136 rulings) was left out of training their nodes, and the coefficients were fitted on that fifth. The nodes that ship were then retrained on the whole split.
 
 ## Runtimes and packages

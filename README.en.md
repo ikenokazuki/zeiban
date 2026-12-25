@@ -4,9 +4,9 @@
 
 A small model that predicts tariff codes from a product text (name, material, categories, description). One core gives the code up to 6 digits (the HS subheading, shared internationally); 8 and 10 digits come from a tariff pack per country. There are two packs: the US Harmonized Tariff Schedule (HTS, 10 digits) and the EU tariff (CN 8 digits, TARIC 10 digits). It runs on CPU only and uses no LLM and no network at inference time.
 
-The current version is `v0.11.0`. This file describes the current version only. What changed in each version, comparisons with earlier versions, and experiments that were not adopted are in [CHANGELOG.en.md](CHANGELOG.en.md). How the core and the packs work is in [docs/architecture.en.md](docs/architecture.en.md).
+The current version is `v0.12.0`. This file describes the current version only. What changed in each version, comparisons with earlier versions, and experiments that were not adopted are in [CHANGELOG.en.md](CHANGELOG.en.md). How the core and the packs work is in [docs/architecture.en.md](docs/architecture.en.md).
 
-- **Compact**: a `65.9 MB` core (`zeiban.bin`, `65,895,496` bytes) plus the packs you need (US `6.3 MB`, EU `5.8 MB`); about `118 MB` peak resident memory, `0.12 s` median per item (AVX2; p95 `0.45 s`; see [Speed and size](#speed-and-size)).
+- **Compact**: a `63.2 MB` core (`zeiban.bin`, `63,233,845` bytes) plus the packs you need (US `4.2 MB`, EU `3.1 MB`); about `140 MB` peak resident memory, `0.13 s` median per item (AVX2; p95 `0.44 s`; see [Speed and size](#speed-and-size)).
 - **Choose the country**: `"tariff"` in the request picks `"us"` or `"eu"`; a list (`["us", "eu"]`) returns both in one call. Without a pack, it answers up to 6 digits. **The first answer has the same 6 digits and the same confidence whichever country you pick** ([Countries and packs](#countries-and-packs)).
 - **Answers with its doubts**: the code, calibrated confidence, alternates, the basic duty rate (US only), and **clarifying questions**: attribute → 6 digits → 10 digits (for the EU, 8 digits → 10 digits after the 6), at most 5 options each (with several tariffs, the top-level `questions` also offers a unified 6-digit question before the 6 digits are settled); the question text, and names up to 6 digits, also come in Japanese (the wording of Japan's tariff schedule; 8 and 10 digits are English only, see [Japanese names](#japanese-names)); when no option fits, "none of these" moves on to the next candidates ([Questions and follow-up calls](#questions-and-follow-up-calls)).
 - **Follows tariff revisions**: watchers archive every US release (daily) and the EU tariff (weekly) with their diffs. The tables (tree, row texts, duty rates, attributes) are data, not weights; on a revision, only that country's pack is rebuilt, without retraining ([Following tariff revisions](#following-tariff-revisions)).
@@ -17,10 +17,10 @@ This file is a shorter English version of the [Japanese README](README.md), whic
 
 > **Read this first**
 >
-> - **EU 8 and 10 digits are still meant to be settled by questions.** The EU 8- and 10-digit node vectors and structure priors (`Other` and last-branch) are trained on the training side of UK rulings with the core frozen, and the cross-country 8/10-digit `doc_leaf` BMX is disabled. On held-out UK rulings, top-1 without questions is `48.8%` at 8 digits (`74.6%` in top 5) and `47.1%` at 10 digits (`72.3%` in top 5; `70.0%` at 6 digits). After the 6 digits, answering the 8- and 10-digit questions correctly always reaches the 10 digits (“none of these” lets every line below be reached; `1.2` questions on average, at most `7`; [EU results](#eu-results)). The EU pack has no duty rates or units.
-> - Even for the US, the top-1 10-digit code is not accurate enough to file a customs entry as is. On held-out test items, top-1 accuracy without questions is `49.7%` at 10 digits and `61.4%` at 6 digits for ruling-like text, `32.0%` / `48.3%` for short e-commerce titles, and `92.9%` at 6 digits for everyday goods ([Test results](#test-results)). The intended use is to check the 6-digit code and the confidence, and narrow 10 digits with the alternates and the questions (answering the questions correctly reaches `75.2%` on ruling-like text, `76.8%` on e-commerce titles, and `83.0%` on post-training rulings within 3 questions of about `4.3` options each).
-> - Read the confidence mainly at 6 digits. `sixDigitConfidence >= 0.9` is given to `146` of `720` test items and is right `95.2%` of the time. `confidenceScore >= 0.9` (10 digits) is given to `20` of `622` items and is right `80.0%` of the time, short of `90%`. Plastics, base metals and machinery/electrical goods are wrong more often even at a high 6-digit confidence ([Calibration](#calibration)).
-> - A 24-layer reader runs on CPU: `0.12 s` median / p95 `0.45 s` per item with AVX2, about `0.3 s` on ARM64 (NEON), `0.92 s` median with neither. If a faster or smaller bundle is needed, the current binary reads the bundles of earlier versions as they are (`v0.2.1`: `6–36 ms` per item, `61.0 MB`; `v0.3.0`: `55.1 MB`; see [CHANGELOG.en.md](CHANGELOG.en.md#using-earlier-bundles)).
+> - **EU 8 and 10 digits are still meant to be settled by questions.** On held-out UK rulings, top-1 without questions is `67.5%` at 8 digits (`82.0%` in top 5) and `66.2%` at 10 digits (`81.7%` in top 5; `76.7%` at 6 digits), but some of those items closely resemble a ruling used in training. On EU rulings issued after the training data (68, in English), it is `50.0%` at 8 digits, `51.1%` at 10 digits and `66.2%` at 6 digits. After the 6 digits, answering the 8- and 10-digit questions correctly always reaches the 10 digits (“none of these” lets every line below be reached; `1.1` questions on average, at most `4`; [EU results](#eu-results)). The EU pack has no duty rates or units.
+> - Even for the US, the top-1 10-digit code is not accurate enough to file a customs entry as is. On held-out test items, top-1 accuracy without questions is `47.6%` at 10 digits and `60.0%` at 6 digits for ruling-like text, `30.8%` / `47.4%` for short e-commerce titles, and `94.9%` at 6 digits for everyday goods ([Test results](#test-results)). The intended use is to check the 6-digit code and the confidence, and narrow 10 digits with the alternates and the questions (answering the questions correctly reaches `74.5%` on ruling-like text, `79.1%` on e-commerce titles, and `85.1%` on post-training rulings within 3 questions of about `4.4` options each).
+> - Read the confidence mainly at 6 digits. `sixDigitConfidence >= 0.9` is given to `149` of `720` test items and is right `95.3%` of the time. `confidenceScore >= 0.9` (10 digits) is given to `12` of `622` items and is right `83.3%` of the time, short of `90%`. Plastics and rubber, leather, wood and paper, and base metals are wrong more often even at a high 6-digit confidence ([Calibration](#calibration)).
+> - A 24-layer reader runs on CPU: `0.13 s` median / p95 `0.44 s` per item with AVX2, about `0.3 s` on ARM64 (NEON), `0.91 s` median with neither. If a faster or smaller bundle is needed, the current binary reads the bundles of earlier versions as they are (`v0.2.1`: `6–36 ms` per item, `61.0 MB`; `v0.3.0`: `55.1 MB`; see [CHANGELOG.en.md](CHANGELOG.en.md#using-earlier-bundles)).
 > - This is not a customs ruling or legal advice. Duty rates are the basic columns of the tariff schedule; additional duties are not included.
 
 ## Contents
@@ -37,7 +37,7 @@ This file is a shorter English version of the [Japanese README](README.md), whic
 
 ## Usage
 
-The easiest way is a package. The core (the model data, 66 MB) comes with it, so it works right after the install. On its own it answers up to 6 digits; add the pack of each country whose 8 and 10 digits you need (a few MB each).
+The easiest way is a package. The core (the model data, 63 MB) comes with it, so it works right after the install. On its own it answers up to 6 digits; add the pack of each country whose 8 and 10 digits you need (a few MB each).
 
 ```sh
 pip install zeiban              # Python, up to 6 digits: the native binary inside a wheel (no PyTorch, no NumPy)
@@ -75,7 +75,7 @@ const r = z.classify({ name: 'Mens crew neck t-shirt', material: '100% cotton, k
 
 To build it yourself or place the files by hand, there are two ways to run it. Input and response have the same form in both.
 
-- **Native Rust binary** (steps 1–3 below): fast and small. Build it with Rust, or take `zeiban-linux-x86_64` from [Releases](https://github.com/ikenokazuki/zeiban/releases/tag/v0.11.0).
+- **Native Rust binary** (steps 1–3 below): fast and small. Build it with Rust, or take `zeiban-linux-x86_64` from [Releases](https://github.com/ikenokazuki/zeiban/releases/tag/v0.12.0).
 - **WebAssembly** ([below](#webassembly)): nothing to build; runs inside a JavaScript runtime without a separate process.
 - The Python reference implementation (`py/zeiban.py`, the same computation in torch and numpy) also reads both the core with its packs and the earlier one-file bundles ([below](#python)).
 
@@ -89,7 +89,7 @@ cd zeiban/rs
 cargo build --release
 ```
 
-This produces `rs/target/release/zeiban` (about `2.1 MB`; about half of it reads product photos). Checked on x86-64 Linux. It also builds, passes its tests and runs on ARM64 Linux and macOS (checked on GitHub-hosted runners: see [Speed and size](#by-machine-and-runtime-same-inputs)). x86-64 CPUs with AVX2, and ARM64 (NEON), use dedicated dynamic `int8` (`K=64`) kernels; others fall back to plain Rust automatically (`ZEIBAN_PORTABLE=1` forces plain Rust; `ZEIBAN_FP32=1` forces FP32). A prebuilt `zeiban-linux-x86_64` binary (`glibc`) is also attached to the release (sha256 `2d082404b0eab820fc1b37f55827d4c6da9f251c3d36b133441c44ef83f5a659`).
+This produces `rs/target/release/zeiban` (about `2.2 MB`; about half of it reads product photos). Checked on x86-64 Linux. It also builds, passes its tests and runs on ARM64 Linux and macOS (checked on GitHub-hosted runners: see [Speed and size](#by-machine-and-runtime-same-inputs)). x86-64 CPUs with AVX2, and ARM64 (NEON), use dedicated dynamic `int8` (`K=64`) kernels; others fall back to plain Rust automatically (`ZEIBAN_PORTABLE=1` forces plain Rust; `ZEIBAN_FP32=1` forces FP32). A prebuilt `zeiban-linux-x86_64` binary (`glibc`) is also attached to the release (its sha256 is in `zeiban-linux-x86_64.sha256` of the same release).
 
 ### 2. Get the bundle
 
@@ -97,22 +97,22 @@ Put the core (weights, tokenizer, index, and the nodes and names up to 6 digits 
 
 ```sh
 mkdir -p ../bundle && cd ../bundle
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.11.0/zeiban.bin
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.11.0/zeiban.json
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.11.0/tariff-us.bin    # US (if needed)
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.11.0/tariff-us.json
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.11.0/tariff-eu.bin    # EU (if needed)
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.11.0/tariff-eu.json
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.11.0/vision.bin       # photos (if needed)
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.11.0/vision.json
-echo "8d116e78cf698f422413acaf9dbe06df6e3f9563d5ebf1e66b0221ca3e0631fc  zeiban.bin" | sha256sum -c
-echo "88c3ef1dc0ed012816c713d2330ebe3071110427fba5435531cdc3f773476b28  zeiban.json" | sha256sum -c
-echo "a2283380470beada63974b06710f8a488c165cd73ab9c5fa8d9275348868e77f  tariff-us.bin" | sha256sum -c
-echo "f42fc44f600afc942dd370475957f091533cfb5583f3c50fb03bff22d0f851c5  tariff-us.json" | sha256sum -c
-echo "599fc9cb3d0ab67087d6f70f2a7c4f8964defcd4728cfa4ada2a8a1e8686e196  tariff-eu.bin" | sha256sum -c
-echo "cd4dce52a4d101b3b6b1cf2b75d0a007d66ab076a07eb68233b7f7a68d03a642  tariff-eu.json" | sha256sum -c
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.12.0/zeiban.bin
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.12.0/zeiban.json
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.12.0/tariff-us.bin    # US (if needed)
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.12.0/tariff-us.json
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.12.0/tariff-eu.bin    # EU (if needed)
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.12.0/tariff-eu.json
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.12.0/vision.bin       # photos (if needed)
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.12.0/vision.json
+echo "23fe7968bf5cdd1610fefe6e4070e72d760e27b3e8f8b79d1cefe62bc87504db  zeiban.bin" | sha256sum -c
+echo "b551d089549ec6336bf2e4116d0b2194a5902aac73e53eb4d6b64ed0bbcb8a8b  zeiban.json" | sha256sum -c
+echo "0a47d362f2a34f291a69272b3a50bad807e313788f90fd7deb622f6038af47e6  tariff-us.bin" | sha256sum -c
+echo "f991196b0f4e10e10f9d52d07bead35536e478f3d95a09ca4e70c6753f710587  tariff-us.json" | sha256sum -c
+echo "965f050ab4aa56f6650777170e0e4e8cd113196865623b00475896dc37fd11f6  tariff-eu.bin" | sha256sum -c
+echo "b7b0931330bfcef877f9aefb41f46a21931f0ddd3fdf68512ee3a5d276e4d7f3  tariff-eu.json" | sha256sum -c
 echo "248d6699f0f4efe45419e3f9ad5cdd30b6498c584b23e7f56022f1c53e0bc0e3  vision.bin" | sha256sum -c
-echo "d9930a85b1d623b40a0708ff5112650b6c92115c2bacd5ead91affcb7f09931f  vision.json" | sha256sum -c
+echo "332436cbac59476249150ebbfcfde47f6420e1ec9168685e676906f9582f26ca  vision.json" | sha256sum -c
 ```
 
 A pack is read only when its `coreTreeId` (the tree) and `coreSha256` (the weights) match the core. With the core of another release, it stops with an error.
@@ -126,7 +126,7 @@ echo "8f1df7e80a6ff35fce8a261f6f367b3b4a5615c8c0ee7c1b0659a49e9c68ab90  zeiban-r
 echo "b65971d8da1973f80a7adedc11943916b84ea608c03bf3ff23304866219f5c5a  NOTICE.ref-pack.txt" | sha256sum -c
 ```
 
-The bundles and binaries of earlier versions (`v0.1.0`–`v0.10.0`) remain in the releases. The current binary reads them as they are (it looks for no packs with one-file bundles up to `v0.7.0`; with the `v0.7.0` bundle, first-turn top-1, alternates, scores and confidence match the `v0.7.0` binary, while `v0.9.0` changed Stage-2 6-digit question ordering to summed probability mass `sum6`; sizes and sha256 of each: [CHANGELOG.en.md](CHANGELOG.en.md#using-earlier-bundles)).
+The bundles and binaries of earlier versions (`v0.1.0`–`v0.11.0`) remain in the releases. The current binary reads them as they are (it looks for no packs with one-file bundles up to `v0.7.0`; with the `v0.7.0` bundle, first-turn top-1, alternates, scores and confidence match the `v0.7.0` binary, while `v0.9.0` changed Stage-2 6-digit question ordering to summed probability mass `sum6`; sizes and sha256 of each: [CHANGELOG.en.md](CHANGELOG.en.md#using-earlier-bundles)).
 
 ### 3. Run
 
@@ -168,8 +168,8 @@ Example response (`"tariff": "us"`; formatted; long strings shortened with "…"
     "descriptionJa": "革製品及び動物用装着具並びに旅行用具、… > 旅行用バッグ、… > その他のもの（トランク、…以外） > 外面がプラスチックシート製又は紡織用繊維製のもの"
   },
   "sixDigit": "420292",
-  "confidenceScore": 0.45,
-  "sixDigitConfidence": 0.87,
+  "confidenceScore": 0.47,
+  "sixDigitConfidence": 0.81,
   "dutyRate": {
     "general": "20%",
     "special": "Free (A,AU,BH,CL,CO,D,IL, JO,KR,MA,NP,OM,P,PA,PE,R,S, SG) 17.5% (E)",
@@ -177,7 +177,7 @@ Example response (`"tariff": "us"`; formatted; long strings shortened with "…"
   },
   "units": ["No.", "kg"],
   "alternates": [
-    {"code": "4202923131", "description": "… > With outer surface of textile materials: > Of man-made fibers > Other (670)", "descriptionJa": "… > 外面がプラスチックシート製又は紡織用繊維製のもの", "probabilityMass": 0.33, "dutyRate": {"general": "17.6%", "special": "…", "other": "65%"}, "units": ["No.", "kg"]}
+    {"code": "4202923131", "description": "… > With outer surface of textile materials: > Of man-made fibers > Other (670)", "descriptionJa": "… > 外面がプラスチックシート製又は紡織用繊維製のもの", "probabilityMass": 0.27, "dutyRate": {"general": "17.6%", "special": "…", "other": "65%"}, "units": ["No.", "kg"]}
   ],
   "questions": [
     {
@@ -186,12 +186,12 @@ Example response (`"tariff": "us"`; formatted; long strings shortened with "…"
       "prompt": "Which 6-digit product category best matches?",
       "promptJa": "最も近い製品区分（6桁）はどれですか？",
       "ask": true,
-      "confidence": 0.87,
+      "confidence": 0.81,
       "options": [
-        {"prefix": "420292", "label": "Other: > With outer surface of sheeting of plastics or of textile materials:", "diffLabel": "Other: > With outer surface of sheeting of plastics or of textile materials:", "labelJa": "その他のもの（トランク、…以外） > 外面がプラスチックシート製又は紡織用繊維製のもの", "diffLabelJa": "その他のもの（トランク、…以外） > 外面がプラスチックシート製又は紡織用繊維製のもの", "code": "4202924500", "probabilityMass": 0.99, "dutyRate": {"general": "20%", "special": "…", "other": "45%"}},
-        {"prefix": "420291", "label": "Other: > With outer surface of leather or of composition leather:", "diffLabel": "Other: > With outer surface of leather or of composition leather:", "labelJa": "その他のもの（トランク、…以外） > 外面が革製又はコンポジションレザー製のもの", "diffLabelJa": "その他のもの（トランク、…以外） > 外面が革製又はコンポジションレザー製のもの", "code": "4202919030", "probabilityMass": 0.007, "dutyRate": {"general": "4.5%", "special": "…", "other": "35%"}}
+        {"prefix": "420292", "label": "Other: > With outer surface of sheeting of plastics or of textile materials:", "diffLabel": "Other: > With outer surface of sheeting of plastics or of textile materials:", "labelJa": "その他のもの（トランク、…以外） > 外面がプラスチックシート製又は紡織用繊維製のもの", "diffLabelJa": "その他のもの（トランク、…以外） > 外面がプラスチックシート製又は紡織用繊維製のもの", "code": "4202924500", "probabilityMass": 0.87, "dutyRate": {"general": "20%", "special": "…", "other": "45%"}},
+        {"prefix": "420222", "label": "Handbags, … > With outer surface of sheeting of plastics or of textile materials:", "diffLabel": "Handbags, … > With outer surface of sheeting of plastics or of textile materials:", "labelJa": "ハンドバッグ（…） > 外面がプラスチックシート製又は紡織用繊維製のもの", "diffLabelJa": "ハンドバッグ（…） > 外面がプラスチックシート製又は紡織用繊維製のもの", "code": "4202221500", "probabilityMass": 0.059, "dutyRate": {"general": "16%", "special": "…", "other": "45%"}}
       ],
-      "noneOfThese": {"label": "None of these", "labelJa": "どれでもない", "skip": ["420292", "420291", "420222", "420221", "420229"]}
+      "noneOfThese": {"label": "None of these", "labelJa": "どれでもない", "skip": ["420292", "420222", "420291", "420229", "420299"]}
     }
   ],
   "htsRelease": "2026HTSRev24",
@@ -228,14 +228,14 @@ A second argument to the binary changes the number of top answers (default 5).
 | Table | USITC HTS (release `2026HTSRev24`) | Northern Ireland edition of the HMRC Trade Tariff API (the UK's copy of the EU CN and TARIC; fetched 2026-12-21) |
 | Codes | 10 digits (HTS) | 8 digits (CN), 10 digits (TARIC; a CN-only line is the 8 digits followed by `00`) |
 | 8-digit nodes, 10-digit lines | 11,414 / 19,926 | 9,791 / 16,709 |
-| Size | `6.3 MB` | `5.8 MB` |
+| Size | `4.2 MB` | `3.1 MB` |
 | How the 6 digits are decided | By the core (the 2-, 4- and 6-digit levels only) | The same |
-| 8 and 10 digits | Trained | Trained (training side of UK rulings; used with questions) |
+| 8 and 10 digits | Trained | Trained (UK and EU customs rulings; used with questions) |
 | Duty rates, units | Yes | No |
 
 - **The 6 digits are the same for every country.** The first 6 digits (the HS subheading) are shared internationally, so the core alone decides them. The same item gets the same 6 digits and confidence (first response) for the US, for the EU and with no pack; the 8 and 10 digits are then picked inside those 6 digits. The one exception is a call that answers an attribute question: the attribute tables belong to each country, so the 6 digits can then differ.
 - **What changed from `v0.11.0`**: in earlier versions, English input to the US pack was the one case that decided the 6 digits from the 10-digit scores (the US and EU 6 digits differed on `13.3%` of the English development rows). If you load a core from an earlier version, today's executable still answers the earlier way.
-- **The EU 8 and 10 digits are trained on the training side of UK rulings only.** With the core frozen, a linear projection + L2-regularized node residuals (`M2`) over the official row embeddings and structure priors ("Other" and last-branch) are trained, and the remapped 8/10-digit `doc_leaf` BMX is disabled. They remain meant to be settled with questions ([EU results](#eu-results)).
+- **The EU 8 and 10 digits are trained on UK and EU customs rulings.** With the core frozen, the reader's 8- and 10-digit nodes and the structure priors ("Other" and last-branch) are trained on the training side of UK rulings, and the 8- and 10-digit nodes of the [word tables](docs/architecture.en.md#word-tables) on those and on the EU rulings (EBTI) written in English. Lexical (BMX) scores are not used at 8 and 10 digits. They remain meant to be settled with questions ([EU results](#eu-results)).
 - Details (sections, how an answer is formed, confidence, rebuilding a pack) are in [docs/architecture.en.md](docs/architecture.en.md).
 
 ### Questions and follow-up calls
@@ -260,7 +260,7 @@ echo '{"name": "Mens crew neck t-shirt", "tariff": "us", "attrs": {"material": "
 echo '{"name": "Mens crew neck t-shirt", "tariff": "us", "attrs": {"material": "textile_cotton"}, "prefix": "610910"}' | ../rs/target/release/zeiban .
 
 # after choosing "none of these" on the 6-digit question
-echo '{"name": "Womens tote bag", "tariff": "us", "skip": ["420292", "420291", "420222", "420221", "420229"]}' | ../rs/target/release/zeiban .
+echo '{"name": "Womens tote bag", "tariff": "us", "skip": ["420292", "420222", "420291", "420229", "420299"]}' | ../rs/target/release/zeiban .
 ```
 
 `ask` marks a question worth asking: it is `true` when the 10-digit confidence is below `0.7` (for the 6-digit question, when either the 6-digit or the 10-digit confidence is; for the 8-digit question, either the 8-digit or the 10-digit). `confidence` is the 6-digit confidence on the 6-digit question, the 8-digit confidence on the 8-digit question, and the 10-digit confidence on the others.
@@ -285,16 +285,16 @@ const r = z.classify({ name: 'Tote bag', tariff: 'us' }, 5, { image: 'photo.jpg'
 
 | Input | Items | Text only | With the photo | Difference in points (95% interval) |
 |---|---|---|---|---|
-| Name only | 218 with a reliable label | `0.601` | **`0.752`** | `+15.1` (`+9.2` to `+21.1`) |
-| Name only | all 650 | `0.386` | **`0.480`** | `+9.4` (`+6.5` to `+12.5`) |
-| Name and description | 218 with a reliable label | `0.771` | `0.835` | `+6.4` (`+0.5` to `+11.9`) |
-| Name and description | all 650 | `0.511` | `0.526` | `+1.5` (`−1.9` to `+4.8`) |
+| Name only | 218 with a reliable label | `0.651` | **`0.748`** | `+9.6` (`+4.6` to `+14.2`) |
+| Name only | all 650 | `0.406` | **`0.483`** | `+7.7` (`+5.1` to `+10.3`) |
+| Name and description | 218 with a reliable label | `0.780` | `0.830` | `+5.1` (`+0.5` to `+9.6`) |
+| Name and description | all 650 | `0.505` | `0.546` | `+4.2` (`+1.4` to `+6.8`) |
 
-- **With a good description the gain is small**, and over all 650 items it is not clear that there is one.
-- **A photo also breaks some answers.** Of the 218 items, with the name only it fixed `41` and broke `8`; with a description it fixed `30` and broke `16`.
-- With the US pack the photo is used for all ten digits (name only, 10 digits, the 218 items: `0.450` → `0.569`). For other tariffs and without a pack it is used up to 6 digits; its effect on their 8 and 10 digits has not been measured.
+- **With a good description the gain is small.** At the US 10 digits it is not clear that there is one (`0.647` → `0.647` on the 218 items, `0.417` → `0.428` on all 650).
+- **A photo also breaks some answers.** Of the 218 items, with the name only it fixed `28` and broke `7`; with a description it fixed `19` and broke `8`.
+- With the US pack the photo is used for all ten digits (name only, 10 digits, the 218 items: `0.518` → `0.610`). For other tariffs and without a pack it is used up to 6 digits; its effect on their 8 and 10 digits has not been measured.
 - Japanese product names work too, but the effect has not been measured in Japanese.
-- One photo adds `0.43 s` (median, AVX2, two threads). Peak resident memory is about `115 MB` with 1000 × 1000 photos (`108 MB` with text only). Large photos need more while they are being opened: about `200 MB` in total above 10 megapixels, and up to `330 MB` at the 25-megapixel limit.
+- One photo adds `0.43 s` (median, AVX2, two threads). Peak resident memory is about `132 MB` with 1000 × 1000 photos (`126 MB` with text only). Large photos need more while they are being opened: about `216 MB` in total above 10 megapixels, and up to `385 MB` at the 25-megapixel limit.
 - When you call again to answer a question, pass the same photo again (the last one is remembered and not computed twice).
 - One photo per request, up to `20 MB` and `25` megapixels. The name is still required.
 - In the request JSON the field is `imageBase64` (the base64 of the file). Paths and URLs are not accepted there, so a request from outside cannot make zeiban read a local file. `image` in Python and JavaScript is an argument of the call, not a field of the request.
@@ -331,7 +331,7 @@ Drawing a line on the confidence in the caller and routing items into **accept a
 2. Otherwise show `questions[0]` up to 1–2 times and call again with the answer. Accept once the confidence reaches the line.
 3. If it does not, pass the item to a person together with the top 5 (`alternates`).
 
-Choose the line from the band table in [Calibration](#calibration) (at `sixDigitConfidence >= 0.9`, test items are right `95.2%` of the time). Numbers measured with the confidence of an earlier version at the lines `0.70` (6 digits) and `0.65` (10 digits) are in [CHANGELOG.en.md](CHANGELOG.en.md#3-state-confidence-routing).
+Choose the line from the band table in [Calibration](#calibration) (at `sixDigitConfidence >= 0.9`, test items are right `95.3%` of the time). Numbers measured with the confidence of an earlier version at the lines `0.70` (6 digits) and `0.65` (10 digits) are in [CHANGELOG.en.md](CHANGELOG.en.md#3-state-confidence-routing).
 
 ### Optional reference companion (CBP rulings & USITC legal notes FTS5)
 
@@ -347,21 +347,21 @@ python3 py/zeiban_ref.py notes bundle/zeiban-ref.sqlite 61 62 --query "cotton kn
 
 ### Embedding it in another system
 
-The binary answers one line per input line. Keep it running and feed it lines so the bundle load time (about `20 ms`) is paid once. There is no HTTP server inside; add a thin wrapper if needed. An invalid line does not stop the binary: it answers `{"error": "reason"}` for that line only.
+The binary answers one line per input line. Keep it running and feed it lines so the bundle load time (about `0.1 s`) is paid once. There is no HTTP server inside; add a thin wrapper if needed. An invalid line does not stop the binary: it answers `{"error": "reason"}` for that line only.
 
 ### WebAssembly
 
-The same computation is distributed as `zeiban.wasm` (`697,954` bytes, SIMD128, zero imports: it touches no files and no network; the caller reads the bundle and passes it in).
+The same computation is distributed as `zeiban.wasm` (`777,184` bytes, SIMD128, zero imports: it touches no files and no network; the caller reads the bundle and passes it in).
 
 ```sh
 # in the repository root; bundle/ is the folder from step 2
-curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.11.0/zeiban.wasm
-echo "9a6e58cc2a89035449e1d3fbf3960886ada8da6bbd02440a5e44c573dbc6a398  zeiban.wasm" | sha256sum -c
+curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.12.0/zeiban.wasm
+echo "0fdc7a8025a6f9617526616c120415cef662d49ffae800d59d822fc46756d776  zeiban.wasm" | sha256sum -c
 
 echo '{"name": "Womens tote bag", "tariff": "us"}' | node js/zeiban.mjs zeiban.wasm bundle
 ```
 
-The npm package [`zeiban`](https://www.npmjs.com/package/zeiban) holds `zeiban.wasm`, the wrapper and the core (`zeiban.json`, `zeiban.bin`); the download is about 56 MB. The packs are `zeiban-tariff-us` and `zeiban-tariff-eu`, and the native binaries `zeiban-bin-<os>-<cpu>` (optional dependencies, used instead of WebAssembly when present):
+The npm package [`zeiban`](https://www.npmjs.com/package/zeiban) holds `zeiban.wasm`, the wrapper and the core (`zeiban.json`, `zeiban.bin`); the download is about 59 MB. The packs are `zeiban-tariff-us` and `zeiban-tariff-eu`, and the native binaries `zeiban-bin-<os>-<cpu>` (optional dependencies, used instead of WebAssembly when present):
 
 ```sh
 npm install zeiban zeiban-tariff-us
@@ -384,7 +384,7 @@ const r = z.classify({ name: 'Womens tote bag', material: 'cotton canvas', tarif
 console.log(r.hsCode.code, r.sixDigit, r.dutyRate.general);   // 4202921500 420292 6.3%
 ```
 
-- It uses WASM SIMD128. The median per item is `0.63 s` on x86-64 and `1.0–1.6 s` on ARM64 (measured with the `v0.7.0` bundle; Node 22; on the same inputs the native binary takes `0.10 s` with AVX2 on x86-64 and `0.26–0.28 s` with NEON on ARM64: [table by machine and runtime](#by-machine-and-runtime-same-inputs)). The response is identical on every machine. Against the native binary, on 64 public texts, the 6-digit answer matched on `63` and the top 10-digit answer on `62` (rounding boundaries of the 24-layer dynamic `int8` path).
+- It uses WASM SIMD128. The median per item is `0.63 s` on x86-64 and `1.0–1.6 s` on ARM64 (measured with the `v0.7.0` bundle; Node 22; on the same inputs the native binary takes `0.10 s` with AVX2 on x86-64 and `0.26–0.28 s` with NEON on ARM64: [table by machine and runtime](#by-machine-and-runtime-same-inputs)). The response is identical on every machine. Against the native binary, the 6-digit answer and the top 10-digit answer matched on all 64 public texts (`v0.12.0`, x86-64; the two round differently, so the 6-digit confidence differs by up to `0.02` and a close ranking can change).
 - WebAssembly runs single-threaded (the core and packs live inside wasm memory); use the native AVX2 binary for maximum throughput.
 - Build reproducibly with `rs/build-wasm.sh` (Rust `1.91.1`, `wasm32-unknown-unknown`, `wasm-ld` `21.1.7`, `+simd128` enabled by default). Seven C-ABI exports: `zb_alloc`, `zb_free`, `zb_load`, `zb_load_tariff`, `zb_classify`, `zb_out_ptr`, `zb_out_len`. When the requested country's pack is not loaded yet, `zb_classify` returns 2 (pass it with `zb_load_tariff` and call again). The call order is in the comment before `mod wasm` in `rs/src/main.rs`.
 
@@ -395,9 +395,9 @@ console.log(r.hsCode.code, r.sixDigit, r.dutyRate.general);   // 4202921500 4202
 ```sh
 pip install numpy torch tokenizers
 
-# in the repository root: the v0.11.0 core (zeiban.bin, zeiban.json), the US pack and the tokenizer definitions in one folder
+# in the repository root: the v0.12.0 core (zeiban.bin, zeiban.json), the US pack and the tokenizer definitions in one folder
 mkdir -p bundle && cd bundle
-for f in zeiban.bin zeiban.json tariff-us.json tariff-us.bin tokenizer.json bmx-tokenizer.json; do curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.11.0/$f; done
+for f in zeiban.bin zeiban.json tariff-us.json tariff-us.bin tokenizer.json bmx-tokenizer.json; do curl -LO https://github.com/ikenokazuki/zeiban/releases/download/v0.12.0/$f; done
 cd ..
 
 echo '{"name": "Womens tote bag"}' | python3 py/zeiban.py bundle
@@ -413,12 +413,12 @@ r = z.classify({'name': 'Womens tote bag', 'material': 'cotton canvas'})
 print(r['hsCode']['code'], r['sixDigit'], r['dutyRate']['general'])   # 4202921500 420292 6.3%
 ```
 
-- Matches the native binary run with `ZEIBAN_FP32=1` on 200 requests built from 15 development rows (10 English, 5 Japanese): US, EU, both, core only, and the `v0.7.0` bundle, including follow-up calls after answers, leading-digit prefixes and invalid requests. Every field, text and question is the same (max score difference `8.2e-5`). The default `AVX2 int8` (`K=64`) path matches on `15/16` top answers and `16/16` questions (scores differ by up to `0.31` from dynamic `int8` rounding; measured with the `v0.7.0` bundle). Bundles of earlier versions can be loaded too ([CHANGELOG.en.md](CHANGELOG.en.md#using-earlier-bundles)).
+- Matches the native binary run with `ZEIBAN_FP32=1` on `198` requests built from 15 development rows (10 English, 5 Japanese): US, EU, both, core only, and the `v0.7.0` bundle, including follow-up calls after answers, leading-digit prefixes and invalid requests. Every field, text and question is the same (max score difference `8.2e-05`). The default `AVX2 int8` (`K=64`) path matches on `15/16` top answers and `16/16` questions (scores differ by up to `0.31` from dynamic `int8` rounding; measured with the `v0.7.0` bundle). Bundles of earlier versions can be loaded too ([CHANGELOG.en.md](CHANGELOG.en.md#using-earlier-bundles)).
 - Checked with Python 3.11, torch 2.9 (CPU), numpy 2.4, tokenizers 0.22.
 
 ### Hugging Face
 
-The `v0.11.0` core, the US and EU packs, the photo pack, the tokenizer definitions, and `zeiban.py` are also hosted in one folder at <https://huggingface.co/ikeno-ada/zeiban>. With two packs in the folder, pick one with `tariff` in the request (without it, the request is refused):
+The `v0.12.0` core, the US and EU packs, the photo pack, the tokenizer definitions, and `zeiban.py` are also hosted in one folder at <https://huggingface.co/ikeno-ada/zeiban>. With two packs in the folder, pick one with `tariff` in the request (without it, the request is refused):
 
 ```python
 import sys
@@ -433,7 +433,7 @@ r = z.classify({'name': 'Womens tote bag', 'material': 'cotton canvas', 'tariff'
 print(r['hsCode']['code'], r['sixDigit'], r['dutyRate']['general'])   # 4202921500 420292 6.3%
 ```
 
-The content is the same as GitHub release `v0.11.0` (same sha256 for the core and the packs). The native binary takes this folder as it is. Earlier versions are at revisions `v0.10.0`, `v0.9.0`, `v0.8.2`, `v0.8.0`, `v0.7.0`, `v0.6.2`, `v0.6.1`, `v0.6.0`, `v0.5.1`, `v0.5.0`, `v0.4.0`, and `v0.2.1` (one-file bundles up to `v0.7.0`; `v0.3.0` is on GitHub Releases only).
+The content is the same as GitHub release `v0.12.0` (same sha256 for the core and the packs). The native binary takes this folder as it is. Earlier versions are at revisions `v0.11.0`, `v0.10.0`, `v0.9.0`, `v0.8.2`, `v0.8.0`, `v0.7.0`, `v0.6.2`, `v0.6.1`, `v0.6.0`, `v0.5.1`, `v0.5.0`, `v0.4.0`, and `v0.2.1` (one-file bundles up to `v0.7.0`; `v0.3.0` is on GitHub Releases only).
 
 ## Accuracy
 
@@ -445,10 +445,11 @@ The content is the same as GitHub release `v0.11.0` (same sha256 for the core an
   - Short e-commerce titles: 422 items of HSCodeComp (a random 2/3 split made before looking at results).
   - Everyday goods: 98 items from Sora's evaluation set (6-digit gold labels).
   - Japan Customs rulings: 1,788 items (6-digit gold labels; [Japanese](#japanese)).
-- **Post-training rulings**: 2,997 rows issued after the training data, from `fklc/cbp-rulings-past-2012`. Half (`1,594` rows) is used during development and to fit the confidence; the other half (`1,403` rows, `910` rulings) is used only to score a frozen version ([Rulings issued after the training data](#rulings-issued-after-the-training-data)).
+- **Post-training rulings**: 2,997 rows issued after the training data, from `fklc/cbp-rulings-past-2012`. Half (`1,594` rows) is used during development and to fit the confidence; the other half (`1,403` rows, `910` rulings; counted on the `1,291` rows whose gold code is a 10-digit line of the current schedule) is used only to score a frozen version ([Rulings issued after the training data](#rulings-issued-after-the-training-data)).
+- **EU rulings**: held-out UK rulings (also used for comparisons during development) and 68 EU rulings in English issued after the training data (used only to score a frozen version; [EU results](#eu-results)).
 - **Development items** (`134` ATLAS without near-duplicates, `210` HSCodeComp, `52` everyday goods, `858` Japan Customs): used for training choices, fitting the confidence, and choosing the design.
-- **Test items are scored once, after a version is frozen.** Weights, coefficients and code are not changed after seeing the result. They have been used five times so far (`v0.1.0`, `v0.3.0`, `v0.4.0`, `v0.5.0`, `v0.5.1`; the Japan Customs test items seven times), and no design or coefficient was ever chosen from a test result. Of the numbers in this file, the answers without questions (top-1, top-5) have not changed since `v0.4.0` (checked item by item), the question flows were scored with `v0.5.0`, and the confidence with `v0.5.1`. `v0.6.0` and `v0.6.1` give the same answers without questions and the same confidence as `v0.5.1`, so the test items were not scored again (the "none of these" added in `v0.6.0` was checked on development items only).
-- **The English test items were not scored again for `v0.8.0`–`v0.11.0`.** First-turn English US responses (top-1, alternates, `sixDigit`, scores, confidence) are those of `v0.7.0` (`v0.9.0` Stage-2 `heading6` ordering `sum6` and multi-tariff top-level `questions` were evaluated on development sets only). None of them reaches the Japanese 6-digit switch (kana and kanji at least 20%): only the kana/kanji share of the English test items and of the reserved half of the post-training rulings was counted (at most `3.6%`; neither answers nor gold codes were looked at). The Japan Customs test items were scored once with `v0.8.0`, because the way the 6 digits are decided for Japanese input changed (the eighth time for that set).
+- **Test items are scored once, after a version is frozen.** Weights, coefficients and code are not changed after seeing the result. They have been used six times so far (`v0.1.0`, `v0.3.0`, `v0.4.0`, `v0.5.0`, `v0.5.1`, `v0.12.0`; the Japan Customs test items nine times), and no design or coefficient was ever chosen from a test result. Unless noted, the numbers in this file were scored with `v0.12.0`.
+- **`v0.12.0` missed one of the seven lines set before scoring.** The line was that ruling-like text (200 items) and e-commerce titles (422 items) together do not fall more than 1 point below `v0.11.0`. They went from `0.393` to `0.377` at 10 digits (`−1.6` points; 95% interval `−4.4` to `+1.1`) and from `0.540` to `0.531` at 6 digits. The drop is within the noise and the other six lines were met (post-training rulings at 6 and at 10 digits, Japan Customs, official descriptions, EU rulings, confidence), so the version was released as it was ([comparison with `v0.11.0`](CHANGELOG.en.md#v0120)).
 - The sets are small, so differences of a few points are not meaningful. Intervals are 95% from item-level bootstrap resamples.
 
 ### Test results
@@ -456,25 +457,26 @@ The content is the same as GitHub release `v0.11.0` (same sha256 for the core an
 | | Needed at run time | Ruling-like text, 10d / 6d | E-commerce titles, 10d / 6d | Everyday goods, 6d |
 |---|---|---|---|---|
 | Items | | 145 | 422 | 98 |
-| **zeiban (no questions)** | CPU, 72.2 MB (core + US pack) | **0.497** / **0.614** | **0.320** / **0.483** | **0.929** |
-| – 95% interval | | 0.414–0.579 / 0.538–0.690 | 0.277–0.363 / 0.436–0.531 | 0.878–0.969 |
-| – gold code in top 5 | | 0.676 / 0.800 | 0.583 / 0.652 | 0.959 |
-| – **after 3 questions answered correctly** (always-ask flow) | CPU, 4.3 options on average | **0.752** / **0.862** | **0.768** / **0.810** | **0.990** |
+| **zeiban (no questions)** | CPU, 67.4 MB (core + US pack) | **0.476** / **0.600** | **0.308** / **0.474** | **0.949** |
+| – 95% interval | | 0.393–0.552 / 0.517–0.676 | 0.265–0.353 / 0.429–0.521 | 0.898–0.990 |
+| – gold code in top 5 | | 0.676 / 0.814 | 0.602 / 0.716 | 1.000 |
+| – **after 3 questions answered correctly** (always-ask flow) | CPU, 4.4 options on average | **0.745** / **0.848** | **0.791** / **0.836** | **1.000** |
 | Lexical index alone (no model; measured with the index of an earlier version) | CPU | 0.352 / 0.448 | 0.156 / 0.270 | 0.765 |
 | Public 6-digit model (`Kenpache`, 570M parameters) | CPU | — / 0.731 | — / 0.353 | 0.786 |
 
-- On all 200 ATLAS test items: `0.545` at 10 digits, `0.660` at 6 digits, `0.695` / `0.810` in the top 5.
-- The main English measure (mean 10-digit accuracy across ATLAS 145 and HSCodeComp 422) is `0.408`.
+- On all 200 ATLAS test items: `0.520` at 10 digits, `0.650` at 6 digits, `0.690` / `0.835` in the top 5.
+- The main English measure (mean 10-digit accuracy across ATLAS 145 and HSCodeComp 422) is `0.392`.
+- **First answers on these two kinds of text have not improved over `v0.11.0`** (the difference is within the noise; see above). The gold 6-digit code of an e-commerce title is in the top 5 more often (`0.652` → `0.716`). What improved is post-training rulings, Japanese customs answers, official descriptions and EU rulings ([comparison](CHANGELOG.en.md#v0120)).
 
 Targets set before development:
 
 | Target | Current version | |
 |---|---|---|
-| Everyday goods (98), 6 digits ≥ 65% | `92.9%` | met |
-| ATLAS test (all 200), 10 digits > 40.0% (Atlas) | `54.5%` | met |
-| HSCodeComp test (422), 10 digits ≥ 30% | `32.0%` | met |
-| Accuracy ≥ 90% among answers with confidence ≥ 0.9 | 6d `95.2%` (`146` items), 10d `80.0%` (`20` items) | 6d met, 10d not met |
-| Bundle size / resident memory / latency (`80 MB` / `200 MB` / p95 `550 ms`) | core + US pack `72.2 MB` (`68.9 MiB`), `117.3 MB`, p95 `0.44 s` | ○ |
+| Everyday goods (98), 6 digits ≥ 65% | `94.9%` | met |
+| ATLAS test (all 200), 10 digits > 40.0% (Atlas) | `52.0%` | met |
+| HSCodeComp test (422), 10 digits ≥ 30% | `30.8%` | met |
+| Accuracy ≥ 90% among answers with confidence ≥ 0.9 | 6d `95.3%` (`149` items), 10d `83.3%` (`12` items) | 6d met, 10d not met |
+| Bundle size / resident memory / latency (`80 MB` / `200 MB` / p95 `550 ms`) | core + US pack `67.4 MB` (`64.3 MiB`), `133 MB`, p95 `0.44 s` | met |
 
 The size, memory and latency target was `60 MB` / `80 MB` / `1 s` at the start; it was revised to the values above when the reader became 24 layers.
 
@@ -484,21 +486,21 @@ Rows from `fklc/cbp-rulings-past-2012` dated 2025-10-01 to 2026-07-23 (2,997 row
 
 | Rows | Input | 10d top-1 | 6d top-1 | 4d top-1 | Gold 10d code in top 5 |
 |---|---|---|---|---|---|
-| **Reserved half** (1,403) | Name + description | **0.490** | **0.623** | **0.724** | **0.722** |
-| 〃 | Name only | **0.274** | **0.357** | **0.461** | **0.446** |
+| **Reserved half** (1,291) | Name + description | **0.520** | **0.673** | **0.757** | **0.767** |
+| 〃 | Name only | **0.284** | **0.397** | **0.504** | **0.498** |
 
-10 digits are counted on the `1,291` rows whose gold code is a 10-digit line of the current schedule.
+Counted on the `1,291` rows whose gold code is a 10-digit line of the current schedule (up to `v0.11.0`, this file counted 6 and 4 digits on all `1,403`). The 95% intervals for name + description are `0.492–0.548` at 10 digits and `0.647–0.699` at 6 digits.
 
-- With questions answered correctly (always-ask flow, name + description): 10 digits `0.490 → 0.607 → 0.773 → 0.830` (3 questions; 95% interval `0.809–0.849`; `1.92` questions on average), 6 digits `0.850`.
+- With questions answered correctly (always-ask flow, name + description): 10 digits `0.520 → 0.630 → 0.794 → 0.851` (3 questions; 95% interval `0.830–0.869`; `1.95` questions on average), 6 digits `0.880`.
 - The training data contains rulings from the same source up to 2025-09. The similar writing style makes this set easier than text from other sources.
 - Accuracy per confidence band (row counts in parentheses):
 
   | Input | Digits | 0–0.5 | 0.5–0.7 | 0.7–0.9 | ≥ 0.9 |
   |---|---|---|---|---|---|
-  | Name + description | 6 | 0.314 (366) | 0.555 (326) | 0.730 (382) | 0.909 (329) |
-  | Name + description | 10 | 0.321 (756) | 0.619 (310) | 0.840 (131) | 0.926 (94) |
-  | Name only | 6 | 0.136 (616) | 0.285 (239) | 0.474 (285) | 0.814 (263) |
-  | Name only | 10 | 0.154 (866) | 0.385 (231) | 0.532 (111) | 0.880 (83) |
+  | Name + description | 6 | 0.300 (247) | 0.614 (308) | 0.758 (447) | 0.924 (289) |
+  | Name + description | 10 | 0.339 (670) | 0.648 (344) | 0.726 (197) | 0.975 (80) |
+  | Name only | 6 | 0.155 (561) | 0.387 (266) | 0.593 (263) | 0.826 (201) |
+  | Name only | 10 | 0.165 (902) | 0.430 (228) | 0.622 (98) | 0.937 (63) |
 
 ### Answering questions
 
@@ -506,18 +508,18 @@ Top-1 accuracy (10 digits; 6 digits for everyday goods) when the questions are a
 
 | Items | Flow | 0 | 1 | 2 | 3 | Questions on average |
 |---|---|---|---|---|---|---|
-| Ruling-like text (145) | always ask | 0.497 | 0.600 | 0.710 | **0.752** | 1.96 |
-| 〃 | follow `ask` | 0.497 | 0.593 | 0.697 | **0.724** | 1.48 |
-| E-commerce titles (422) | always ask | 0.320 | 0.462 | 0.640 | **0.768** | 2.02 |
-| 〃 | follow `ask` | 0.320 | 0.434 | 0.578 | **0.668** | 1.49 |
-| Everyday goods (98, 6d) | always ask | 0.929 | 0.980 | 0.990 | **0.990** | 1.12 |
-| 〃 | follow `ask` | 0.929 | 0.969 | 0.980 | **0.980** | 0.69 |
-| Main English measure (mean 10d) | always ask | 0.408 | 0.531 | 0.675 | **0.760** (0.719–0.797) | — |
-| 〃 | follow `ask` | 0.408 | 0.513 | 0.637 | **0.696** (0.653–0.737) | — |
+| Ruling-like text (145) | always ask | 0.476 | 0.593 | 0.683 | **0.745** | 1.92 |
+| 〃 | follow `ask` | 0.476 | 0.586 | 0.676 | **0.731** | 1.33 |
+| E-commerce titles (422) | always ask | 0.308 | 0.460 | 0.661 | **0.791** | 2.13 |
+| 〃 | follow `ask` | 0.308 | 0.450 | 0.611 | **0.699** | 1.49 |
+| Everyday goods (98, 6d) | always ask | 0.949 | 1.000 | 1.000 | **1.000** | 1.13 |
+| 〃 | follow `ask` | 0.949 | 1.000 | 1.000 | **1.000** | 0.60 |
+| Main English measure (mean 10d) | always ask | 0.392 | 0.526 | 0.672 | **0.768** (0.726–0.808) | — |
+| 〃 | follow `ask` | 0.392 | 0.518 | 0.644 | **0.715** (0.672–0.755) | — |
 
-- A question has `4.3–4.4` options on average. At 6 digits, e-commerce titles reach `0.483 → 0.661 → 0.810` in the always-ask flow (2 questions).
+- A question has about `4.4` options on average. At 6 digits, e-commerce titles reach `0.474 → 0.649 → 0.836` in the always-ask flow (2 questions).
 - "Answered correctly" is an upper bound: a user may be unable to choose even after reading the official wording.
-- The table above was measured without "none of these". The flow that chooses it when no 6-digit option holds the gold code was measured on development post-training rulings only (not on the test items; always-ask flow, up to 3 questions): 6-digit accuracy rises from `0.634` to `0.690` for plastics/rubber, `0.776` to `0.851` for base metals, `0.871` to `0.945` for machinery/electrical, and `0.870` to `0.923` for other goods, at `0.3–0.4` more questions on average. Right after "none of these", the new top answer is rarely right (`9.9%` at 6 digits, all with a 6-digit confidence below `0.5`), so choose from the next options instead of accepting it.
+- The table above was measured without "none of these". The flow that chooses it when no 6-digit option holds the gold code was measured with `v0.6.0` on development post-training rulings only (not on the test items; always-ask flow, up to 3 questions): 6-digit accuracy rises from `0.634` to `0.690` for plastics/rubber, `0.776` to `0.851` for base metals, `0.871` to `0.945` for machinery/electrical, and `0.870` to `0.923` for other goods, at `0.3–0.4` more questions on average. Right after "none of these", the new top answer is rarely right (`9.9%` at 6 digits, all with a 6-digit confidence below `0.5`), so choose from the next options instead of accepting it.
 - Numbers for the form that asks the split of the tree directly (`"questionMode": "prefix"`) are in [CHANGELOG.en.md](CHANGELOG.en.md#v050).
 
 ### Japanese
@@ -526,21 +528,21 @@ Japanese text is read by the same 24-layer reader as English. The 6 digits and t
 
 Advance classification rulings published by Japan Customs (9,039 rows processed 2023-11-16 to 2026-11-13; gold labels are the first 6 digits of the Japanese code, which are shared internationally). Before looking at results, 20% of the registration numbers were set aside as test items and 10% as development items; the remaining 70% was added to training. The test set has `1,788` items (`1,787` with non-empty text for "facts only").
 
-| Input | 6d top-1 (95% interval) | Change from `v0.7.0` (95% interval) | 4d / 2d | Gold 6d code in top 5 | Items with `sixDigitConfidence >= 0.9` (accuracy) |
+| Input | 6d top-1 (95% interval) | Change from `v0.11.0` (95% interval) | 4d / 2d | Gold 6d code in top 5 | Items with `sixDigitConfidence >= 0.9` (accuracy) |
 |---|---|---|---|---|---|
-| Product name only | **0.740** (0.720–0.761) | +0.045 (+0.032 to +0.058) | 0.833 / 0.918 | 0.891 | 727 (0.955) |
-| Name + summary | **0.855** (0.838–0.870) | +0.013 (+0.002 to +0.024) | 0.911 / 0.949 | 0.935 | 666 (0.985) |
-| Facts only (materials, process, use) | **0.691** (0.669–0.711) | +0.014 (+0.002 to +0.026) | 0.757 / 0.831 | 0.818 | 392 (0.921) |
+| Product name only | **0.761** (0.742–0.781) | +0.020 (+0.009 to +0.031) | 0.841 / 0.922 | 0.888 | 790 (0.951) |
+| Name + summary | **0.864** (0.848–0.879) | +0.010 (−0.001 to +0.020) | 0.915 / 0.951 | 0.945 | 889 (0.984) |
+| Facts only (materials, process, use) | **0.708** (0.688–0.729) | +0.018 (+0.004 to +0.031) | 0.769 / 0.834 | 0.842 | 522 (0.935) |
 
-- Scored once with `v0.8.0` (`v0.7.0`: 6 digits `0.695`, `0.842`, `0.677`; `610`, `457`, `213` items at a confidence of 0.9 or more; the same run reproduced the earlier `v0.7.0` numbers). For Japanese input, the 6 digits and their confidence are the same with every pack and without one (the core decides; checked on all development rows).
+- Scored once with `v0.12.0` (`v0.11.0` in the same run: 6 digits `0.740`, `0.855`, `0.691`; `727`, `666`, `392` items at a confidence of 0.9 or more). For Japanese input, the 6 digits and their confidence are the same with every pack and without one (the core decides).
 
 - **Many items resemble past rulings.** `39%` of the test items (`689`) have a near-duplicate (word overlap `0.8` or more) on the training side. Counted separately:
 
   | Input | With a near-duplicate (689) | Without (1,099) |
   |---|---|---|
-  | Product name only | 0.797 | 0.705 |
-  | Name + summary | 0.978 | 0.777 |
-  | Facts only | 0.907 | 0.555 |
+  | Product name only | 0.823 | 0.722 |
+  | Name + summary | 0.977 | 0.793 |
+  | Facts only | 0.914 | 0.579 |
 
 - Whether Japan and the US ever assign the same goods to different 6-digit codes was not examined. Where they do, what was learned from Japanese rulings is an error for the US.
 
@@ -548,18 +550,19 @@ Source: Japan Customs website, "Advance Classification Ruling Cases" (<https://w
 
 ### EU results
 
-**UK advance tariff rulings (held out).** Rulings of HM Revenue & Customs (Advance Tariff Rulings, fetched 2026-11-18, all in force) that were kept out of training. The UK tariff has been revised separately from the EU's since 2021, so only rulings whose code has the same number and the same path wording in the current UK tariff and in the Northern Ireland tariff (the EU CN and TARIC) are used as gold (`283` at 8 digits, `278` at 10 digits; question test on `277` items with valid 8- and 10-digit gold). A UK ruling is the UK customs' decision; EU customs need not put the same goods under the same code.
+**UK advance tariff rulings (held out).** Rulings of HM Revenue & Customs (Advance Tariff Rulings, fetched 2026-11-18, all in force) that were kept out of training (they are also used for comparisons during development). The UK tariff has been revised separately from the EU's since 2021, so only rulings whose code has the same number and the same path wording in the current UK tariff and in the Northern Ireland tariff (the EU CN and TARIC) are used as gold (`283` at 8 digits, `278` at 10 digits; question test on `277` items with valid 8- and 10-digit gold). A UK ruling is the UK customs' decision; EU customs need not put the same goods under the same code.
 
-| Digits | Top-1 without questions (top-5) | Top-1 among items with the right 6 digits | Baseline: always the last line (mostly "Other") |
-|---|---|---|---|
-| 6 | **`0.700`** (`0.678` the `v0.7.0` way) | — | — |
-| 8 (CN) | **`0.488`** (`0.746`) | **`0.697`** (`v0.8.0`: `0.667`) | `0.697` |
-| 10 (TARIC) | **`0.471`** (`0.723`) | **`0.665`** (`v0.8.0`: `0.584`) | `0.650` |
+| Digits | Top-1 without questions (95% interval) | Top-5 | Top-1 among items with the right 6 digits | Baseline: always the last line (mostly "Other") |
+|---|---|---|---|---|
+| 6 | **`0.767`** (`0.717–0.816`) | `0.862` | — | — |
+| 8 (CN) | **`0.675`** (`0.618–0.728`) | `0.820` | **`0.880`** | `0.696` |
+| 10 (TARIC) | **`0.662`** (`0.604–0.716`) | `0.817` | **`0.856`** | `0.647` |
 
-- **Within a 6-digit code**: vs `v0.8.0`, 8 digits rose `+0.030` (`0.667 → 0.697`, tying "always the last line" `0.697`) and 10 digits rose **`+0.081`** (`0.584 → 0.665`, exceeding "always the last line" `0.650` by `+0.015`). Top-5 also rose from `0.661 → 0.746` at 8 digits and `0.633 → 0.723` at 10 digits. Since the UK training side covers only `13.0%` of 8-digit nodes and `7.9%` of 10-digit lines, the 8 and 10 digits remain meant to be used with questions.
-- **With questions answered correctly** (the 6 digits set to the gold, then on the 8- and 10-digit questions the gold option chosen if shown, otherwise "none of these"): `100%` reach the right 8 digits and `100%` the right 10 digits, with `1.2` questions on average and at most `7` (`8` in `v0.8.0`). EU questions offer "none of these", so every line under the fixed digits can be reached: answered correctly, they always get there (what matters is the number of questions).
-- **Confidence**: `21.9%` of the rulings (`62`) get a 6-digit confidence of `0.9` or more, and `88.7%` of those are right (same as `v0.8.0`; short of `90%`; few items). A 10-digit confidence of `0.9` or more: `7.9%` (`22`), `86.4%` right (`19/22`).
-- Node vectors, structure priors and the confidence coefficients for 8 and 10 digits were fitted only on UK rulings from the training side (outside the held-out set).
+- **Some held-out rulings closely resemble one on the training side (the same company's product in another color or model), which raises these numbers.** Of this set and the development EU rulings in English (421 together), the 257 without a similar ruling reach `0.654` at 6 digits, `0.541` at 8 digits and `0.538` at 10 digits (210 items at 10 digits).
+- **EU rulings issued after the training data (68, in English)**: rulings (EBTI) that customs authorities of EU member states issued in English from September 2026 on, scored once after the version was frozen. Top-1 without questions is `0.662` at 6 digits (95% interval `0.544–0.779`; top-5 `0.735`), `0.500` at 8 digits (`0.382–0.632`; `0.676`) and `0.511` at 10 digits (47 items; `0.383–0.660`; `0.660`). The set is small.
+- **With questions answered correctly** (the 6 digits set to the gold, then on the 8- and 10-digit questions the gold option chosen if shown, otherwise "none of these"; held-out UK rulings): `100%` reach the right 8 digits and `100%` the right 10 digits, with `1.1` questions on average and at most `4`. EU questions offer "none of these", so every line under the fixed digits can be reached: answered correctly, they always get there (what matters is the number of questions).
+- **Confidence** (held-out UK rulings): `33.2%` of the rulings (`94`) get a 6-digit confidence of `0.9` or more, and `91.5%` of those are right. A 10-digit confidence of `0.9` or more: `21.6%` (`60`), `91.7%` right (`55/60`).
+- The 8- and 10-digit nodes and their confidence coefficients were fitted only on UK rulings from the training side and on EU rulings written in English.
 
 ### Calibration
 
@@ -569,16 +572,16 @@ Top-1 accuracy per confidence band on the test items (item counts in parentheses
 
 | Items | Digits | 0–0.5 | 0.5–0.7 | 0.7–0.9 | ≥ 0.9 |
 |---|---|---|---|---|---|
-| Ruling-like text (all 200) | 10 | 0.398 (118) | 0.680 (50) | 0.913 (23) | 0.778 (9) |
-| Ruling-like text (all 200) | 6 | 0.437 (71) | 0.571 (35) | 0.804 (56) | 0.947 (38) |
-| E-commerce titles (422) | 10 | 0.220 (287) | 0.487 (76) | 0.542 (48) | 0.818 (11) |
-| E-commerce titles (422) | 6 | 0.297 (155) | 0.495 (99) | 0.545 (121) | 0.915 (47) |
-| Everyday goods (98) | 6 | 0.333 (3) | 0.667 (9) | 0.960 (25) | 0.984 (61) |
+| Ruling-like text (all 200) | 10 | 0.346 (107) | 0.679 (53) | 0.811 (37) | 0.333 (3) |
+| Ruling-like text (all 200) | 6 | 0.305 (59) | 0.571 (42) | 0.869 (61) | 0.921 (38) |
+| E-commerce titles (422) | 10 | 0.221 (272) | 0.343 (102) | 0.667 (39) | 1.000 (9) |
+| E-commerce titles (422) | 6 | 0.271 (129) | 0.451 (122) | 0.548 (126) | 0.911 (45) |
+| Everyday goods (98) | 6 | 1.000 (1) | 0.833 (6) | 0.840 (25) | 1.000 (66) |
 
-- **`sixDigitConfidence >= 0.9`**: `146` of `720` test items, right `95.2%` of the time (`139/146`; everyday goods `98.4%`, ruling-like text `94.7%`, e-commerce titles `91.5%`). On the reserved post-training rulings (name + description): `329` rows at `90.9%`.
-- **`confidenceScore >= 0.9` (10 digits) is short of 90%**: `20` of `622` test items at `80.0%`. The band is small (`16/20`, 95% interval `0.56–0.94`); the same band on post-training rulings (name + description) is `94` rows at `92.6%`. On e-commerce titles the `0.7–0.9` band at 10 digits is only `0.542`. Do not decide 10 digits on confidence alone; use the candidates and the questions.
-- **The high-confidence band is uneven across kinds of goods.** On post-training rulings (development half, `1,447` items, counted out-of-fold), 6-digit accuracy at `>= 0.9` by true section is `0.41` for plastics/rubber (Ch. 39–40), `0.66` for base metals (Ch. 72–83), `0.78` for machinery/electrical (Ch. 84–85), and `0.93–1.00` elsewhere; by predicted section it is `0.58` for plastics/rubber, `0.81` for machinery/electrical, `0.87` for miscellaneous goods, furniture and toys (Ch. 94–97), and `0.92` or more elsewhere. Confusions between chapters defined by material and chapters defined by function happen at high confidence. Check goods of these kinds with the candidates and questions even when the confidence is high.
-- **Title-only ruling text** reaches only `81.4%` at `sixDigitConfidence >= 0.9` (`263` rows). No rows of this form were used to fit the confidence. Treat name-only input with care even at a high confidence.
+- **`sixDigitConfidence >= 0.9`**: `149` of `720` test items, right `95.3%` of the time (`142/149`; everyday goods `100%`, ruling-like text `92.1%`, e-commerce titles `91.1%`). On the reserved post-training rulings (name + description): `289` rows at `92.4%`.
+- **`confidenceScore >= 0.9` (10 digits) is short of 90%**: `12` of `622` test items at `83.3%`. The band is small (`10/12`, 95% interval `0.52–0.98`); the same band on post-training rulings (name + description) is `80` rows at `97.5%`. On e-commerce titles the `0.7–0.9` band at 10 digits is only `0.667`. Do not decide 10 digits on confidence alone; use the candidates and the questions.
+- **The high-confidence band is uneven across kinds of goods.** Of the `8,742` items scored after the version was frozen (test items, post-training rulings, Japan Customs, official descriptions, EU rulings), `2,715` got a 6-digit confidence of 0.9 or more and `95.0%` of those are right. By the section of the correct code, four kinds are below `0.90`: plastics and rubber (Ch. 39–40) `0.787` (89 items), leather, wood and paper (Ch. 41–49) `0.841` (44), base metals (Ch. 72–83) `0.852` (54), and stone, glass and precious metals (Ch. 68–71) `0.889` (36). The other seven are at `0.921–0.985` (machinery and electrical goods, Ch. 84–85: `0.922` on 103 items). Confusions between chapters defined by material and chapters defined by function happen at high confidence. Check goods of these kinds with the candidates and questions even when the confidence is high.
+- **Title-only ruling text** reaches only `82.6%` at `sixDigitConfidence >= 0.9` (`201` rows). No rows of this form were used to fit the confidence. Treat name-only input with care even at a high confidence.
 
 ### Other libraries that run locally (same items)
 
@@ -598,22 +601,23 @@ Items: `644` development items (`210` e-commerce titles, `134` ruling-like texts
 - **Some of this is outside the tools' intended use.** `ENTUM-AI/hscode-classifier-en` is right on the wording of the tariff schedule itself but often wrong on the wording of real products. `tariff-engine` currently has rules for 20 chapters. `hscode-search` is a keyword search, and passing a whole product text is not what it is built for (with only the first 6 words: `0.016` at 6 digits, no answer for `14.4%` of the items).
 - PyPI `hts-lookup` 0.2.1 was run on the same items but is not in the table. It is a tool for validating codes and looking up rates; its search returns only rows that contain every word, so it returned no candidate for any of the `644` product texts.
 - Method: each tool received the same text zeiban receives, as one string. Third-party code ran inside containers with the network cut off. `tariff-engine` 0.3.1 was loaded from `dist/src/index.js` with its package folder as the working directory.
-- Speed (same machine, same `60` items, median per item): zeiban `0.12 s` (about `118 MB` resident), `ENTUM-AI/hscode-classifier-en` `1.5 s` (about `1.3 GB` resident), `tariff-engine` `0.02 s`.
+- Speed (same machine, same `60` items, median per item): zeiban `v0.6.2` `0.12 s` (about `118 MB` resident), `ENTUM-AI/hscode-classifier-en` `1.5 s` (about `1.3 GB` resident), `tariff-engine` `0.02 s`.
 - **What zeiban does not beat**: the public 6-digit model (`Kenpache`, 570M parameters) is higher at 6 digits on ruling-like text ([Test results](#test-results)). Systems that call an external API or LLM were not measured on the same items, because evaluation texts are not sent outside.
 
 ## Speed and size
 
-Measured with the current binary, core and packs (2026-12-17) on an AMD EPYC VM (2 threads; the machine is shared, so runs vary by 20–30%). Input: 128 public texts (64 post-training rulings + 64 e-commerce texts; median `62.0` / p95 `199.6` tokens). `v0.7.0` was measured alternately on the same machine and inputs.
+Measured with the current binary, core and packs (2026-12-25) on an AMD EPYC VM (2 threads; the machine is shared, so runs vary by 20–30%). Input: 128 public texts (64 post-training rulings + 64 e-commerce texts; median `62.0` / p95 `199.6` tokens). `v0.11.0` was measured alternately on the same machine and inputs.
 
 | Bundle (AVX2 kernels) | Load | Median | Mean | **p95** | Max | Peak resident memory (`VmHWM`) |
 |---|---|---|---|---|---|---|
-| Core + US pack | `15.7–16.3 ms` | `112.6–125.8 ms` | `141.4–153.2 ms` | **`422.1–440.7 ms`** | `595.7–633.5 ms` | **`117.2–117.3 MB`** |
-| Core + EU pack | `15.8–20.9 ms` | `118.6–122.8 ms` | `145.6–152.7 ms` | **`445.2–447.9 ms`** | `616.7–620.1 ms` | **`118.4 MB`** |
-| `v0.7.0` (one-file bundle) | `19.3–24.2 ms` | `111.3–118.3 ms` | `136.9–148.2 ms` | `411.0–438.5 ms` | `568.2–612.6 ms` | `118.7 MB` |
-| Core + US pack (plain Rust, `ZEIBAN_PORTABLE=1`, 64 items) | `19.1 ms` | `913.4 ms` | `1,061.6 ms` | `3,045.5 ms` | `3,913.1 ms` | `116.7 MB` |
+| Core + US pack | `62.6–67.5 ms` | `121.7–128.0 ms` | `150.7–151.7 ms` | **`428.1–437.4 ms`** | `607.6–630.4 ms` | **`133.0–133.2 MB`** |
+| Core + EU pack | `54.5–57.7 ms` | `120.3–127.1 ms` | `145.1–150.4 ms` | **`433.8–434.8 ms`** | `573.3–603.5 ms` | **`131.2 MB`** |
+| `v0.11.0` core + US pack | `22.1–22.5 ms` | `124.6–129.1 ms` | `144.7–152.9 ms` | `413.6–433.8 ms` | `596.8–622.5 ms` | `111.7–112.0 MB` |
+| `v0.11.0` core + EU pack | `20.4–21.1 ms` | `116.8–118.4 ms` | `145.7–147.7 ms` | `428.0–437.7 ms` | `599.2–600.3 ms` | `113.4–113.5 MB` |
+| Core + US pack (plain Rust, `ZEIBAN_PORTABLE=1`, 64 items) | `54.7 ms` | `912.9 ms` | `1,063.0 ms` | `3,032.0 ms` | `3,931.2 ms` | `130.6 MB` |
 
-- Ranges are the two alternating runs. These time the reader and scoring only, and fall in the same range as `v0.7.0` (the reader is the same).
-- **Ordinary calls with questions, descriptions and duty rates** (total for the 128 items, peak resident memory): core + US `18.4–19.1 s`, `117.3 MB`; core + EU `19.2–19.7 s`, `116.9 MB`; a request for both US and EU (`"tariff": ["us", "eu"]`) `18.6–19.4 s`, `120.8 MB`; core only `18.6–19.2 s`, `108.0 MB`; `v0.7.0` `18.8–19.2 s`, `114.6 MB`.
+- Ranges are the two alternating runs. The table times the reader and scoring only. The reader is the one of `v0.11.0`, and the time per item is about the same. Loading and memory grew because the compressed sections are unpacked at the start.
+- **Ordinary calls with questions, descriptions and duty rates** (total for the 128 items, peak resident memory): core + US `18.2–18.4 s`, `131.8 MB`; core + EU `18.0–18.5 s`, `129.9–130.0 MB`; a request for both US and EU (`"tariff": ["us", "eu"]`) `19.1–19.8 s`, `139.7–139.9 MB`; core only `17.8–18.0 s`, `116.1 MB`. `v0.11.0`: core + US `17.9–18.1 s`, `109.6 MB`; core + EU `18.1–18.2 s`, `111.7–111.8 MB`; a request for both US and EU (`"tariff": ["us", "eu"]`) `18.7–18.8 s`, `115.9–116.0 MB`; core only `17.7–17.9 s`, `102.8 MB`.
 
 ### By machine and runtime (same inputs)
 
@@ -637,31 +641,33 @@ Measured on GitHub-hosted runners with the same 64 public inputs for every runti
 | In the core (`zeiban.bin`) | MB |
 |---|---|
 | 24 layers of the reader (`L0,1,2,23` 4-bit + `L3..L22` 2-bit) | 39.12 |
-| Token embeddings (49,106 tokens, 4-bit; compressed token by token, 12.77 before) | 10.49 |
-| Lexical index (BMX, 19,926 documents; compressed, 12.27 before) | 6.75 |
+| Token embeddings (49,106 tokens, 4-bit; compressed token by token, 12.77 before) | 10.35 |
+| Lexical index (BMX, 19,926 documents; compressed, 12.27 before) | 3.97 |
+| [Word tables](docs/architecture.en.md#word-tables) (about 538,000 terms, and the 2-, 4- and 6-digit nodes; compressed, 5.09 before) | 3.56 |
 | Per-layer embeddings (`PLE`, 12,288 entries) | 3.20 |
-| Lexical tokenizer tables & NFKC tables | 2.44 |
-| Reader BPE tokenizer tables | 1.89 |
+| Lexical tokenizer tables & NFKC tables (compressed, 2.44 before) | 0.86 |
+| Reader BPE tokenizer tables (compressed, 1.89 before) | 0.77 |
+| 2-, 4- and 6-digit node vectors (6,936, 4-bit; compressed, 0.92 before) | 0.44 |
 | Japanese names (`label_ja`, 2, 4 and 6 digits; compressed, 0.93 before) | 0.13 |
-| 2-, 4- and 6-digit node vectors (6,936, 4-bit) | 0.92 |
 | 2-, 4- and 6-digit English names (compressed, 0.60 before) | 0.11 |
-| 2-, 4- and 6-digit path and 6-digit code per document | 0.15 |
+| 2-, 4- and 6-digit path and 6-digit code per document (compressed, 0.15 before) | 0.03 |
 | Projections, norms, and other | 0.70 |
-| **Total** | **65.90** (`65,895,496` bytes; `74,985,864` before compression) |
+| **Total** | **63.23** (`63,233,845` bytes; `80,076,320` before compression) |
 
-| In a pack (`tariff-<country>.bin`) | US MB | EU MB |
+| In a pack (`tariff-<country>.bin`; all compressed) | US MB | EU MB |
 |---|---|---|
-| 8- and 10-digit node vectors (4-bit; US 31,340, EU 26,500) | 4.14 | 3.50 |
-| 8- and 10-digit English names | 1.37 | 1.72 |
-| 10-digit lines and the 5-level path of each | 0.40 | 0.33 |
-| Duty rates, units of quantity (empty for the EU) | 0.35 | 0.07 |
-| Leaf attribute table (`leaf_attr`) | 0.08 | 0.07 |
-| Trained biases (`node.bias`), disabled `doc_leaf` | — | 0.15 |
-| **Total** | **6.34** (`6,344,856` bytes) | **5.84** (`5,836,496` bytes) |
+| 8- and 10-digit node vectors (4-bit; US 31,340, EU 26,500; 4.14 and 3.50 before) | 2.23 | 2.23 |
+| 8- and 10-digit nodes of the word tables | 1.64 | 0.55 |
+| 8- and 10-digit English names (1.37 and 1.72 before) | 0.17 | 0.23 |
+| 10-digit lines and the 5-level path of each (0.40 and 0.33 before) | 0.11 | 0.09 |
+| Duty rates, units of quantity (empty for the EU) | 0.04 | 0.00 |
+| Leaf attribute table (`leaf_attr`) | 0.01 | 0.00 |
+| Trained biases (`node.bias`), disabled `doc_leaf` | — | 0.03 |
+| **Total** | **4.20** (`4,196,960` bytes; `8,601,392` before compression) | **3.13** (`3,133,202` bytes; `7,744,592` before) |
 
 (Optional reference companion `zeiban-ref.sqlite`: `22.25 MB`, `RssAnon +0 KB`.)
 
-- The core and packs are memory-mapped, so most of the resident footprint is the files themselves. A pack is read when its country first appears in a request.
+- The reader's layers and token embeddings are memory-mapped, and about half of the resident footprint is that part of the file. The other compressed sections are unpacked into memory once, at load. A pack is read when its country first appears in a request.
 - The latency covers tokenizing, index lookup, the 24-layer reader, scoring and taking the top 5 (not JSON reading and writing).
 
 ## How it works
@@ -686,8 +692,8 @@ top 5 codes → calibrated confidence, question, duty rates
 ```
 
 - **Reader**: all 24 text layers of [`google/embeddinggemma-2`](https://huggingface.co/google/embeddinggemma-2) (Apache-2.0, width 512, 4 heads, full attention at layers `5, 11, 17, 23`, local attention elsewhere, per-layer embeddings `PLE`), distilled from an unquantized 24-layer teacher (`12,000` steps) using 21,000 total steps of QAT: pure 2-bit across all 24 layers stalled on e-commerce/title-only inputs, so layers `0, 1, 2, 23` (where perturbation sensitivity concentrates) are kept at 4-bit and layers `3–22` at 2-bit (`k128_v1` layout).
-- **Dynamic `int8` (`K=64`) kernels**: on x86-64 AVX2, weights and activations are multiplied in `int8` blocks (`vpmaddubsw`), matching `ZEIBAN_FP32=1` / Python within `~0.2–0.3` log-score units (`15/16` top-1 agreement; `ZEIBAN_FP32=1` matches Python on all 200 comparison requests within `8.2e-5`).
-- **Reduced vocabulary & node vectors**: 49,106 of 262,144 tokens (no unknowns; unused tokens split shorter), 38,276 pre-computed 4-bit node vectors, BMX lexical index (arXiv:2408.06643), and `bundle + ec10` training rows. See the [Japanese README](README.md#モデルの作り) for complete training details.
+- **Dynamic `int8` (`K=64`) kernels**: on x86-64 AVX2, weights and activations are multiplied in `int8` blocks (`vpmaddubsw`), matching `ZEIBAN_FP32=1` / Python within `~0.2–0.3` log-score units (`15/16` top-1 agreement; `ZEIBAN_FP32=1` matches Python on all `198` comparison requests within `8.2e-05`).
+- **Reduced vocabulary & node vectors**: 49,106 of 262,144 tokens (no unknowns; unused tokens split shorter), 38,276 pre-computed 4-bit node vectors, BMX lexical index (arXiv:2408.06643), and `bundle + ec10` training rows for the reader. The [word tables](docs/architecture.en.md#word-tables) (`v0.12.0`) are trained separately on a CPU, with the reader left as it was. See the [Japanese README](README.md#モデルの作り) for complete training details.
 
 ## Data
 
@@ -696,16 +702,28 @@ top 5 codes → calibrated confidence, question, duty rates
 | Tariff schedule (HTS) | US International Trade Commission (trained on `2026HTSRev22`; current pack `2026HTSRev24`) | Work of the US Government | Tree, row texts, duty rates, units of quantity | 19,926 leaves, 38,276 nodes |
 | EU tariff (CN, TARIC) | Northern Ireland edition of the HMRC Trade Tariff API (the EU CN and TARIC as applied in Northern Ireland), fetched 2026-12-21 | Open Government Licence v3.0 | Tree and row texts of the EU pack (also used as row inputs for training EU 8/10d nodes; not used for core training) | 16,709 10-digit lines, 9,791 8-digit nodes |
 | Ruling Q&A (`ATLAS`) | `Dayanand314Krishna/cross_rulings_hts_dataset_for_tariffs` | Apache-2.0 | Training + dev/test eval | 18,233 train rows |
-| US CBP ruling rewrites | `orlandowhite/hts-cross-rulings` (LLM product rewrites only) | US Govt rulings | Training and index | 40,007 rewrites |
+| US CBP ruling rewrites | `orlandowhite/hts-cross-rulings` (for the reader, LLM product rewrites only) | US Govt rulings | Training and index | 40,007 rewrites |
 | CBP extracted product rows | `fklc/cbp-rulings-past-2012` | MIT | Pre-2025-09 train; later eval | 38,815 train, 2,997 eval |
 | Synthetic product names | LLM (Claude Haiku 5.5), checked by 2nd LLM call | Own work | Training and index | 350,251 kept |
 | E-commerce product texts | Amazon ESCI & `Shopify/product-catalogue` (Gemini-labelled) | Apache-2.0 | Training (`bundle + ec10`) | 23,588 products |
 | E-commerce gold benchmark | `ATH-MaaS/HSCodeComp` | Apache-2.0 | Evaluation only | 632 (210 dev / 422 test) |
 | Japan Customs rulings | Japan Customs website | Website terms | 70% train / 10% dev / 20% test | 9,039 rows |
-| EU binding tariff information (EBTI) | Decisions of the EU member states' customs authorities; open data of the European Commission (<https://data.europa.eu/data/datasets/european-binding-tariff-information>), export of 2026-12-22, taken from a public mirror (<https://github.com/rousseauxy/taric-opendata>) | Commission Decision 2011/833/EU (reuse with acknowledgement). © European Union, 1995–2026 | Training of the [word tables](docs/architecture.en.md#word-tables) only (since the release after `v0.11.0`). Decisions from March 2026 on were kept out for development and final scoring | the decisions written in English, out of 1,061,779 in 23 languages; 194,027 training rows |
-| US CBP rulings, full collection | AMCROSS (<https://amcross.us/>), which distributes the CROSS collection as one file; 222,691 rulings | the rulings are US government works | Training of the [word tables](docs/architecture.en.md#word-tables) only (since the release after `v0.11.0`). Rulings from October 2025 on are not used | 202,611 training rows |
 | UK Advance Tariff Rulings | HM Revenue & Customs | Open Government Licence v3.0 | Training (6-digit labels); the held-out part evaluates the EU pack, and the training side trains EU 8/10-digit node vectors, biases, and confidence | 6,172 rulings (5,874 for training) |
 | Japanese tariff names | Annex of Japan's Customs Tariff Act (Act No. 54 of 1910), from the e-Gov Law Search API (v2); version in force from 2026-06-01 | Laws are not subject to copyright in Japan (Copyright Act, Art. 13) | Japanese names in responses (up to 6 digits); not used for training | 96 chapters, 1,227 headings, 5,611 subheadings |
+
+**Data of the word tables.** The [word tables](docs/architecture.en.md#word-tables) (since `v0.12.0`) are trained on the training data above and on the data below (1,177,722 rows in all). The reader was trained only on the data above. Codes of other countries are used up to 6 digits; the EU rulings also train the EU pack's 8 and 10 digits. None of the texts is redistributed.
+
+| Data | Source | License and notice | Training rows |
+|---|---|---|---|
+| US CBP rulings, full collection | AMCROSS (<https://amcross.us/>), which distributes the CROSS collection as one file; 222,691 rulings. Rulings from October 2025 on are not used | the rulings are US government works | 202,611 |
+| EU binding tariff information (EBTI) | Decisions of the EU member states' customs authorities; open data of the European Commission (<https://data.europa.eu/data/datasets/european-binding-tariff-information>), export of 2026-12-22, taken from a public mirror (<https://github.com/rousseauxy/taric-opendata>). The decisions written in English, out of 1,061,779 in 23 languages. Decisions from March 2026 on were kept out for development and final scoring | Commission Decision 2011/833/EU (reuse with acknowledgement). © European Union, 1995–2026 | 194,027 |
+| Product rows from rulings (more of them) | `fklc/cbp-rulings-past-2012` as above (48,729 rows), and 9,799 items taken by rule from multi-item rulings in `orlandowhite/hts-cross-rulings` | MIT; US government works | 114,903 |
+| E-commerce product texts (more of them) | ESCI and Shopify as above (30,717 products), and TSMPD-US-Public v1.0, products of small stores (3,703 products); labelled by an LLM (Gemini Decision 1) | Apache-2.0; TSMPD under ODC-By 1.0 (Tokuhn — <https://tokuhn.com> — Dataset: TSMPD-US-Public v1.0) | 65,185 |
+| Tariff Concession Orders of Australia | Australian Border Force website (<https://www.abf.gov.au/>), retrieved 2026-12-24 | CC BY 3.0 AU (Australian Government Department of Home Affairs) | 15,834 |
+| Consolidated list of tariff concession approvals of New Zealand (December 2026) | New Zealand Customs Service | CC BY 4.0 (notice under [License and attribution](#license-and-attribution)) | 7,852 |
+| Search terms of the UK tariff | Trade Tariff API of HM Revenue & Customs, retrieved 2026-11-19 | Open Government Licence v3.0 | 8,280 |
+| Goods descriptions in chapter 99 of the HTS (`2026HTSRev24`) and the alphabetical index of the HTS (2014) | USITC | Works of the US Government | 9,207 |
+| EU tariff suspensions (Regulation 2021/2278) and the list of classification regulations (2026) | EUR-Lex; European Commission | CC BY 4.0. © European Union | 3,152 |
 
 Training data, raw rulings, and training scripts are not in this repository; leak guards drop near-duplicate ATLAS/calibration rulings and keep post-2025-10 rulings strictly separated.
 
@@ -717,12 +735,12 @@ The watcher (`.github/workflows/watch.yml`: the US releases daily; the EU tariff
 
 The 8- and 10-digit tree, row texts, duty rates and attributes are data in the packs, not weights; the nodes and names up to 6 digits are in the core (an HS revision that changes 6-digit codes needs the core and every pack rebuilt).
 
-The packs of release `v0.11.0` were built from `2026HTSRev24` (US) and the table fetched on 2026-12-21 (EU); responses carry `htsRelease` `2026HTSRev24` and `XI-20261221`. The EU accuracy in this file was measured with the pack of the 2026-12-16 table (the new table only adds seven 10-digit lines, so it was not measured again). When a release changes product lines (US type B or C, or any change of the EU table), the `rebuild` job in `watch.yml` rebuilds that country's pack and stages it as a draft release once it passes the checks (publishing stays a manual step). The first real revision to go through this was the EU table of 2026-12-21 (`v0.10.0-hts-XI-20261221`); the current EU pack is that same file. The EU CN changes to its 2027 edition on 2027-01-01 (6 digits unchanged; 17 8-digit codes removed, 35 added); the January 2 watch is expected to stage a rebuilt EU pack.
+The packs of release `v0.12.0` were built from `2026HTSRev24` (US) and the table fetched on 2026-12-21 (EU); responses carry `htsRelease` `2026HTSRev24` and `XI-20261221`. When a release changes product lines (US type B or C, or any change of the EU table), the `rebuild` job in `watch.yml` rebuilds that country's pack and stages it as a draft release once it passes the checks (publishing stays a manual step). The first real revision to go through this was the EU table of 2026-12-21 (`v0.10.0-hts-XI-20261221`). The EU CN changes to its 2027 edition on 2027-01-01 (6 digits unchanged; 17 8-digit codes removed, 35 added); the January 2 watch is expected to stage a rebuilt EU pack.
 
 ## Strengths and limits
 
-- **Strengths**: CPU-only offline execution (core `65.9 MB` plus a pack of about `6 MB`, about `118 MB` RAM, `0.12 s` median per item with AVX2), a core shared by all countries with a small pack per country, deterministic outputs, calibrated 6d/10d confidences, bilingual clarifying questions (at most 5 options, `diffLabel`, duty rate per option), a WebAssembly build, an optional SQLite FTS5 reference companion (`22.25 MB`), an HTS updater that needs no retraining, and full reporting of negative results.
-- **Limits**: the EU 8 and 10 digits are trained only on the training side of UK rulings (top-1 `48.8%` at 8 digits and `47.1%` at 10 digits on held-out UK rulings; within a 6-digit code, 8 digits tie "always the last line" at `69.7%` and 10 digits reach `66.5%` vs `65.0%`; they remain meant to be settled by questions, the EU evaluation uses UK rulings rather than EU rulings such as EBTI, and the EU pack has no duty rates or units); for the US, top-1 10-digit is not filing-ready (`32.0%` on short e-commerce titles, `49.7%` on ruling-like text); `confidenceScore >= 0.9` at 10 digits is right `80.0%` of the time (`16/20`, short of `90%`); even at `sixDigitConfidence >= 0.9`, plastics/rubber, base metals and machinery/electrical goods are right only `0.41–0.78` of the time on post-training rulings (dev), and title-only ruling text reaches `81.4%`; packs exist for the US HTS and the EU CN/TARIC only (the core's 6 digits serve any country); the model does not read legal notes (use the `zeiban-ref.sqlite` companion to inspect them); basic duty columns only; about 1 s or more per item on CPUs without AVX2 and in single-threaded WebAssembly; the dynamic `int8` path can swap the top answer on about 1 item in 16 against FP32; ARM64 (Linux, macOS) takes about 3 times as long as AVX2 on x86-64 (about `0.3 s` median per item with the NEON kernels), and accuracy on the evaluation sets has not been measured there.
+- **Strengths**: CPU-only offline execution (core `63.2 MB` plus a pack of `3–4 MB`, about `140 MB` RAM, `0.13 s` median per item with AVX2), a core shared by all countries with a small pack per country, deterministic outputs, calibrated 6d/10d confidences, bilingual clarifying questions (at most 5 options, `diffLabel`, duty rate per option), a WebAssembly build, an optional SQLite FTS5 reference companion (`22.25 MB`), an HTS updater that needs no retraining, and full reporting of negative results.
+- **Limits**: the EU 8 and 10 digits remain meant to be settled by questions (top-1 `67.5%` at 8 digits and `66.2%` at 10 digits on held-out UK rulings, some of which resemble training rulings; `50.0%` and `51.1%` on the 68 EU rulings issued after the training data), and the EU pack has no duty rates or units; for the US, top-1 10-digit is not filing-ready (`30.8%` on short e-commerce titles, `47.6%` on ruling-like text); `confidenceScore >= 0.9` at 10 digits is right `83.3%` of the time (`10/12`, short of `90%`); even at `sixDigitConfidence >= 0.9`, plastics and rubber, leather, wood and paper, and base metals are right only `0.79–0.85` of the time, and title-only ruling text reaches `82.6%`; packs exist for the US HTS and the EU CN/TARIC only (the core's 6 digits serve any country); the model does not read legal notes (use the `zeiban-ref.sqlite` companion to inspect them); basic duty columns only; about 1 s or more per item on CPUs without AVX2 and in single-threaded WebAssembly; the dynamic `int8` path can swap the top answer on about 1 item in 16 against FP32; ARM64 (Linux, macOS) takes about 3 times as long as AVX2 on x86-64 (about `0.3 s` median per item with the NEON kernels), and accuracy on the evaluation sets has not been measured there.
 
 ## Version history and what did not help
 
@@ -733,7 +751,14 @@ The packs of release `v0.11.0` were built from `2026HTSRev24` (US) and the table
 - Code and the bundle (which contains weights) are under the Apache License 2.0 (`LICENSE`, `NOTICE`).
 - The EU pack (`tariff-eu.json`, `tariff-eu.bin`) and the tables in `releases/eu/`: HM Revenue & Customs Trade Tariff (Northern Ireland edition, <https://www.trade-tariff.service.gov.uk/>). Contains public sector information licensed under the [Open Government Licence v3.0](https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/).
 - Optional reference companion `zeiban-ref.sqlite` (`NOTICE.ref-pack.txt`) bundles USITC `2026HTSRev22` legal notes (Public Domain) and non-reserved training rulings (`< 2025-10-01`) from `fklc/cbp-rulings-past-2012` under the MIT License (Copyright (c) 2026 Fatih Kilic).
-- Training data of the word tables (since the release after `v0.11.0`): the European Commission's open data [European Binding Tariff Information (EBTI)](https://data.europa.eu/data/datasets/european-binding-tariff-information) (© European Union, 1995–2026; reuse is authorised provided the source is acknowledged; only decisions written in English were used, without tariff numbers and classification reasons), and the US customs rulings (CROSS) as distributed in one file by [AMCROSS](https://amcross.us/).
+- Training data of the word tables (since `v0.12.0`; details in the [table above](#data)):
+  - the European Commission's open data [European Binding Tariff Information (EBTI)](https://data.europa.eu/data/datasets/european-binding-tariff-information) (© European Union, 1995–2026; reuse is authorised provided the source is acknowledged; only decisions written in English were used, without tariff numbers and classification reasons);
+  - the US customs rulings (CROSS) as distributed in one file by [AMCROSS](https://amcross.us/);
+  - Tariff Concession Orders of Australia (source: Australian Government Department of Home Affairs; [CC BY 3.0 AU](https://creativecommons.org/licenses/by/3.0/au/)); goods descriptions and the first 6 digits of the codes were extracted;
+  - the Consolidated List of Approvals of New Zealand (December 2026): this work is based on/includes New Zealand Customs data which is licensed by New Zealand Customs Service for re-use under the [Creative Commons Attribution 4.0 International licence](https://creativecommons.org/licenses/by/4.0/);
+  - Regulation (EU) 2021/2278 and the European Commission's list of classification regulations, 2026 edition (© European Union; [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/));
+  - the search terms of the UK Trade Tariff (HM Revenue & Customs): contains public sector information licensed under the [Open Government Licence v3.0](https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/);
+  - Tokuhn — <https://tokuhn.com> — Dataset: TSMPD-US-Public v1.0 ([ODC-By 1.0](https://opendatacommons.org/licenses/by/1-0/)).
 - The tariff schedule, the Customs Bulletin and the rulings are works of the US Government.
 - The Japanese names are the text of the annex of Japan's Customs Tariff Act (Act No. 54 of 1910), obtained from e-Gov Law Search. Laws are not subject to copyright in Japan (Copyright Act, Article 13).
 - Base model of the reader: [`google/embeddinggemma-2`](https://huggingface.co/google/embeddinggemma-2) (Apache-2.0). All 24 text layers are used at mixed 2/4-bit (`L0, 1, 2, 23` 4-bit, `L3–22` 2-bit), fine-tuned, with the vocabulary reduced to 49,106 tokens (the `v0.3.0` bundle uses the first 6 layers at 4 bits). Upstream model card: "Deployments must adhere to the [Gemma Prohibited Use Policy](https://ai.google.dev/gemma/prohibited_use_policy)".

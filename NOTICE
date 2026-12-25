@@ -97,24 +97,53 @@ assets, contain the following third-party material.
   10-digit node vectors, biases, and confidence coefficients (replacing the
   prior-only `v0.8.0` weights).
 
-- From the release after v0.11.0, the word tables (the `w.*` sections of zeiban.bin, tariff-us.bin
-  and tariff-eu.bin) are trained on the sources listed above and on two more
-  collections of public rulings:
+- From v0.12.0, the word tables (the `w.*` sections of zeiban.bin, tariff-us.bin
+  and tariff-eu.bin) are trained on the sources listed above and on the
+  collections below. The texts were processed: goods descriptions (for the
+  rulings, also product names and keywords) and tariff numbers were extracted;
+  tariff numbers, quotations of the nomenclature and reasons for the
+  classification were removed from the descriptions; of the codes of other
+  countries, only the first six digits were used. None of the collections is
+  redistributed. The tables hold 24-bit numbers of terms and numeric weights,
+  not the terms or any text.
   - Binding Tariff Information (EBTI) decisions issued by the customs
     authorities of the EU member states and published by the European
     Commission as open data
     (https://data.europa.eu/data/datasets/european-binding-tariff-information).
     (c) European Union, 1995-2026. Reuse authorised under Commission Decision
-    2011/833/EU, provided the source is acknowledged. The decisions were
-    processed: tariff numbers, quotations of the nomenclature and the reasons
-    for the classification were removed from the descriptions, and only the
-    goods description, the keywords and the code of the decisions written in
-    English were used.
+    2011/833/EU, provided the source is acknowledged. Only decisions written
+    in English were used; their 8- and 10-digit codes train the EU tariff pack.
   - Rulings of U.S. Customs and Border Protection from the CROSS collection
     (works of the United States Government), obtained as one file from AMCROSS
-    (https://amcross.us/).
-  Neither collection is redistributed. The tables hold 24-bit numbers of
-  terms and numeric weights, not the terms or any text.
+    (https://amcross.us/) and from orlandowhite/hts-cross-rulings
+    (https://huggingface.co/datasets/orlandowhite/hts-cross-rulings).
+  - Tariff Concession Orders of Australia, from the website of the Australian
+    Border Force (https://www.abf.gov.au/), retrieved 2026-12-24. Source:
+    Australian Government Department of Home Affairs. Licensed under the
+    Creative Commons Attribution 3.0 Australia licence
+    (https://creativecommons.org/licenses/by/3.0/au/).
+  - "Consolidated List of Approvals relating to Part II of the Tariff of New
+    Zealand, Tariff Concessions" (New Zealand Customs Service, December 2026).
+    This work is based on/includes New Zealand Customs data which is licensed
+    by New Zealand Customs Service for re-use under the Creative Commons
+    Attribution 4.0 International licence
+    (https://creativecommons.org/licenses/by/4.0/).
+  - Council Regulation (EU) 2021/2278 (tariff suspensions) and the "List of
+    valid Commission Regulations concerning the classification of certain
+    goods in the Combined Nomenclature" (2026 edition). (c) European Union.
+    Licensed under the Creative Commons Attribution 4.0 International licence
+    (https://creativecommons.org/licenses/by/4.0/).
+  - Search terms of the UK Trade Tariff, published by HM Revenue & Customs
+    through the Trade Tariff API (https://www.trade-tariff.service.gov.uk/),
+    retrieved 2026-11-19. Contains public sector information licensed under
+    the Open Government Licence v3.0
+    (https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/).
+  - Goods descriptions in chapter 99 of the Harmonized Tariff Schedule
+    (2026HTSRev24) and its Alphabetical Index (2014, Rev. 1), U.S.
+    International Trade Commission (works of the United States Government).
+  - Tokuhn - https://tokuhn.com - Dataset: TSMPD-US-Public v1.0, licensed
+    under the Open Data Commons Attribution License (ODC-By) v1.0
+    (https://opendatacommons.org/licenses/by/1-0/).
 
 From v0.8.0, the EU tariff pack (tariff-eu.json and tariff-eu.bin, distributed
 as release assets, on Hugging Face and in the zeiban-tariff-eu packages) and the archived EU

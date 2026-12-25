@@ -2,7 +2,7 @@
 
 Predicts HS codes for a product text: the 6-digit HS code, and with a tariff pack the 8- and 10-digit codes of that tariff (the US HTS, or the EU CN and TARIC). It runs on the CPU inside your own machine: no GPU, no API calls, and the product text is not sent anywhere.
 
-This package is the npm build of [zeiban](https://github.com/ikenokazuki/zeiban): the model data (`zeiban.bin`, 66 MB, and `zeiban.json`), a small wrapper with no dependencies, and two ways to run the model:
+This package is the npm build of [zeiban](https://github.com/ikenokazuki/zeiban): the model data (`zeiban.bin`, 63 MB, and `zeiban.json`), a small wrapper with no dependencies, and two ways to run the model:
 
 - **The native executable** (about 2 MB). npm installs the one for your OS and CPU as an optional dependency (`zeiban-bin-linux-x64`, `-linux-arm64`, `-darwin-x64`, `-darwin-arm64`, `-windows-x64`). It is used when present.
 - **WebAssembly** (`zeiban.wasm`, 0.8 MB), the fallback: on other platforms, with `--omit=optional`, and in browsers.
@@ -15,7 +15,7 @@ It runs in Node 18+, Bun and Deno, and (WebAssembly only) in browsers.
 npm install zeiban
 ```
 
-The download is about 56 MB, because the model data is included. This gives the 6-digit code. For the 8- and 10-digit codes, add the tariff packs you need (each a few MB):
+The download is about 59 MB, because the model data is included. This gives the 6-digit code. For the 8- and 10-digit codes, add the tariff packs you need (each a few MB):
 
 ```sh
 npm install zeiban-tariff-us    # US HTS
@@ -45,7 +45,7 @@ With `zeiban-vision` installed, pass a photo of the product next to the request,
 const r = z.classify({ name: 'Tote bag', tariff: 'us' }, 5, { image: 'photo.jpg' });
 ```
 
-The photo helps when all you have is a short product name (top-1 at 6 digits on 650 held-out e-commerce products: `0.386` → `0.480`). With a good description the gain is small (`0.511` → `0.526`, within the noise), and a photo also breaks some answers that were right. [Details and limits](https://github.com/ikenokazuki/zeiban/blob/main/README.en.md#adding-a-photo). Without the pack this throws an error with `missingVision` set. Photos need the native executable; WebAssembly does not read them.
+The photo helps when all you have is a short product name (top-1 at 6 digits on 650 held-out e-commerce products: `0.406` → `0.483`). With a good description the gain is smaller (`0.505` → `0.546`), and a photo also breaks some answers that were right. [Details and limits](https://github.com/ikenokazuki/zeiban/blob/main/README.en.md#adding-a-photo). Without the pack this throws an error with `missingVision` set. Photos need the native executable; WebAssembly does not read them.
 
 Where there is no file system (a browser, an edge runtime), pass the three files as `Uint8Array`s instead:
 
@@ -69,7 +69,7 @@ A line that cannot be answered (broken JSON, a wrong `prefix`) gets `{"error": "
 ## What to expect
 
 - **Input, response and questions**: the fields are the same as the native binary. See the [README](https://github.com/ikenokazuki/zeiban/blob/main/README.en.md), which also covers measured accuracy and the limits. The model proposes a code and, when it is unsure, a question with up to five options. The answers are a reference for classification: they are not legal advice and not a decision of a customs authority, and the duty rates are the basic columns of the tariff schedule (additional duties are not included).
-- **Speed and memory**: the native executable is several times faster than WebAssembly and uses less memory. Measured on one x86-64 Linux machine (Node 22, the 64 benchmark inputs, the US pack), the executable took 0.2–0.3 s per item and Node plus the executable peaked at about 170 MB resident, against 1.0–1.1 s and about 225 MB with WebAssembly. WebAssembly runs on one thread; the executable on two.
+- **Speed and memory**: the native executable is several times faster than WebAssembly and uses less memory. Measured on one x86-64 Linux machine (Node 22, the 64 benchmark inputs, the US pack), the executable took a median of 0.16 s per item and Node plus the executable peaked at about 190 MB resident, against 0.87 s and about 220 MB with WebAssembly. WebAssembly runs on one thread; the executable on two.
 - **Answers**: the executable and WebAssembly give almost the same answers; small numeric differences in the computation can change a close ranking. WebAssembly has no imports and gives the same response on every platform.
 
 ## License
