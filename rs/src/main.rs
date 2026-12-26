@@ -18,7 +18,7 @@
 //       → モデルに渡す文は「title: 品名 | material: 素材 | category: 分類 | description: 説明」（学習のときの EC の文と同じ形。素材・分類は品名のすぐ後に置く。
 //         長い説明の後ろだと効きが落ちる）。語彙の点に使う文は、印（title: など）を除いて空白でつないだもの。
 //     {"text": モデルに渡す文, "lex": 語彙の点に使う文（無ければ text）}（文を自分で組み立てる呼び手・照合用）
-//     どちらにも "prefix": "6109" のように、もう分かっている頭の桁（2・4・6・8・10 桁）を足せる（質問に答えたあとの呼び直し。その下の葉だけから選ぶ。状態は持たない）。
+//     どちらにも "prefix": "6109" のように、もう分かっている頭の桁（2・4・6・8・10 桁）を足せる（質問に答えたあとの呼び直し。その下の葉だけから選ぶ。答えは、前の要求によらない）。
 //     属性表（leaf_attr・attrSchema）を持つ一式では、さらに "attrs": {"material": "textile_cotton"}（不明は null、複数候補は配列）、
 //     "questionMode": "guided"（既定。属性→6桁→10桁の3段階、差分ラベル diffLabel つき）| "prefix"（従来の桁質問）、
 //     "attrMode": "wsoft"（既定。alpha=0.35）| "soft" | "hard" を指定できる。
@@ -658,6 +658,7 @@ struct Model {
     #[cfg(not(target_arch = "wasm32"))]
     dir: std::path::PathBuf, // 一式のフォルダ（分けた形の小包 tariff-<国>.json・.bin を探す場所）
     core_sha: String, // 本体の中身の sha256（目録の値）。国の小包と画像パックの coreSha256 と照らす
+    last: Option<(Vec<u32>, Vec<f32>)>, // 直前の 1 件の文（トークンの番号）と、その問いのベクトル。質問に答えた呼び直しや、国を替えた呼び直しで計算し直さない
     #[cfg(not(target_arch = "wasm32"))]
     vision: Option<vision::Vision>, // 画像パック。写真つきの要求が初めて来たときに読む
 }
@@ -952,6 +953,7 @@ impl Model {
             #[cfg(not(target_arch = "wasm32"))]
             dir,
             core_sha: Bundle::core_sha(&b.man).to_string(),
+            last: None,
             #[cfg(not(target_arch = "wasm32"))]
             vision: None,
         };
@@ -1226,10 +1228,11 @@ impl Model {
         let bmx = self.bmx.top(&terms, self.k)?;
         let (mut ja, mut scale, mut lam) = (false, self.scale, self.lam);
         let ids = self.ids(text);
-        let q = match &self.enc {
-            Reader::G6 { eng, .. } => eng.query(&ids)?,
+        let q = match (&self.enc, &self.last) {
+            (Reader::G6 { .. }, Some((i, q))) if *i == ids => q.clone(),
+            (Reader::G6 { eng, .. }, _) => eng.query(&ids)?,
             // 日本語の入力は 2 つ目の層で読む（ある一式だけ）。それ以外は、もとの層
-            Reader::Mb(base) => {
+            (Reader::Mb(base), _) => {
                 ja = self.alt.as_ref().is_some_and(|a| is_ja(lex, a.share));
                 match &self.alt {
                     Some(a) if ja => {
@@ -1240,6 +1243,7 @@ impl Model {
                 }
             }
         };
+        self.last = Some((ids.clone(), q.clone()));
         let lam = lam_of(lam, self.lam_long, terms.len(), is_ja(lex, JA6_SHARE));
         let words = self.words.as_ref().and_then(|w| w.read(text, &self.nfkc));
         let s = self.coarse(&q, &bmx, scale, &lam, words.as_deref());
@@ -2308,6 +2312,7 @@ fn run() -> Result<()> {
         let ti = m.default_tree()?.context("bench には国の小包が要る")?;
         let mut items = Vec::with_capacity(reqs.len());
         for (text, lex) in &reqs {
+            m.last = None; // 同じ文が続いても、計算の時間を測る
             let t = Instant::now();
             let r = m.read(text, lex)?;
             let tr = &m.trees[ti];

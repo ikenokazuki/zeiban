@@ -43,7 +43,7 @@ r = z.classify({'name': 'Tote bag', 'tariff': 'us'}, image='photo.jpg')
 
 The photo helps when all you have is a short product name (top-1 at 6 digits on 650 held-out e-commerce products: `0.406` → `0.483`). With a good description the gain is smaller (`0.505` → `0.546`), and a photo also breaks some answers that were right. [Details and limits](https://github.com/ikenokazuki/zeiban/blob/main/README.en.md#adding-a-photo). Without the pack this raises `MissingVision` (a `ValueError`).
 
-`Zeiban` starts the binary once (about 0.1 s) and keeps it running; each `classify` call sends one request. A request the model rejects (no `name`, a `prefix` of the wrong length) raises `ValueError`, and the next call still works.
+`Zeiban` starts the binary once (about 0.1 s) and keeps it running; each `classify` call sends one request. It remembers the result of reading the last text (and photo), so a follow-up answer or another tariff for the same item takes about 0.02–0.03 s. A request the model rejects (no `name`, a `prefix` of the wrong length) raises `ValueError`, and the next call still works.
 
 From the command line, one JSON object per line in, one per line out:
 

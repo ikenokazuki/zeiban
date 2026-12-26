@@ -26,10 +26,22 @@ assert.throws(() => z.classify({ ...ITEM, tariff: 'xx' }), (e) => e.missingTarif
 const ja = z.classify({ name: 'メンズ 半袖 Tシャツ', material: '綿100%', tariff: 'eu' }); // UTF-8 が、どの OS でもそのまま通るか
 assert.equal(ja.hsCode.code.slice(0, 4), '6109');
 assert.equal(z.classify({ name: 'Womens tote bag', tariff: 'eu' }, 2).codes.length, 2);
+// 直前と同じ文は読み直さない（同じ答えで、速い）。別の文をはさんでも、答えは同じ
+const BAG = { name: 'Insulated lunch bag', description: 'woven polyester outer shell, PEVA film lining, polyethylene foam insulation, zipper closure, front pocket, adjustable shoulder strap', tariff: 'us' };
+function again(x) {
+  const timed = () => { const t = performance.now(); return [x.classify(BAG), performance.now() - t]; };
+  const [[first, ms], ...next] = [timed(), timed(), timed(), timed()];
+  for (const [o] of next) assert.deepEqual(o, first);
+  assert.ok(Math.min(...next.map((n) => n[1])) < ms / 2, `${ms} ${next.map((n) => n[1])}`);
+  x.classify({ ...ITEM, tariff: 'us' });
+  assert.deepEqual(x.classify(BAG), first);
+}
+again(z);
 z.close();
 // WebAssembly でも 6 桁は同じ
 const w = await open(undefined, undefined, { engine: 'wasm' });
 assert.equal(w.classify({ ...ITEM, tariff: 'us' }).sixDigit, '610910');
+again(w);
 // コマンドとして（同じ実行系で包みを動かす。不正な行は {"error"} で返して続ける）
 const cli = spawnSync(process.execPath, [createRequire(import.meta.url).resolve('zeiban')], { input: '{"name": "Womens tote bag", "tariff": "us"}\n{bad\n', encoding: 'utf8' });
 const out = cli.stdout.trim().split('\n').map((l) => JSON.parse(l));

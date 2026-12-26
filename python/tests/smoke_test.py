@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 
 import zeiban
 from zeiban import Zeiban, bundle_dir, find_bin
@@ -23,6 +24,14 @@ with Zeiban() as z:
             pass
     r = z.classify({'name': 'メンズ 半袖 Tシャツ', 'material': '綿100%'})      # UTF-8 が、どの OS でもそのまま通るか
     assert r['hsCode']['code'][:4] == '6109', r['hsCode']
+    bag = {'name': 'Insulated lunch bag', 'description': 'woven polyester outer shell, PEVA film lining, polyethylene foam insulation, zipper closure, front pocket, adjustable shoulder strap'}
+    got, ms = [], []
+    for _ in range(4):                                       # 直前と同じ文は読み直さない（同じ答えで、速い）
+        t = time.perf_counter()
+        got.append(z.classify(bag))
+        ms.append(time.perf_counter() - t)
+    assert got == [got[0]] * 4 and min(ms[1:]) < ms[0] / 2, ms
+    assert z.classify({'name': 'Mens crew neck t-shirt', 'material': '100% cotton, knitted'}) == first and z.classify(bag) == got[0]
 with Zeiban(k=2) as z:
     assert len(z.classify({'name': 'Womens tote bag'})['codes']) == 2
 if len(sys.argv) > 1:                                        # 別に取った一式のフォルダでも、同じ答え

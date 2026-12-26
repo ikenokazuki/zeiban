@@ -37,6 +37,7 @@ console.log(r.hsCode.code, r.sixDigitConfidence, r.units);   // 6109100012 ... [
 - A request for a tariff whose pack is not installed throws an error with `missingTariff` set to its name. Packs are looked up next to the model data, in the installed `zeiban-tariff-*` packages, in the folders listed in `ZEIBAN_TARIFFS`, and in the cache below.
 - Nothing is downloaded unless you ask for it: with `open(undefined, undefined, { download: true })`, `await z.classifyAsync(request)` (or `await z.ensure(['eu'])`) fetches a missing pack from the GitHub release, checks its SHA-256 against the model data, and keeps it in `ZEIBAN_CACHE` (default `~/.cache/zeiban`).
 - `z.engine` tells which way it runs (`'native'` or `'wasm'`). `open(dir, wasm, { engine: 'wasm' })` forces WebAssembly; `engine: 'native'` fails when there is no executable. `ZEIBAN_BIN` points to an executable of your own. `z.close()` stops the executable (it also stops when your program ends).
+- Keep `z` and pass the same text (and photo) again for a follow-up answer or another tariff: the result of reading the last one is remembered, so these calls take about 0.02–0.03 s with the executable.
 - To use another bundle (for example one built for a newer HTS revision), pass its folder: `open('my-bundle')`.
 
 With `zeiban-vision` installed, pass a photo of the product next to the request, as a path or as a `Uint8Array` with a JPEG, PNG or WebP file:
