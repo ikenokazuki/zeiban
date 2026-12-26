@@ -295,7 +295,7 @@ const r = z.classify({ name: 'Tote bag', tariff: 'us' }, 5, { image: 'photo.jpg'
 - With the US pack the photo is used for all ten digits (name only, 10 digits, the 218 items: `0.518` → `0.610`). For other tariffs and without a pack it is used up to 6 digits; its effect on their 8 and 10 digits has not been measured.
 - Japanese product names work too, but the effect has not been measured in Japanese.
 - One photo adds `0.43 s` (median, AVX2, two threads). Peak resident memory is about `132 MB` with 1000 × 1000 photos (`126 MB` with text only). Large photos need more while they are being opened: about `216 MB` in total above 10 megapixels, and up to `385 MB` at the 25-megapixel limit.
-- When you call again to answer a question, pass the same photo again (the last one is remembered and not computed twice).
+- When you call again to answer a question, pass the same photo again (the last one is remembered and not computed twice). The last text is remembered in the same way.
 - One photo per request, up to `20 MB` and `25` megapixels. The name is still required.
 - In the request JSON the field is `imageBase64` (the base64 of the file). Paths and URLs are not accepted there, so a request from outside cannot make zeiban read a local file. `image` in Python and JavaScript is an argument of the call, not a field of the request.
 - A damaged or cut-off photo is an error. JPEG has no checksum, so damage in the middle of a JPEG can go unnoticed and give a different answer.

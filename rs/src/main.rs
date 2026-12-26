@@ -657,6 +657,7 @@ struct Model {
     trees: Vec<Tree>,                  // 国ごとの木。前の 1 つの一式では、その一式の木 1 つ。分けた形では、要求で初めて名前が出たときに読む
     #[cfg(not(target_arch = "wasm32"))]
     dir: std::path::PathBuf, // 一式のフォルダ（分けた形の小包 tariff-<国>.json・.bin を探す場所）
+    last: Option<(String, String, Read)>, // 直前の 1 文（モデルに渡す文・語の一致に使う文・読んだ結果）。質問に答えた呼び直しや、別の国の要求で計算し直さない
     core_sha: String, // 本体の中身の sha256（目録の値）。国の小包と画像パックの coreSha256 と照らす
     #[cfg(not(target_arch = "wasm32"))]
     vision: Option<vision::Vision>, // 画像パック。写真つきの要求が初めて来たときに読む
@@ -831,6 +832,7 @@ fn pick(leaf: &[f32], n: usize, keep: impl Fn(usize) -> bool) -> Vec<(f32, usize
 }
 
 // 文を読んだ結果（国によらない分）
+#[derive(Clone)]
 struct Read {
     ids: Vec<u32>,
     bmx: Vec<(u16, f32)>,
@@ -951,6 +953,7 @@ impl Model {
             trees: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             dir,
+            last: None,
             core_sha: Bundle::core_sha(&b.man).to_string(),
             #[cfg(not(target_arch = "wasm32"))]
             vision: None,
@@ -1212,8 +1215,20 @@ impl Model {
         o["questions"] = json!(qs);
     }
 
-    // 文を読む（国によらない分）: 語彙の点・トークン・問いのベクトル・2・4・6 桁の段の対数確率
+    // 文を読む。直前と同じ文なら、計算し直さない（国・prefix・skip・attrs・写真は、読んだ後の採点にだけ効く）
     fn read(&mut self, text: &str, lex: &str) -> Result<Read> {
+        if let Some((t, l, r)) = &self.last {
+            if t == text && l == lex {
+                return Ok(r.clone());
+            }
+        }
+        let r = self.read_new(text, lex)?;
+        self.last = Some((text.to_string(), lex.to_string(), r.clone()));
+        Ok(r)
+    }
+
+    // 文を読む計算（国によらない分）: 語彙の点・トークン・問いのベクトル・2・4・6 桁の段の対数確率
+    fn read_new(&mut self, text: &str, lex: &str) -> Result<Read> {
         // 語彙の点: 片 → 語（重複は最初の 1 つ）→ BMX の上位の葉
         let mut terms = Vec::new();
         for id in self.tok.encode(&self.nfkc.lex_norm(lex)) {
