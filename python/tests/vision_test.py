@@ -103,4 +103,18 @@ with tempfile.TemporaryDirectory() as tmp, Zeiban(SRC) as z:
     with Zeiban(core) as c:
         fails(ValueError, lambda: c.classify({'name': 'Tote'}, image=bag))
         assert c.classify({'name': 'Tote'}) == six, '壊れた画像パックのあとも、文字だけの要求に答える'
+
+# 同じ文を続けて渡したとき（直前の文と写真を覚えている）と、1 件ずつ新しく起こしたときとで、答えが同じ
+TEXT = {'name': 'Tote', 'material': 'cotton canvas'}
+SEQ = [
+    ({**TEXT, 'tariff': 'us'}, None), ({**TEXT, 'tariff': 'eu'}, None), ({**TEXT, 'tariff': 'us'}, bag), ({**TEXT, 'tariff': 'us'}, None),
+    ({**TEXT, 'tariff': 'us', 'prefix': '4202'}, bag), ({**TEXT, 'tariff': 'us', 'skip': ['420292']}, None), ({**TEXT, 'tariff': 'us', 'attrs': {'material': 'textile_cotton'}}, None),
+    ({**TEXT, 'material': 'leather', 'tariff': 'us'}, None), ({**TEXT, 'tariff': ['us', 'eu']}, None),
+    ({'text': 'Tote', 'lex': 'a', 'tariff': 'us'}, None), ({'text': 'Tote', 'lex': 'leather bag', 'tariff': 'us'}, None),
+]
+with Zeiban(SRC) as z:
+    kept = [z.classify(q, image=i) for q, i in SEQ]
+for (q, i), a in zip(SEQ, kept):
+    with Zeiban(SRC) as z:
+        assert z.classify(q, image=i) == a, f'続けて渡すと答えが変わる: {q}'
 print('vision test ok')
