@@ -10,6 +10,7 @@ This file is a shorter English version of the Japanese [CHANGELOG.md](CHANGELOG.
 
 | Version | Date | Main change | Bundle (`zeiban.bin`) |
 |---|---|---|---|
+| [v0.13.0](#v0130) | 2026-12-27 | The reader was trained further on many more real customs rulings; answers without questions improve (6 digits: US rulings never used before `0.638` → `0.677`, Japanese customs answers `0.778` → `0.790`, official descriptions `0.556` → `0.624`). Passing the same text again no longer reads it again (about `0.2–0.45 s` → `0.02–0.03 s`) | core `71.1 MB` + US `4.2 MB`, EU `3.4 MB` + photo pack `36.2 MB` (optional) |
 | [v0.12.0](#v0120) | 2026-12-26 | Word tables score codes from the words in the text and improve answers without questions (post-training US rulings at 6 digits `0.636` → `0.673`, EU 8 digits `0.324` → `0.500`). The same 6 digits for every tariff. Smaller files | core `63.2 MB` + US `4.2 MB`, EU `3.1 MB` + photo pack `36.1 MB` (optional) |
 | [v0.11.0](#v0110) | 2026-12-23 | The core went from `75.0 MB` to `65.9 MB` with the same answers. EU pack on the 2026-12-21 table | core `65.9 MB` + US `6.3 MB`, EU `5.8 MB` + photo pack `36.1 MB` (optional) |
 | [v0.10.0](#v0100) | 2026-12-23 | Product photos can be used together with the text (optional photo pack `zeiban-vision`). Answers without a photo are the same as v0.9.0 | Core and packs: same files as v0.9.0, plus the photo pack `36.1 MB` (optional) |
@@ -30,11 +31,80 @@ This file is a shorter English version of the Japanese [CHANGELOG.md](CHANGELOG.
 
 ## Using earlier bundles
 
-Earlier bundles (`v0.1.0`–`v0.11.0`) remain in the releases. The `v0.12.0` binary also reads the cores and packs of `v0.8.0`–`v0.11.0` (core and packs of the same version), `v0.7.0` (`81.2 MB`, sha256 `d117e9fdf841a69a3303675e3afcf10a898bd80bf135e5a9e162f062501ee6bb`; just `zeiban.bin` and `zeiban.json`, no packs needed), `v0.6.2` and `v0.6.1` (these two share the same bundle files, `80.2 MB`, sha256 `4998c1c7408b69c29f33c69f8d8eeb106fa2fc915703cb2064dd9e6778d51841`, without the Japanese section, so no Japanese fields are returned), `v0.6.0` and `v0.5.1` (these two share the same bundle files, without the units sections, so `units` is not returned), `v0.5.0` (`80.2 MB`; same `zeiban.bin` as `v0.5.1`, manifest without `calib2`), `v0.4.0` (`80.1 MB`, sha256 `0f9f87623057465ff58b2eea96b1e84efbdbd8b87b2c397eaaa6e8ab12b55fc4`), `v0.3.0` (`55.1 MB`, sha256 `5413a838519cb1cf2d27ea4c9043e37d84aef5dcb85735da28628db9dbd919f1`), and `v0.2.1` (`61.0 MB`, `6–36 ms`, sha256 `ba2f7883e9d37315c2c64137bd3fbe8d420eb0d552aa9e808b6e43b78a9653e0`) bundles (automatically falling back to legacy `"prefix"` questions when `leaf_attr` is absent; `v0.9.0` orders Stage-2 `heading6` options by summed probability mass `sum6`). To use one, replace `v0.12.0` in the download URLs of the README with that version (up to `v0.7.0`, fetch only `zeiban.bin` and `zeiban.json`). A `v0.5.0` binary given a bundle from `v0.5.1` on ignores `calib2` and answers exactly as `v0.5.0` did. Binaries up to `v0.5.1` ignore the input `skip`. Binaries up to `v0.6.0` exit on an invalid line.
+Earlier bundles (`v0.1.0`–`v0.12.0`) remain in the releases. The `v0.13.0` binary also reads the cores and packs of `v0.8.0`–`v0.12.0` (core and packs of the same version), `v0.7.0` (`81.2 MB`, sha256 `d117e9fdf841a69a3303675e3afcf10a898bd80bf135e5a9e162f062501ee6bb`; just `zeiban.bin` and `zeiban.json`, no packs needed), `v0.6.2` and `v0.6.1` (these two share the same bundle files, `80.2 MB`, sha256 `4998c1c7408b69c29f33c69f8d8eeb106fa2fc915703cb2064dd9e6778d51841`, without the Japanese section, so no Japanese fields are returned), `v0.6.0` and `v0.5.1` (these two share the same bundle files, without the units sections, so `units` is not returned), `v0.5.0` (`80.2 MB`; same `zeiban.bin` as `v0.5.1`, manifest without `calib2`), `v0.4.0` (`80.1 MB`, sha256 `0f9f87623057465ff58b2eea96b1e84efbdbd8b87b2c397eaaa6e8ab12b55fc4`), `v0.3.0` (`55.1 MB`, sha256 `5413a838519cb1cf2d27ea4c9043e37d84aef5dcb85735da28628db9dbd919f1`), and `v0.2.1` (`61.0 MB`, `6–36 ms`, sha256 `ba2f7883e9d37315c2c64137bd3fbe8d420eb0d552aa9e808b6e43b78a9653e0`) bundles (automatically falling back to legacy `"prefix"` questions when `leaf_attr` is absent; `v0.9.0` orders Stage-2 `heading6` options by summed probability mass `sum6`). To use one, replace `v0.13.0` in the download URLs of the README with that version (up to `v0.7.0`, fetch only `zeiban.bin` and `zeiban.json`). A `v0.5.0` binary given a bundle from `v0.5.1` on ignores `calib2` and answers exactly as `v0.5.0` did. Binaries up to `v0.5.1` ignore the input `skip`. Binaries up to `v0.6.0` exit on an invalid line.
 
 - The response field `reader` is present (`"ja"`) only when a `v0.2.x` bundle answers with its Japanese second reader. Bundles from `v0.3.0` on never emit it.
 - The Python implementation (`py/zeiban.py`) also loads `v0.3.0` bundles (`8/8` agreement with the native binary) and `v0.2.x` bundles (`Zeiban('bundle', 'zeiban-encoder')`).
-- On Hugging Face, earlier versions are at revisions `v0.11.0`, `v0.10.0`, `v0.9.0`, `v0.8.2`, `v0.8.0`, `v0.7.0`, `v0.6.2`, `v0.6.1`, `v0.6.0`, `v0.5.1`, `v0.5.0`, `v0.4.0`, and `v0.2.1` (`v0.3.0` is on GitHub Releases only).
+- On Hugging Face, earlier versions are at revisions `v0.12.0`, `v0.11.0`, `v0.10.0`, `v0.9.0`, `v0.8.2`, `v0.8.0`, `v0.7.0`, `v0.6.2`, `v0.6.1`, `v0.6.0`, `v0.5.1`, `v0.5.0`, `v0.4.0`, and `v0.2.1` (`v0.3.0` is on GitHub Releases only).
+
+## v0.13.0
+
+2026-12-27. **The reader (the 24-layer model) was trained further on many more real customs rulings, and answers without questions are better. Passing the same text again no longer reads it again.** The word tables, the lexical index, the tariff tables and the names are those of `v0.12.0`. What changed is the reader, the node vectors, the weight of the lexical match, the confidence coefficients, the last matrix of the photo pack, and the binary.
+
+**Compared with the previous version** (top-1 without questions; the same items scored once with both versions, after this one was frozen):
+
+| Text | Items | Digits | `v0.12.0` | `v0.13.0` | Difference (95% interval) |
+|---|---|---|---|---|---|
+| **US rulings never used before** (title + description) | 1,178 | 6 | 0.638 | **0.677** | +0.040 (+0.019 to +0.061) |
+| | 997 | US 10 | 0.457 | 0.476 | +0.019 (−0.005 to +0.043) |
+| Post-training US rulings (name + description) | 1,291 | 6 | 0.673 | 0.677 | +0.004 (−0.019 to +0.026) |
+| | | US 10 | 0.520 | 0.520 | 0.000 (−0.023 to +0.022) |
+| Ruling-like text (ATLAS, all) | 200 | 6 | 0.650 | 0.660 | +0.010 (−0.020 to +0.040) |
+| | | US 10 | 0.520 | 0.515 | −0.005 (−0.035 to +0.030) |
+| E-commerce titles (HSCodeComp) | 422 | 6 | 0.474 | 0.495 | +0.021 (−0.005 to +0.047) |
+| | | US 10 | 0.308 | 0.329 | +0.021 (−0.002 to +0.045) |
+| Everyday goods | 98 | 6 | 0.949 | 0.949 | 0.000 (−0.031 to +0.031) |
+| Japanese customs answers (in Japanese) | 5,363 | 6 | 0.778 | **0.790** | +0.012 (+0.006 to +0.018) |
+| Official descriptions (Australia, New Zealand, US, EU) | 1,398 | 6 | 0.556 | **0.624** | +0.069 (+0.047 to +0.090) |
+| EU rulings (in English, issued after the training data) | 68 | 6 | 0.662 | 0.632 | −0.029 (−0.103 to +0.044) |
+| | | EU 8 | 0.500 | 0.515 | +0.015 (−0.044 to +0.088) |
+| | 47 | EU 10 | 0.511 | 0.511 | 0.000 (−0.085 to +0.085) |
+| **EU rulings never used before** (not in English; out of scope) | 2,767 | 6 | 0.315 | **0.482** | +0.168 (+0.149 to +0.186) |
+| | | EU 8 | 0.229 | **0.366** | +0.137 (+0.120 to +0.154) |
+| | 1,641 | EU 10 | 0.228 | **0.357** | +0.129 (+0.107 to +0.150) |
+
+- **One of the ten lines set before scoring was missed.** It said that the post-training rulings (1,291 items) must not fall by more than 2 points at 6 or at 10 digits, even at the lower end of the 95% interval. At 10 digits the number of right answers stayed at 671 (`0.520` → `0.520`), but the 95% interval of the difference is −2.3 to +2.2 points, so its lower end falls short of the line (6 digits: `0.673` → `0.677`, −1.9 to +2.6 points, within the line). **On these rulings the 10 digits show no gain, and a loss of slightly more than 2 points cannot be ruled out.**
+- **The other nine lines were met**: US rulings never used before (6 digits up; 10 digits down by no more than 2 points) and EU rulings never used before (6 and 8 digits up); all 8,742 items used in earlier versions together (6 digits up: `0.708` → `0.728`, +2.0 points, +1.4 to +2.6), and among them the Japanese customs answers and official descriptions; ruling-like text with e-commerce titles; and the 6-digit confidence. All but the confidence line were read at the lower end of the 95% interval.
+- **First answers on short e-commerce titles and ruling-like text have not measurably changed.** On the 622 items together, 6 digits went from `0.531` to `0.548` (−0.2 to +3.7 points) and 10 digits from `0.377` to `0.390` (−0.6 to +3.2).
+- **First answers on UK and EU rulings written in English did not improve.** On the held-out UK rulings (283), top-1 went `0.767` → `0.763` at 6 digits, `0.675` → `0.671` at 8 digits and `0.662` → `0.655` at 10 digits (a difference of 1 to 2 rulings each); the gold code is in the top five for `0.862` → `0.883`, `0.820` → `0.845` and `0.817` → `0.838`.
+- **Confidence**: `2,823` of the 8,742 items got a 6-digit confidence of 0.9 or more (`2,715` before), and `0.951` of those are right (`0.950`). On the US rulings never used before: `182` of 1,178 (`186` before), `0.962` right (`0.941`). By the section of the correct code (sections with 30 or more such items), the ones that moved by 2 points or more: up: plastics and rubber (`0.787` → `0.822`, 101 items), leather, wood and paper (`0.841` → `0.864`, 44 items); down: vehicles and instruments (`0.977` → `0.909`, 44 items). Plastics and rubber, leather, wood and paper, base metals, and stone, glass and precious metals remain below `0.90`.
+- **Leaving out items whose text also occurs in the training rows gives the same picture**: on the remaining 7,112 of the items used in earlier versions, `0.674` → `0.697` (+2.3 points).
+- **Two of the lines set for the development items were narrowly missed.** They were: the share of items with a 6-digit confidence of 0.9 or more does not fall (`1,507` → `1,502` of 4,365 items; they are right `0.962` → `0.968` of the time), and the EU 10 digits on UK and EU rulings do not fall more than 3 points even at the lower end of the 95% interval (`0.637` → `0.629` on 364 items; −0.8 points, −3.9 to +2.2). Both are within the error: they show neither a loss nor a gain.
+
+### Training the reader further
+
+- **More real rulings.** The full collection of US rulings (202,606 rows), the EU rulings (EBTI, 170,428 rows) and the other sources that only the word tables used in `v0.12.0` now train the reader too ([data and licences](README.en.md#data)).
+- **Training longer was not enough; adding rulings helped.** Training 12,000 steps further on the earlier material gave +0.4 points over `v0.12.0` at 6 digits on the 4,365 development items (−0.4 to +1.1) and was not adopted. This version, trained from there for another 11,018 steps with the rulings added, gave +1.1 (+0.3 to +2.0).
+- **Ten layers are now at 4 bits instead of four** (the other 14 at 2 bits). The core went from `63.2` to `71.1 MB` and the EU pack from `3.1` to `3.4 MB`. The time per item is the same, and peak resident memory grows by about 8 MB (about `141 MB` with one pack, `148 MB` with both). The pip and npm download of the core goes from about `59` to `62 MB`.
+- **The languages served are still English and Japanese.** A few EU descriptions in 21 other languages are in the training data, so other languages are read better than before, but far less accurately than English (3,288 development EU rulings not written in English: 6 digits `0.30` → `0.47`).
+- After answering up to three questions (US, 827 development items), the 6 digits are +2.2 points (+0.5 to +4.0) and the 10 digits +2.1 points (+0.4 to +3.9). The number of questions went from 1.42 to 1.41.
+
+### Passing the same text again
+
+As with photos, the result of reading the last text is kept, so a follow-up answer, another tariff, or the real call after a text was read ahead of time is fast. The answers do not change. Time per call for a product text of about 280 characters with one photo, called in the order a screen would (medians, alternating with `v0.12.0` on the same machine; AVX2, two threads):
+
+| Call | English text | Japanese text |
+|---|---|---|
+| Same text and photo again | `176 → 18 ms` | `429 → 18 ms` |
+| Follow-up answers (three calls) | `173 → 16–18 ms` | `428–441 → 15–18 ms` |
+| Final result (same tariff, US) | `175 → 16 ms` | `433 → 15 ms` |
+| Final result (switched to the EU) | `186 → 30 ms` | `443 → 29 ms` |
+
+- In sequences that mix tariffs, two tariffs at once, follow-up answers, attributes, adding and removing a photo, other texts in between and invalid requests, the answers are the same, character for character, as those of a binary that keeps nothing (same bundle; 392 responses of the binary and 152 of WebAssembly).
+- Only the last text is kept, and only while the same instance keeps running. After a different text, the next call reads the text again (with the same answer).
+
+### Photo pack
+
+Photo vectors are added to the reader's vectors, so the pack was aligned with the new reader. Nothing was retrained: a matrix fitted on the pairs of old and new code vectors was multiplied into the last matrix ([how](docs/architecture.en.md#photo-pack-visionjson-visionbin)). On photos of e-commerce products not used in training, a photo takes the 6 digits from the name alone from `0.651` to `0.771` (218 items with a reliable label; `0.651` → `0.748` in `v0.12.0`). With a name and a description there is no clear gain. **Photo packs up to `v0.12.0` do not work with this core** (the fingerprint does not match, and the request gets an error).
+
+### Tried and not adopted
+
+| What was tried | Result |
+|---|---|
+| Product texts written by an LLM for 900 pairs of easily confused codes, differing only in the deciding fact, used to train the reader further | On such written texts, even those left out of training improved by 7 to 17 points, but real items (6 digits, 4,365 items) fell from `0.750` to `0.741` (−0.9 points, −1.6 to −0.3) |
+| EU rulings in other languages translated into English and added to the training of the word tables (about 100,000 rows) | 6 digits −0.2 points (−0.8 to +0.3) |
+| Similar rulings looked up by the reader's vectors and voting on the code (48,000 rows) | 6 digits −0.3 points (−0.5 to −0.1) |
+| The photo pack used as it was, or aligned on pairs of product texts | With a photo and the name only, the former took the US 10 digits from `0.610` to `0.560`, the latter the 6 digits from `0.748` to `0.711` |
 
 ## v0.12.0
 

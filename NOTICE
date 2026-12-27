@@ -32,9 +32,10 @@ assets, contain the following third-party material.
   distributed under the Apache License, Version 2.0. Changes: in v0.3.0, only
   the first six layers of the text encoder were kept and quantized to 4 bits;
   from v0.4.0, all 24 text layers are kept and quantized to mixed 2/4-bit
-  (layers 0, 1, 2, and 23 at 4 bits; layers 3–22 at 2 bits), the model was
-  fine-tuned for tariff classification, and the vocabulary was reduced to
-  49,106 tokens. The upstream model card states:
+  (layers 0, 1, 2, and 23 at 4 bits; from v0.13.0, layers 0-4, 6, 10, 14, 15,
+  and 23 at 4 bits; the others at 2 bits), the model was fine-tuned for tariff
+  classification, and the vocabulary was reduced (from v0.13.0, to 48,957
+  tokens). The upstream model card states:
   "Deployments must adhere to the Gemma Prohibited Use Policy"
   (https://ai.google.dev/gemma/prohibited_use_policy).
 
@@ -98,8 +99,8 @@ assets, contain the following third-party material.
   prior-only `v0.8.0` weights).
 
 - From v0.12.0, the word tables (the `w.*` sections of zeiban.bin, tariff-us.bin
-  and tariff-eu.bin) are trained on the sources listed above and on the
-  collections below. The texts were processed: goods descriptions (for the
+  and tariff-eu.bin), and from v0.13.0 also the reader, are trained on the
+  sources listed above and on the collections below. The texts were processed: goods descriptions (for the
   rulings, also product names and keywords) and tariff numbers were extracted;
   tariff numbers, quotations of the nomenclature and reasons for the
   classification were removed from the descriptions; of the codes of other
@@ -111,8 +112,10 @@ assets, contain the following third-party material.
     Commission as open data
     (https://data.europa.eu/data/datasets/european-binding-tariff-information).
     (c) European Union, 1995-2026. Reuse authorised under Commission Decision
-    2011/833/EU, provided the source is acknowledged. Only decisions written
-    in English were used; their 8- and 10-digit codes train the EU tariff pack.
+    2011/833/EU, provided the source is acknowledged. The word tables use only
+    decisions written in English; their 8- and 10-digit codes train the EU
+    tariff pack. The reader also uses decisions written in 21 other languages
+    (first six digits only).
   - Rulings of U.S. Customs and Border Protection from the CROSS collection
     (works of the United States Government), obtained as one file from AMCROSS
     (https://amcross.us/) and from orlandowhite/hts-cross-rulings
