@@ -2,10 +2,12 @@
 #   python3 hts/rev_pkg.py versions v0.6.2-hts-2026HTSRev24   → 1 行の JSON（base・hts・tariff・pypi・npm）
 #   python3 hts/rev_pkg.py check 2026HTSRev24                  → 入っている zeiban と zeiban-bundle で、関税表の版と応答の形を確かめる（1 つの一式の版）
 #   python3 hts/rev_pkg.py check-pack us 2026HTSRev25          → 入っている zeiban と zeiban-tariff-<国> で、同じく（コアと小包の版。v0.8.0 から）
+#   python3 hts/rev_pkg.py next v0.13.1                      → 本体の次の版の番号が、npm に出した改訂の小包より新しいか（古ければ止まる）
 #   python3 hts/rev_pkg.py demo
 # 版の番号の決まり（関税表の版 YYYY HTS RevNN を、YYYY と 3 桁の NN をつないだ数 n にする。Basic は 000）:
 #   PyPI の zeiban-bundle: <もとの版>.post<n>   例 0.6.2.post2026024（もとの版より新しく、次の版より古い。pip は自動で新しいほうを入れる）
-#   npm の zeiban:         <もとの版>-hts.<n>   例 0.6.2-hts.2026024（npm の版には「あと付け」が無いので、この形にして latest の札を付ける）
+#   npm の zeiban:         <もとの版の頭 2 つ>.<n>   例 0.6.2026024（npm の版には「あと付け」が無い。`-hts.<n>` の形はもとの版より古い扱いになり、`^0.6.2` と書いた利用者に届かない）
+#   改訂を npm に出したあとの本体の版は、頭 2 つのどちらかを上げる（0.6.3 は 0.6.2026024 より古い。wheels.yml が next で確かめる）
 # コアと小包の版（v0.8.0 から）は、改訂で作り直すのが国の小包だけなので、出すのも zeiban-tariff-<国>（PyPI・npm）だけ。番号の決まりは同じ。
 #   EU の小包の版は、HMRC の北アイルランド版から取った日の XI-YYYYMMDD（n は YYYYMMDD）。例 v0.8.0-hts-XI-20270101 → 0.8.0.post20270101
 import json
@@ -21,7 +23,24 @@ def versions(tag):
         raise ValueError(f'改訂のリリースのタグの形でない: {tag}（例 v0.6.2-hts-2026HTSRev24・v0.8.0-hts-XI-20270101）')
     base, hts, year, rev, xi = m.groups()
     n = xi or f'{year}{int(rev or 0):03d}'
-    return {'base': f'v{base}', 'hts': hts, 'tariff': 'eu' if xi else 'us', 'pypi': f'{base}.post{n}', 'npm': f'{base}-hts.{n}'}
+    return {'base': f'v{base}', 'hts': hts, 'tariff': 'eu' if xi else 'us', 'pypi': f'{base}.post{n}', 'npm': f"{base.rsplit('.', 1)[0]}.{n}"}
+
+
+def stale(tag, published):
+    """公開済みの版の並びのうち、頭 2 つが tag と同じで、tag より新しいもの（改訂の小包）。"""
+    num = lambda v: tuple(map(int, v.split('.')))
+    new = num(tag.removeprefix('v'))
+    return [v for v in published if re.fullmatch(r'\d+\.\d+\.\d+', v) and num(v)[:2] == new[:2] and num(v) > new]
+
+
+def next_ok(tag):
+    from urllib.request import urlopen
+    for t in ('us', 'eu'):
+        with urlopen(f'https://registry.npmjs.org/zeiban-tariff-{t}', timeout=60) as r:
+            bad = stale(tag, json.load(r)['versions'])
+        if bad:
+            raise SystemExit(f'{tag} は、npm に出した改訂の小包 zeiban-tariff-{t} {bad[-1]} より古い。頭 2 つのどちらかを上げる')
+    print('next ok', tag)
 
 
 def check(hts):
@@ -62,9 +81,9 @@ def check_pack(tariff, hts):
 
 
 def demo():
-    assert versions('v0.6.2-hts-2026HTSRev24') == {'base': 'v0.6.2', 'hts': '2026HTSRev24', 'tariff': 'us', 'pypi': '0.6.2.post2026024', 'npm': '0.6.2-hts.2026024'}
-    assert versions('v0.8.0-hts-XI-20270101') == {'base': 'v0.8.0', 'hts': 'XI-20270101', 'tariff': 'eu', 'pypi': '0.8.0.post20270101', 'npm': '0.8.0-hts.20270101'}
-    assert versions('v1.10.0-hts-2027HTSBasic')['pypi'] == '1.10.0.post2027000' and versions('v0.6.2-hts-2026HTSRev3')['npm'] == '0.6.2-hts.2026003'
+    assert versions('v0.6.2-hts-2026HTSRev24') == {'base': 'v0.6.2', 'hts': '2026HTSRev24', 'tariff': 'us', 'pypi': '0.6.2.post2026024', 'npm': '0.6.2026024'}
+    assert versions('v0.8.0-hts-XI-20270101') == {'base': 'v0.8.0', 'hts': 'XI-20270101', 'tariff': 'eu', 'pypi': '0.8.0.post20270101', 'npm': '0.8.20270101'}
+    assert versions('v1.10.0-hts-2027HTSBasic')['pypi'] == '1.10.0.post2027000' and versions('v0.6.2-hts-2026HTSRev3')['npm'] == '0.6.2026003'
     for bad in ('v0.6.2', 'v0.6.2-hts-Rev24', '0.6.2-hts-2026HTSRev24', 'v0.6.2-hts-2026HTSRev24; rm -rf /', 'v0.6.2-hts-2026HTSRev1234', 'v0.8.0-hts-XI-2027011', 'v0.8.0-hts-XI-20270101x', 'v0.8.0-hts-xi-20270101'):
         try:
             versions(bad)
@@ -75,6 +94,7 @@ def demo():
     num = lambda v: tuple(int(x) for x in re.findall(r'\d+', v))
     a, b, c = (versions(t)['pypi'] for t in ('v0.6.2-hts-2026HTSRev9', 'v0.6.2-hts-2026HTSRev24', 'v0.6.2-hts-2027HTSBasic'))
     assert num(a) < num(b) < num(c) and num('0.6.2') < num(a) and num(c)[:3] < num('0.6.3')
+    assert stale('v0.13.1', ['0.12.2026024', '0.13.0', '0.13.2026025', '0.13.0-hts.1']) == ['0.13.2026025'] and not stale('v0.14.0', ['0.13.0', '0.13.2026025']) and not stale('v0.13.1', ['0.13.0'])
     print('demo ok')
 
 
@@ -86,7 +106,9 @@ if __name__ == '__main__':
         check(sys.argv[2])
     elif cmd == 'check-pack':
         check_pack(sys.argv[2], sys.argv[3])
+    elif cmd == 'next':
+        next_ok(sys.argv[2])
     elif cmd == 'demo':
         demo()
     else:
-        raise SystemExit(__doc__ or '使い方: rev_pkg.py versions <タグ> | check <関税表の版> | check-pack <国> <版> | demo')
+        raise SystemExit(__doc__ or '使い方: rev_pkg.py versions <タグ> | check <関税表の版> | check-pack <国> <版> | next <タグ> | demo')

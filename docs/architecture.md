@@ -209,7 +209,7 @@
 | 組み立て直し（ジョブ `rebuild`） | `hts/split.py rebuild`: 小包を前の 1 つの一式に戻し（`join`）、`rev_update.py update --strategy blend` で新しい木へ移して、小包に分け直す。番号の同じ節・葉はベクトルを引き継ぐ | `hts/split.py rebuild`: 学習済みの EU 小包（`q146` 付き）では、存続・改番節の学習済みベクトル（`alpha8`/`alpha10` 込み）・`node.bias`・`doc_leaf` 無効化・`calib2` をそのまま引き継ぎ、増えた節だけ `blend`（親＋公式文）と構造事前バイアスで補う（未学習の `v0.8.0` 小包は従来どおり `--strategy parent --fresh-levels 8,10 --bmx-hs6 b2`） |
 | 確かめ（`hts/rev_verify.py pack`） | コアが元のリリースと同じこと・葉が新しい木と同じこと・実行ファイルと WebAssembly の答えが合うこと・6 桁の答えと確度が元の小包と 1 字も違わないこと（6 桁はコアが決めるため）など。10 桁の 1 位が保たれた割合も記録する | 左と同じ |
 
-- **コアは変えない。** 改訂で作り直すのは、その国の小包（`tariff-<国>.json`・`.bin`）だけ。確かめを通ったものを下書きのリリース（`<元の版>-hts-<表の版>`）に置き、公開するかどうかは人が決める。公開すると、`.github/workflows/wheels.yml` が PyPI に `zeiban-tariff-<国>` の `<元の版>.post<n>` を出し、npm に `<元の版>-hts.<n>` を公開する（Trusted Publishing）。
+- **コアは変えない。** 改訂で作り直すのは、その国の小包（`tariff-<国>.json`・`.bin`）だけ。確かめを通ったものを下書きのリリース（`<元の版>-hts-<表の版>`）に置き、公開するかどうかは人が決める。公開すると、`.github/workflows/wheels.yml` が PyPI に `zeiban-tariff-<国>` の `<元の版>.post<n>` を出し、npm に `<元の版の頭 2 つ>.<n>` を公開する（Trusted Publishing）。
 
 ## v0.7.x までの形との違い
 

@@ -25,8 +25,8 @@ name: wheels
 # 改訂の一式（リリース `<もとの版>-hts-<関税表の版>`。watch.yml が下書きで作る）は、下のジョブ rev・rev-pypi・rev-npm が PyPI と npm に出す。
 #   引き金: 人が下書きのリリースを公開したとき（release: published）。または手で、revision にタグを入れて回す（dry_run なら、組んで確かめるだけ。下書きのままでも回せる）。
 #   小包の改訂（リリースに tariff-<国>.json がある。v0.8.0 から）: zeiban-tariff-<国> を PyPI に `<もとの版>.post<n>`（環境 `pypi-tariff-<国>`）、
-#     npm に `<もとの版>-hts.<n>`（環境 `npm`）で出す。コア・実行ファイルはもとの版のまま。
-#   1 つの一式の改訂（v0.7.x）: zeiban-bundle を `<もとの版>.post<n>` で出す（環境 `pypi-bundle`）。npm: zeiban を `<もとの版>-hts.<n>`（環境 `npm`）で出す。
+#     npm に `<もとの版の頭 2 つ>.<n>`（環境 `npm`）で出す。コア・実行ファイルはもとの版のまま。
+#   1 つの一式の改訂（v0.7.x）: zeiban-bundle を `<もとの版>.post<n>` で出す（環境 `pypi-bundle`）。npm: zeiban を `<もとの版の頭 2 つ>.<n>`（環境 `npm`）で出す。
 #   版の番号の決まりは hts/rev_pkg.py。このファイルの名前は変えない（PyPI・npm の公開元の登録が、ファイルの名前で結び付いている）。
 on:
   push:
@@ -80,6 +80,7 @@ jobs:
           grep -qx "version = \"$V\"" python-bundle/pyproject.toml
           test "$(node -p "require('./js/package.json').version")" = "$V"
           grep -q "The current version is \`$CORE_RELEASE\`" hf/README.md
+          python3 hts/rev_pkg.py next "$CORE_RELEASE"          # npm に出した改訂の小包より古い版は出さない
       - name: Download the release files
         env:
           GH_TOKEN: ${{ github.token }}
@@ -744,7 +745,6 @@ jobs:
           skip-existing: true
 
   # npm は、トークンなしで OIDC 直接公開する（npm の Trusted Publisher。zeiban・zeiban-tariff-<国> の Settings に、このファイルと環境 `npm`、`--allow-publish` を登録しておく）。
-  # 改訂の版は `-hts.` の付く形なので、latest の札を明示して置く。
   rev-npm:
     name: Publish the revision bundle to npm
     needs: rev
