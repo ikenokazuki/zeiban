@@ -4,6 +4,8 @@
 
 A small model that predicts tariff codes from a product text (name, material, categories, description). One core gives the code up to 6 digits (the HS subheading, shared internationally); 8 and 10 digits come from a tariff pack per country. There are two packs: the US Harmonized Tariff Schedule (HTS, 10 digits) and the EU tariff (CN 8 digits, TARIC 10 digits). It runs on CPU only and uses no LLM and no network at inference time.
 
+**[Try it in your browser](https://ikenokazuki.github.io/zeiban/)**: enter a product name and answer a few questions to get the US and EU codes. The model runs inside the browser, and what you type is not sent anywhere.
+
 The current version is `v0.13.0`. This file describes the current version only. What changed in each version, comparisons with earlier versions, and experiments that were not adopted are in [CHANGELOG.en.md](CHANGELOG.en.md). How the core and the packs work is in [docs/architecture.en.md](docs/architecture.en.md).
 
 - **Compact**: a `71.1 MB` core (`zeiban.bin`, `71,147,573` bytes) plus the packs you need (US `4.2 MB`, EU `3.4 MB`); about `148 MB` peak resident memory, `0.12 s` median per item (AVX2; p95 `0.42 s`; see [Speed and size](#speed-and-size)).

@@ -4,6 +4,8 @@
 
 商品の文（品名・素材・説明）から、関税率表の番号を出す小さなモデル。6 桁（HS の号。国際共通）までを 1 つのコアで出し、8・10 桁は国ごとの小包で出す。小包は、米国の関税率表（HTS。10 桁）と EU の関税表（CN 8 桁・TARIC 10 桁）の 2 つ。CPU だけで動き、実行時に LLM もネットワークも使わない。
 
+**[ブラウザで試す](https://ikenokazuki.github.io/zeiban/)**: 商品名を入れ、質問に答えると、米国と EU の番号まで出る。モデルもブラウザの中で動き、入力した文は外に送らない。
+
 いまの版は `v0.13.0`。この文書には、いまの版のことだけを書く。版ごとの変更・前の版との比べ・試して入れなかったものは [CHANGELOG.md](CHANGELOG.md) にまとめてある。コアと小包の仕組みは [docs/architecture.md](docs/architecture.md) にある。
 
 - **小さい**: コア `71.1 MB`（`zeiban.bin` `71,147,573` バイト）に、要る国の小包を足す（米国 `4.2 MB`・EU `3.4 MB`）。常駐メモリは最大 約 `148 MB`、1 件 中央値 `0.12 秒`（AVX2・p95 `0.42 秒`。[速さと大きさ](#速さと大きさ)）。
@@ -908,6 +910,7 @@ GitHub のランナーで、同じ公開の入力 `64` 件を、実行系ごと�
 | `docs/` | 仕組みの説明（[architecture.md](docs/architecture.md)。コアと国の小包・答えができるまで・実行系とパッケージ・改訂の作り直し） |
 | `rs/` | 実行ファイルのソース（Rust）。`main.rs`（読み込み・採点・応答・WebAssembly の口）・`enc_g.rs`（24 層混合 2/4-bit / 6 層 4-bit 読み手の CPU 推論）・`vision.rs`（画像の読み手）・`image_in.rs`（画像ファイルの読み取りと縮小）・`fuse.rs`（文字と写真の合わせ方）・`huff.rs`（画像パックの重みの展開）・`enc.rs`（前の版の一式用の 3 層エンコーダ）・`tok.rs`（語の区切り）・`words.rs`（語の部品の点）・`build-wasm.sh`（WebAssembly の組み立て） |
 | `js/` | `zeiban.mjs`: `zeiban.wasm` を読む小さな包み（JavaScript。依存なし）と、そのコマンド。npm のパッケージ `zeiban` の中身（`package.json`・`README.md`） |
+| `demo/` | [デモページ](https://ikenokazuki.github.io/zeiban/)。`build.sh`（npm の最新版と合わせて組む）・`test.mjs`（質問の流れを本物のモデルで通す）・`ja.json`（8・10 桁の公式の英語に付ける参考の訳。機械翻訳） |
 | `bench/` | 実行系ごとの速さ・メモリ・答えを、同じ公開の入力で比べる台本（`run.py`）と入力（`inputs.jsonl`） |
 | `py/zeiban.py` | Python の参照用の実装（読み手は torch、残りは numpy） |
 | `pyproject.toml`・`python/` | pip のパッケージ `zeiban`（実行ファイルを入れた wheel と、薄い Python の包み `python/zeiban/`） |
@@ -920,7 +923,7 @@ GitHub のランナーで、同じ公開の入力 `64` 件を、実行系ごと�
 | `diffs/` | となり合う版の差分（増えた葉・消えた葉・文が変わった葉・消えた葉の行き先・型） |
 | `bulletins/` | 税関の公報から抜き出した、判例の取り消し・変更の告示 |
 | `hts/` | `tree.py`（JSON から木を作る）・`rev_diff.py`（差分）・`rev_remap.py`（正解の付け替え）・`rev_update.py`（再学習なし版更新）・`rev_verify.py`（組み立て直した一式の確かめ）・`split.py`（コアと国の小包に分ける・改訂の小包）・`words.py`（語の部品をコアと小包に入れる）・`pack_core.py`（コアを配布の形に縮める・戻す）・`eu_tree.py`（EU の表を取って木にする・EU の見張り）・`watch.py`（版の見張り）・`bulletin.py`（公報の見張り）・`ja_labels.py`（日本の関税率表の品名。表は `ja/hs6_ja.json`）・`ja_verify.py`（日本語の欄の確かめ） |
-| `.github/workflows/` | 見張りの定期実行（米国の版は毎日、EU の表・公報・日本の関税率表は毎週）と、改訂の小包の作り直し・パッケージの組み立て |
+| `.github/workflows/` | 見張りの定期実行（米国の版は毎日、EU の表・公報・日本の関税率表は毎週）と、改訂の小包の作り直し・パッケージの組み立て・デモページの公開 |
 
 道具の自己確認:
 

@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<!-- 入力した文を外に送れないように、ブラウザの側でも、よそへの通信を止めておく -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src data:; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>zeiban デモ: 商品名から税番（HTS・EU・HS コード）を調べる</title>
+<meta name="description" content="商品名から、米国の HTS コード・EU の TARIC コード・HS コードを調べるデモ。モデルはブラウザの中で動き、入力した文は外に送りません。 Find HTS, TARIC and HS codes from a product name, entirely in your browser.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%231a56db'/><path d='M9 9h14L9 23h14' fill='none' stroke='%23fff' stroke-width='3.5'/></svg>">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>zeiban <small><span class="ja">税番のデモ</span><span class="en">tariff code demo</span></small></h1>
+  <button type="button" id="lang"><span class="ja" lang="en">English</span><span class="en" lang="ja">日本語</span></button>
+</header>
+<main>
+  <p class="ja">商品名から、米国（HTS）と EU（TARIC）の輸入で使う 10 桁の番号と、世界共通の 6 桁（HS コード）を調べます。入力した文は、このブラウザの外に送りません。</p>
+  <p class="en">Find the 10-digit import codes for the US (HTS) and the EU (TARIC), and the worldwide 6-digit HS code, from a product name. What you type never leaves this browser.</p>
+  <section>
+    <div id="app"></div>
+    <p id="status" role="status"></p>
+    <div id="load" hidden><progress id="bar" aria-labelledby="status"></progress> <span id="size"></span></div>
+    <p id="error" role="alert"></p>
+    <noscript>JavaScript を使える設定にしてください。 Please enable JavaScript.</noscript>
+  </section>
+</main>
+<footer>
+  <div class="ja">
+    <h2>このデモについて</h2>
+    <p><a href="https://github.com/ikenokazuki/zeiban">zeiban</a> は、商品の文から関税率表の番号を出す小さなモデルです。質問なしで出した 6 桁の正解率は、テスト用の品で、日用品 94.9%・短い通販の商品名 49.5%・判例に近い文 61.4% です（<a href="https://github.com/ikenokazuki/zeiban#精度">くわしい結果</a>）。質問に答えると、番号を絞れます。</p>
+    <p>番号は参考です。申告に使う前に、通関業者か税関に確かめてください。税率は基本の税率だけで、追加の関税は入っていません。</p>
+    <p>10 桁の説明は公式の英語です。小さい字の日本語は、その英語を前もって機械翻訳した参考の訳です。</p>
+    <p>自分のプログラムで使うとき:</p>
+  </div>
+  <div class="en">
+    <h2>About this demo</h2>
+    <p><a href="https://github.com/ikenokazuki/zeiban/blob/main/README.en.md">zeiban</a> is a small model that finds tariff codes from product text. On held-out test items, its first 6-digit answer without questions is right for 94.9% of everyday goods, 49.5% of short marketplace titles and 61.4% of ruling-like descriptions (<a href="https://github.com/ikenokazuki/zeiban/blob/main/README.en.md#accuracy">details</a>). Answering the questions narrows the code down.</p>
+    <p>The codes are a reference, not a customs ruling or legal advice. Check with a customs broker or the customs authority before you file. Duty rates are the basic rates only; additional duties are not included.</p>
+    <p>To use it in your own program:</p>
+  </div>
+  <pre><code>pip install "zeiban[us,eu]"
+npm install zeiban zeiban-tariff-us zeiban-tariff-eu</code></pre>
+  <p><a href="https://github.com/ikenokazuki/zeiban">GitHub</a> · <a href="NOTICE.txt"><span class="ja">データの出どころ</span><span class="en">Data sources</span></a> · <a href="LICENSE.txt">Apache-2.0</a></p>
+</footer>
+<script type="module" src="app.mjs"></script>
+</body>
+</html>

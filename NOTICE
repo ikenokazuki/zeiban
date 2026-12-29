@@ -22,6 +22,11 @@ names and, for items named その他のもの, the names of their siblings in th
 form その他のもの（A、B以外）: the names are separated by "、", each name is
 listed once, and the list is cut after 240 characters with "…".
 
+The Japanese text shown under the official English lines (8 and 10 digits) on
+the demo page (demo/ja.json) is a machine translation of those lines, made with
+Anthropic Claude Opus 5.6. It is for reference only and is not an official
+translation. It is not part of the packages or the bundles.
+
 The model bundle (zeiban.bin, with tokenizer.json and bmx-tokenizer.json) and,
 up to v0.2.1, the encoder files (zeiban-encoder), all distributed as release
 assets, contain the following third-party material.
