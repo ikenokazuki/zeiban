@@ -57,8 +57,14 @@ def fetch(kind, raw):
         time.sleep(WAIT)
 
 
+SUP, SUB = str.maketrans('0123456789-', '⁰¹²³⁴⁵⁶⁷⁸⁹⁻'), str.maketrans('0123456789', '₀₁₂₃₄₅₆₇₈₉')
+
+
 def clean(s):
     s = re.sub(r'<br\s*/?>', ' ', s or '', flags=re.I).replace('|', ' ')
+    s = s.replace('!x!', '×').replace('!o!', '°').replace('!1!', ' ')          # 表の書き方の記号。!1! は箇条書きの改行
+    s = re.sub(r'\$([0-9-])', lambda m: m[1].translate(SUP), s)                # $3 = 上付きの 3
+    s = re.sub(r'@([0-9a-z])', lambda m: m[1].translate(SUB), s)               # @2 = 下付きの 2。英字（M@w）は記号だけ落とす
     return ' '.join(re.sub(r'</?[a-zA-Z]+[^>]*>', '', s).split())
 
 
@@ -184,6 +190,7 @@ def demo():
     tr = T.parse_export(recs, 'demo')
     assert sorted(tr.leaf_of) == ['8501101010', '8501101090', '8501109100', '8501109900'], sorted(tr.leaf_of)
     assert tr.path_text(tr.leaf_of['8501109100']) == 'Electric motors > Motors of an output not exceeding 37,5 W > Other > Universal AC/DC motors'
+    assert clean('0,08 cm$3/cm$2/s, 5 !x! 10$-$6, P@2O@5, (M@w), 50!o! Brix, aircraft :!1!Pumps') == '0,08 cm³/cm²/s, 5 × 10⁻⁶, P₂O₅, (Mw), 50° Brix, aircraft : Pumps'
     assert htsno('8517130000', True) == '8517.13.00.00' and htsno('8517690000', False) == '8517.69'
     print('eu_tree demo: OK')
 
