@@ -2,7 +2,7 @@
 # 行の親は「それより前の行のうち、字下げが自分より浅い一番近い行」。字下げは飛ぶことがある（2→4 など）ので、生の字下げを積んで読む。
 # 葉は「下にコードのある行が無い、8 桁か 10 桁の行」。コードの無い題の行（I. CHEMICAL ELEMENTS など）が下に付いても葉のまま。
 # 当てる対象（商品の葉）は第 1〜97 類の葉。8 桁の葉は統計番号 00 を足して 10 桁にする。
-import json, re, time, urllib.request
+import http.client, json, re, time, urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -126,10 +126,16 @@ def parse_export(records, release, title=''):
     return t
 
 
-def _get(url, timeout=120):
+def _get(url, timeout=120, tries=3, wait=30):
     req = urllib.request.Request(url, headers={**UA, 'Accept': 'application/json'})
-    with urllib.request.urlopen(req, timeout=timeout) as res:
-        return res.read().decode('utf-8')
+    for k in range(1, tries + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as res:
+                return res.read().decode('utf-8')
+        except (OSError, http.client.HTTPException) as e:          # 応答の時間切れなど。4xx は取り直しても変わらない
+            if k == tries or getattr(e, 'code', 500) < 500:
+                raise
+            time.sleep(wait * k)
 
 
 def fetch_current(out_dir):
@@ -150,3 +156,22 @@ def fetch_current(out_dir):
 def load_tree(path):
     j = json.loads(Path(path).read_text(encoding='utf-8'))
     return parse_export(j['records'], j['release'], j.get('title', ''))
+
+
+def demo():
+    import io, unittest.mock, urllib.error
+    late, gone = TimeoutError('The read operation timed out'), urllib.error.HTTPError('u', 404, 'x', None, None)
+    with unittest.mock.patch('urllib.request.urlopen', side_effect=[late, late, io.BytesIO(b'ok')]) as m:
+        assert _get('u:', wait=0) == 'ok' and m.call_count == 3
+    for errors, n in (([late] * 3, 3), ([gone], 1)):
+        with unittest.mock.patch('urllib.request.urlopen', side_effect=errors) as m:
+            try:
+                _get('u:', wait=0)
+                raise AssertionError('失敗しなかった')
+            except OSError:
+                assert m.call_count == n
+    print('tree demo: OK')
+
+
+if __name__ == '__main__':
+    demo()

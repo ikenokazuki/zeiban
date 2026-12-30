@@ -45,6 +45,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: 差分と付け替えの道具の試験
         run: |
+          python3 hts/tree.py demo
           python3 hts/rev_diff.py demo
           python3 hts/rev_remap.py demo
       - name: 見張り
