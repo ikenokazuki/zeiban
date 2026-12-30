@@ -363,19 +363,27 @@ class MissingTariff(Exception):
         self.id = tid
 
 
-def huff_rows(lens, ptr, data, width):
-    """行ごとの Huffman の流れ → uint8 [行, width]。lens は 256 個の符号の長さ（12 ビットまで。0 は使わない記号）、行 i の流れは data[ptr[i]:ptr[i + 1]]。
-    符号は正準（長さ・記号の順）で、下のビットから読む。全部の行を同時に 1 記号ずつ進める。"""
-    if len(lens) != 256 or lens.max() > 12 or len(ptr) < 1 or ptr[0] != 0 or ptr[-1] != len(data) or (np.diff(ptr.astype(np.int64)) < 0).any():
-        raise ValueError('語の埋め込みの区画が壊れている')
+def huff_table(lens):
+    """256 個の符号の長さ（12 ビットまで。0 は使わない記号）→ 下の 12 ビットから引く表（記号 << 8 | 長さ。どの符号でもなければ 0）。
+    符号は正準（長さ・記号の順）で、下のビットから読む。"""
+    if len(lens) != 256 or lens.max() > 12:
+        raise ValueError('符号の長さの表が壊れている')
     tab, code, last = np.zeros(1 << 12, np.int64), 0, 0
     for n, i in sorted((int(n), i) for i, n in enumerate(lens) if n):
         code <<= n - last
         last = n
         if code >> n:
-            raise ValueError('語の埋め込みの符号の表が壊れている')
+            raise ValueError('符号の長さの表が壊れている')
         tab[int(format(code, f'0{n}b')[::-1], 2)::1 << n] = i << 8 | n
         code += 1
+    return tab
+
+
+def huff_rows(lens, ptr, data, width):
+    """行ごとの Huffman の流れ → uint8 [行, width]。行 i の流れは data[ptr[i]:ptr[i + 1]]。全部の行を同時に 1 記号ずつ進める。"""
+    if len(ptr) < 1 or ptr[0] != 0 or ptr[-1] != len(data) or (np.diff(ptr.astype(np.int64)) < 0).any():
+        raise ValueError('語の埋め込みの区画が壊れている')
+    tab = huff_table(lens)
     buf = np.concatenate([data, np.zeros(3 + 2 * width, np.uint8)]).astype(np.int64)
     pos, bad = ptr[:-1].astype(np.int64) * 8, np.zeros(len(ptr) - 1, bool)
     out = np.empty((len(pos), width), np.uint8)
@@ -388,6 +396,47 @@ def huff_rows(lens, ptr, data, width):
     if bad.any() or ((pos + 7) // 8 != ptr[1:]).any():
         raise ValueError('語の埋め込みの区画が壊れている')
     return out
+
+
+def huff_many(encs, sizes):
+    """読み手の重みの区画（書き手は hts/huff8.py の encode。長さの表 256 バイト・4 本の流れのバイト数・4 本の流れ）の並びと、もとの大きさの並び → もとのバイトの並びの並び。
+    全部の区画の 4 本ずつの流れを、同時に 1 記号ずつ進める（1 つずつ読むより速い）。"""
+    tabs, parts, start, stop, cnt, at = [], [], [], [], [], 0
+    for enc, n in zip(encs, sizes):
+        size = np.frombuffer(bytes(enc[256:272]), '<u4').astype(np.int64)
+        if len(size) != 4 or 272 + size.sum() != len(enc) or n % 4:
+            raise ValueError('重みの区画が壊れている')
+        tabs.append(huff_table(enc[:256]))
+        parts.append(enc[272:])
+        end = at + np.cumsum(size)
+        start += [at, *end[:3]]
+        stop += [*end]
+        cnt += [n // 4] * 4
+        at = end[-1]
+    tab, pos, stop, cnt = np.stack(tabs), np.array(start, np.int64) * 8, np.array(stop, np.int64), np.array(cnt, np.int64)
+    buf = np.concatenate([*parts, np.zeros(3, np.uint8)])
+    order = np.argsort(-cnt, kind='stable')                     # 長い流れから。終わった流れは、うしろから外れていく
+    pos, tid, left = pos[order], order // 4, np.searchsorted(-cnt[order], -np.arange(cnt.max()), side='left')
+    out, last = [np.empty(n, np.uint8) for n in cnt[order]], at * 8
+    grid = np.empty((len(cnt), 4096), np.uint8)
+    for a in range(0, int(cnt.max()), 4096):
+        m = min(4096, int(cnt.max()) - a)
+        for j in range(m):
+            live = left[a + j]
+            q = pos[:live]
+            i = q >> 3
+            e = tab[tid[:live], (buf[i] | buf[i + 1].astype(np.int64) << 8 | buf[i + 2].astype(np.int64) << 16) >> (q & 7) & 4095]
+            if not e.all() or (q + (e & 255) > last).any():
+                raise ValueError('重みの区画が壊れている')
+            grid[:live, j] = e >> 8
+            q += e & 255
+        for k in range(left[a]):
+            w = min(m, len(out[k]) - a)
+            out[k][a:a + w] = grid[k, :w]
+    if ((pos + 7) // 8 != stop[order]).any():
+        raise ValueError('重みの区画が壊れている')
+    back = np.argsort(order)
+    return [np.concatenate([out[back[4 * t + k]] for k in range(4)]) for t in range(len(tabs))]
 
 
 def read_postings(ptr, post):
@@ -430,9 +479,9 @@ def read_postings(ptr, post):
 
 
 def read_sections(man, raw):
-    """目録と中身 → 区画の名前から並びを読む関数。圧縮した一式（書き手は hts/pack_core.py。コアの目録の "format": 2 か 3）も、もとの区画の名前と並びで読める。
+    """目録と中身 → 区画の名前から並びを読む関数。圧縮した一式（書き手は hts/pack_core.py。コアの目録の "format": 2〜4）も、もとの区画の名前と並びで読める。
     圧縮していない区画は写さない。圧縮した区画は、初めて読むときに展開して覚えておく。関数の names は、もとの区画の名前の並び。"""
-    if man.get('format') not in (None, 2, 3, 'zeiban-tariff'):
+    if man.get('format') not in (None, 2, 3, 4, 'zeiban-tariff'):
         raise ValueError(f"この版の zeiban では読めない一式（format {man['format']}）。zeiban を新しくする")
     ss, cache = man['sections'], {}
 
@@ -461,6 +510,21 @@ def read_sections(man, raw):
             return stored(name)
         if codec == 'zlib':
             cache[name] = stored(name)
+        elif codec == 'huff8':                                                           # 読み手の重みは、全部をまとめて展開する
+            ks = [k for k, x in ss.items() if x.get('codec') == 'huff8']
+            enc, sizes = [], []
+            for k in ks:                                                                    # もとの piece バイトずつ縮めて並べてある
+                z, left = np.frombuffer(raw, np.uint8, ss[k]['size'], ss[k]['offset']), ss[k]['raw']
+                while left > 0:
+                    n = 272 + int(np.frombuffer(z[256:272].tobytes().ljust(16, b'\0'), '<u4').sum(dtype=np.int64))
+                    enc.append(z[:n])
+                    sizes.append(min(left, ss[k]['piece']))
+                    z, left = z[n:], left - sizes[-1]
+                if len(z):
+                    raise ValueError('重みの区画が壊れている')
+            out = np.concatenate(huff_many(enc, sizes))
+            at = np.cumsum([0] + [ss[k]['raw'] for k in ks])
+            cache.update((k, out[i:j].reshape(ss[k]['shape'])) for k, i, j in zip(ks, at, at[1:]))
         elif codec == 'huff8-rows':
             n = ss[name + '.s']['shape'][0]
             cache[name] = huff_rows(stored(name + '.len'), stored(name + '.ptr'), stored(name), ss[name]['raw'] // n)

@@ -3,7 +3,6 @@
 use anyhow::{bail, Result};
 
 const L: usize = 12;
-#[cfg(not(target_arch = "wasm32"))]
 const HEAD: usize = 256 + 16;
 
 // 下の L ビット → (記号 << 8) | 符号の長さ。どの符号でもない並びは 0
@@ -79,8 +78,21 @@ impl Rows {
     }
 }
 
+/// もとの並びを piece バイトずつ encode して並べたもの enc を、out に展開する
+pub fn decode_pieces(mut enc: &[u8], out: &mut [u8], piece: usize) -> Result<()> {
+    for o in out.chunks_mut(piece.max(1)) {
+        let n = enc.get(256..HEAD).map_or(0, |h| h.chunks_exact(4).fold(HEAD, |s, x| s.saturating_add(u32::from_le_bytes(x.try_into().unwrap()) as usize)));
+        let Some((a, b)) = enc.split_at_checked(n) else { bail!("huff8: 流れが途中で切れている") };
+        decode(a, o)?;
+        enc = b;
+    }
+    if !enc.is_empty() {
+        bail!("huff8: 余分な中身がある");
+    }
+    Ok(())
+}
+
 /// enc（encode の出力）を out に展開する。out の長さは、もとの長さと同じにしておく
-#[cfg(not(target_arch = "wasm32"))]
 pub fn decode(enc: &[u8], out: &mut [u8]) -> Result<()> {
     if enc.len() < HEAD || out.len() % 4 != 0 {
         bail!("huff8: 長さが合わない");
@@ -155,6 +167,23 @@ mod tests {
         let mut out = [0u8; 12];
         decode(&e, &mut out).unwrap();
         assert_eq!(out, want);
+    }
+
+    #[test]
+    fn test_pieces() {
+        // 12 バイトずつの 2 つと、短い終わりの 1 つ（4 バイト。1 本に 1 記号ずつ）
+        let (e, want) = sample();
+        let mut t = vec![0u8; 256];
+        t[7] = 1;
+        t.extend([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+        let all = [&e[..], &e, &t].concat();
+        let mut out = [0u8; 28];
+        decode_pieces(&all, &mut out, 12).unwrap();
+        assert_eq!(out, [&want[..], &want, &[7; 4]].concat()[..]);
+        for bad in [&all[..all.len() - 1], &all[..e.len()], &all[..300], &[&all[..], &[0]].concat()] {
+            assert!(decode_pieces(bad, &mut out, 12).is_err());
+        }
+        assert!(decode_pieces(&all, &mut out, 0).is_err());
     }
 
     #[test]

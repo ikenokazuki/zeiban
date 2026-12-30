@@ -4,10 +4,11 @@
     python hts/pack_core.py unpack <縮めた一式のフォルダ> <出力のフォルダ>
     python hts/pack_core.py demo
 
-コア（目録の "format": 3）:
+コア（目録の "format": 4）:
   語の索引（bmx.doc・bmx.tf・bmx.big → bmx.post）: 語ごとに、文書の番号の差を可変長で並べる。bmx.ptr は、件数ではなくバイトの位置になる。
   語の埋め込み（g.emb）: 1 語（1 行）ずつの Huffman の流れ。符号の長さの表は全体で 1 つ（g.emb.len）、行の位置は g.emb.ptr。使う語だけを展開できる。
-コアの残りの区画と小包: 縮むものだけ zlib（rev_update.py の zlib_form）。読み込むときに 1 回だけ展開する。読み手の重みは縮めない。
+  読み手の層の重み（g.l<層>.<行列>）と、層ごとの入力の行列（g.ple）: Huffman（もとの 256 KB ずつ、huff8.py の encode を並べたもの）。読み込むときに全部を展開する。
+コアの残りの区画と小包: 縮むものだけ zlib（rev_update.py の zlib_form）。読み込むときに 1 回だけ展開する。
 目録の sha256・bytes は縮めたあとのファイルのもの。rawSha256・rawBytes は、もとの .bin のもの（小包と画像パックの coreSha256 は、こちらと照らす）。
 書いたあとに読み直し、もとの .bin とバイト単位で同じものに戻ることを確かめる（戻らなければ、何も残さずに止まる）。
 道具（split.py・rev_update.py など）は、もとの形を作る。改訂の小包（split.py の write_pack）は、format 3 のコアに合わせるときだけ縮める。
@@ -15,6 +16,7 @@
 """
 import hashlib
 import json
+import re
 import shutil
 import sys
 import tempfile
@@ -28,6 +30,8 @@ import huff8  # noqa: E402
 from rev_update import read_all, write_sections  # noqa: E402
 
 PACKED_KEYS = ('format', 'rawSha256', 'rawBytes')
+CODED = re.compile(r'g\.(l\d+\.(q|k|v|o|gate|up|down|pg|pp)|ple)')          # huff8 で縮める区画（読み手の 4 ビットの行列）
+PIECE = 1 << 18                                                                    # もとの何バイトずつ縮めるか（短いほど Python の読み手が速い。1 つにつき頭が 272 バイト）
 
 
 def postings(ptr, doc, tf, big) -> tuple[np.ndarray, np.ndarray]:
@@ -84,6 +88,10 @@ def pack(src: Path, out: Path, stem: str = 'zeiban') -> dict:
         if k == 'g.emb':
             S['g.emb.len'], S['g.emb.ptr'], S[k] = rows(a)
             extra[k] = {'codec': 'huff8-rows', 'raw': a.size}
+        elif CODED.fullmatch(k):
+            b = a.tobytes()
+            S[k] = np.frombuffer(b''.join(huff8.encode(b[i:i + PIECE]) for i in range(0, len(b), PIECE)), np.uint8)
+            extra[k] = {'codec': 'huff8', 'raw': len(b), 'piece': PIECE, 'shape': list(a.shape)}
         elif k == 'bmx.ptr':
             S[k], S['bmx.post'] = postings(a, sec['bmx.doc'], sec['bmx.tf'], sec['bmx.big'])
         elif k not in ('bmx.doc', 'bmx.tf', 'bmx.big'):
@@ -95,7 +103,7 @@ def pack(src: Path, out: Path, stem: str = 'zeiban') -> dict:
         ss, size, sha = write_sections(part, S, squeeze=True)
         for k, x in extra.items():
             ss[k].update(x)
-        new = {**man, **({'format': 3} if stem == 'zeiban' else {}), 'bytes': size, 'sha256': sha, 'rawBytes': len(raw), 'rawSha256': man['sha256'], 'sections': ss}
+        new = {**man, **({'format': 4} if stem == 'zeiban' else {}), 'bytes': size, 'sha256': sha, 'rawBytes': len(raw), 'rawSha256': man['sha256'], 'sections': ss}
         with tempfile.TemporaryDirectory(dir=out) as td:
             write_raw(new, part.read_bytes(), Path(td) / 'back')
         part.replace(out / man['file'])
@@ -129,6 +137,8 @@ def unpack(src: Path, out: Path, stem: str = 'zeiban') -> dict:
 
 
 def demo() -> None:
+    global PIECE
+    PIECE = 3000                # 小さい例でも、重みの区画が 2 つ以上に分かれるように
     import zeiban
     rng = np.random.default_rng(0)
     n_docs = 20000
@@ -141,6 +151,7 @@ def demo() -> None:
         'g.emb': np.clip(rng.normal(128, 30, (300, 256)), 0, 255).astype(np.uint8), 'g.emb.s': rng.random(300, np.float32),
         'label': np.frombuffer('馬\nHorses > Other\n'.encode() * 50, np.uint8), 'label_ja': np.frombuffer('生きている動物\n'.encode() * 50, np.uint8),
         'bmx.ptr': ptr, 'bmx.doc': doc, 'bmx.tf': np.where(cnt > 255, 0, cnt).astype(np.uint8), 'bmx.big': np.stack([pos, cnt[pos]], 1).astype(np.uint32),
+        'g.l0.q': np.clip(rng.normal(128, 9, (32, 256)), 0, 255).astype(np.uint8), 'g.l0.q.s': rng.random(32, np.float32), 'g.l1.down': np.clip(rng.normal(99, 5, (64, 2, 32)), 0, 255).astype(np.uint8),
         'bmx.len': np.arange(n_docs, dtype=np.uint32), 'tok.score': np.linspace(-20, 0, 4000).astype(np.float32).astype(np.float64), 'g.q_proj': np.zeros((200, 100), np.uint8),
     }
     T = {'node4': np.zeros((500, 128), np.uint8), 'node4.n': rng.random(500, np.float32), 'leaf_path': np.arange(10000, dtype=np.uint16).reshape(2000, 5), 'units': np.zeros(0, np.uint8)}
@@ -159,7 +170,7 @@ def demo() -> None:
         assert ms['zeiban']['tok.score']['shuffle'] == 8 and ms['tariff-xx']['leaf_path']['codec'] == 'zlib' and not [k for k in ('g.q_proj', 'units') if 'codec' in {**ms['zeiban'], **ms['tariff-xx']}[k]]
         man, raw = json.loads((b / 'zeiban.json').read_text(encoding='utf-8')), (b / 'zeiban.bin').read_bytes()
         broken = 0
-        for k in ('g.emb', 'g.emb.len', 'g.emb.ptr', 'bmx.ptr', 'bmx.post', 'label', 'tok.score'):       # 壊れた区画は、ValueError か zlib.error で止まるか、違う値になる（ほかの落ち方をしない）
+        for k in ('g.l0.q', 'g.l1.down', 'g.emb', 'g.emb.len', 'g.emb.ptr', 'bmx.ptr', 'bmx.post', 'label', 'tok.score'):       # 壊れた区画は、ValueError か zlib.error で止まるか、違う値になる（ほかの落ち方をしない）
             for _ in range(20):
                 x, s = bytearray(raw), man['sections'][k]
                 x[s['offset'] + int(rng.integers(s['size']))] ^= 1 << int(rng.integers(8))

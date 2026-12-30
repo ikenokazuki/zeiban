@@ -80,7 +80,7 @@ const NONE: u16 = 0xFFFF; // tok.term: 語彙の点に使わない片
 pub struct Bundle {
     map: Box<dyn std::ops::Deref<Target = [u8]> + Send + Sync>, // 一式の中身（ファイルのマップか、WebAssembly の呼び手が置いた場所）
     pub man: Value,
-    inflated: HashMap<String, Buf>, // zlib で縮めてある区画を、読み込むときに展開したもの
+    inflated: HashMap<String, Buf>, // 縮めてある区画を、読み込むときに展開したもの
 }
 
 // 8 バイトの境界に置いたバイト列（1 は長さ）。区画を、数の型つきで読めるようにする
@@ -109,27 +109,17 @@ impl Bundle {
         let man: Value = serde_json::from_str(&std::fs::read_to_string(dir.join(format!("{stem}.json")))?)?;
         let file = std::fs::File::open(dir.join(man["file"].as_str().context("目録の file")?))?;
         // SAFETY: 読むだけのマップ。動いている間にファイルを書き換えないこと
-        Self::from_parts(man, unsafe { memmap2::Mmap::map(&file)? })
+        let map = || unsafe { memmap2::Mmap::map(&file) };
+        // 縮めた区画は別のマップから展開し、すぐに外す（縮めた中身のページを、常駐メモリに残さない）
+        let inflated = inflate_all(&man, &map()?)?;
+        Ok(Box::new(Self { map: Box::new(map()?), man, inflated }))
     }
 
-    // 目録と、一式の中身（64 バイトの境界にそろえて置いたもの）から作る。WebAssembly では、こちらだけを使う。
+    // 目録と、一式の中身（64 バイトの境界にそろえて置いたもの）から作る（WebAssembly と試験）。
     // 使うときは終わりまで解放しない（Box::leak。区画の参照を 'static で持てる）
+    #[cfg(any(target_arch = "wasm32", test))]
     fn from_parts(man: Value, map: impl std::ops::Deref<Target = [u8]> + Send + Sync + 'static) -> Result<Box<Self>> {
-        if man["bytes"].as_u64() != Some(map.len() as u64) {
-            bail!("一式の大きさが目録と合わない");
-        }
-        // 区画ごとに展開する（スレッドが使えるときは並べて行う）
-        let secs: Vec<_> = man["sections"].as_object().context("目録の sections")?.iter().collect();
-        let open = |&(k, s): &(&String, &Value)| match s["codec"].as_str() {
-            // huff8-rows は、使う行だけを enc_g.rs が展開する
-            None | Some("huff8-rows") => match s["offset"].as_u64().zip(s["size"].as_u64()).and_then(|(a, n)| a.checked_add(n)) {
-                Some(e) if e <= map.len() as u64 => Ok(None),
-                _ => bail!("{k} 区画の位置が、一式の外にある"),
-            },
-            Some("zlib") => Ok(Some((k.clone(), inflate(s, &map).with_context(|| format!("{k} 区画が壊れている"))?))),
-            Some(c) => bail!("{k} 区画の圧縮の形 {c} を、この版の zeiban では読めない"),
-        };
-        let inflated = secs.par_iter().filter_map(|x| open(x).transpose()).collect::<Result<_>>()?;
+        let inflated = inflate_all(&man, &map)?;
         Ok(Box::new(Self { map: Box::new(map), man, inflated }))
     }
 
@@ -167,7 +157,26 @@ impl Bundle {
     }
 }
 
-// zlib で縮めた区画の中身（書き手は hts/rev_update.py の zlib_form）。目録の raw = もとの大きさ。shuffle（1 つの数のバイト数）があれば、
+// 縮めてある区画の全部を展開する
+fn inflate_all(man: &Value, map: &[u8]) -> Result<HashMap<String, Buf>> {
+    if man["bytes"].as_u64() != Some(map.len() as u64) {
+        bail!("一式の大きさが目録と合わない");
+    }
+    // 区画ごとに展開する（スレッドが使えるときは並べて行う）
+    let secs: Vec<_> = man["sections"].as_object().context("目録の sections")?.iter().collect();
+    let open = |&(k, s): &(&String, &Value)| match s["codec"].as_str() {
+        // huff8-rows は、使う行だけを enc_g.rs が展開する
+        None | Some("huff8-rows") => match s["offset"].as_u64().zip(s["size"].as_u64()).and_then(|(a, n)| a.checked_add(n)) {
+            Some(e) if e <= map.len() as u64 => Ok(None),
+            _ => bail!("{k} 区画の位置が、一式の外にある"),
+        },
+        Some("zlib" | "huff8") => Ok(Some((k.clone(), inflate(s, map).with_context(|| format!("{k} 区画が壊れている"))?))),
+        Some(c) => bail!("{k} 区画の圧縮の形 {c} を、この版の zeiban では読めない"),
+    };
+    secs.par_iter().filter_map(|x| open(x).transpose()).collect()
+}
+
+// 縮めた区画の中身。codec が huff8 なら huff.rs の形（書き手は hts/pack_core.py。読み手の重みを、もとの piece バイトずつ縮めて並べたもの）、ほかは zlib（書き手は hts/rev_update.py の zlib_form）。目録の raw = もとの大きさ。shuffle（1 つの数のバイト数）があれば、
 // 同じ位のバイトを集めて並べてあるので、数ごとに戻す
 fn inflate(s: &Value, map: &[u8]) -> Result<Buf> {
     let num = |k: &str| s[k].as_u64().map(|x| x as usize).with_context(|| format!("目録の {k}"));
@@ -179,6 +188,10 @@ fn inflate(s: &Value, map: &[u8]) -> Result<Buf> {
     let mut buf = Buf(vec![0u64; raw.div_ceil(8)], raw);
     // SAFETY: u64 の並びを、同じ場所のバイトの並びとして使う（境界は常にそろい、どのビットの並びも有効）
     let out: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(buf.0.as_mut_ptr().cast(), raw) };
+    if s["codec"] == "huff8" {
+        huff::decode_pieces(z, out, num("piece")?)?;
+        return Ok(buf);
+    }
     let fill = |to: &mut [u8]| matches!(miniz_oxide::inflate::decompress_slice_iter_to_slice(to, std::iter::once(z), true, false), Ok(k) if k == raw);
     let ok = match s["shuffle"].as_u64().unwrap_or(1) as usize {
         1 => fill(out),
@@ -870,8 +883,8 @@ impl Model {
     }
 
     fn from_bundle(b: &'static Bundle, #[cfg(not(target_arch = "wasm32"))] dir: std::path::PathBuf) -> Result<Self> {
-        // 目録の format: 無ければもとの形。2 と 3 は縮めた形（hts/pack_core.py。3 は、読み手の重みのほかの縮む区画も zlib）
-        if !matches!(&b.man["format"], Value::Null) && !matches!(b.man["format"].as_u64(), Some(2 | 3)) {
+        // 目録の format: 無ければもとの形。2〜4 は縮めた形（hts/pack_core.py。3 は、読み手の重みのほかの縮む区画も zlib、4 は、読み手の重みも huff8）
+        if !matches!(&b.man["format"], Value::Null) && !matches!(b.man["format"].as_u64(), Some(2..=4)) {
             bail!("この版の zeiban では読めない一式（format {}）。zeiban を新しくする", b.man["format"]);
         }
         let num = |k: &str| b.man[k].as_u64().map(|x| x as usize).with_context(|| format!("目録の {k}"));
@@ -2395,6 +2408,14 @@ mod tests {
         assert!(inflate(&s, map).is_err());
         m2["sections"]["x"]["codec"] = json!("lz4");
         assert!(Bundle::from_parts(m2, map).is_err());
+        // 読み手の重みの区画（huff8。中身は huff.rs の試験の例）
+        let mut e = vec![0u8; 256];
+        (e[0], e[5], e[9], e[200]) = (3, 1, 2, 3);
+        e.extend([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 25, 28, 2]);
+        let map: &'static [u8] = e.leak();
+        let man = |raw: usize| json!({ "bytes": map.len(), "sections": { "g": { "offset": 0, "size": map.len(), "raw": raw, "piece": 1024, "codec": "huff8", "dtype": "uint8" } } });
+        assert_eq!(Bundle::from_parts(man(12), map).unwrap().get::<u8>("g").unwrap(), [5, 5, 5, 9, 5, 0, 5, 5, 200, 5, 9, 5]);
+        assert!(Bundle::from_parts(man(256), map).is_err());
     }
 
     // 縮めたコアの全部の語・行・品名が、もとのコアと同じ: ZEIBAN_RAW=<もと> ZEIBAN_PACKED=<縮めた形> cargo test --release packed_core -- --ignored

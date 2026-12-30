@@ -89,10 +89,10 @@ def fine_sections(sec: dict, nn: list[int]) -> tuple[dict, dict]:
 
 def write_pack(out: Path, tariff: str, man: dict, pack: dict, core: dict) -> int:
     """国の小包を書く。core はコアの目録: 木の指紋（coreTreeId）と、重みの指紋（coreSha256。縮めたコアでは、縮める前のもの）を小包に残す。実行系は、違うコアと組もうとすると止まる。
-    縮めるのは、小包も縮めて配る版（コアの format 3）に合わせるときだけ（前の版の実行ファイルは、縮めた小包を読めない）。"""
+    縮めるのは、小包も縮めて配る版（コアの format 3 か 4）に合わせるときだけ（前の版の実行ファイルは、縮めた小包を読めない）。"""
     f, raw = out / f'tariff-{tariff}.bin', {}
     ps, pb, ph = write_sections(f, pack)
-    if core.get('format') == 3:
+    if core.get('format') in (3, 4):
         raw = {'rawBytes': pb, 'rawSha256': ph}          # 縮める前の値（pack_core.py unpack が使う）
         ps, pb, ph = write_sections(f, pack, squeeze=True)
     pman = {'format': 'zeiban-tariff', 'tariff': tariff, 'file': f.name, 'bytes': pb, 'sha256': ph, **raw, 'coreTreeId': core['treeId'], 'coreSha256': core.get('rawSha256', core['sha256']), 'n_fine': man['n_nodes'][3:]}
