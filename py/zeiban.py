@@ -106,6 +106,13 @@ def unpack4_k64(b):
     return np.concatenate((lo, hi), axis=2).reshape(out, blk * 64)
 
 
+def plain(text):
+    """読み手に渡す前の直し（rs/src/tok.rs の widen・calm と同じ）。半角カナの続きは全角に。全部大文字の文は小文字に（大文字・小文字の別がある字が 4 つ以上で、その 8 割以上が大文字の文だけ。別の無い字〔日本語など〕があれば、そのまま）。"""
+    text = re.sub('[\uff61-\uff9f]+', lambda m: unicodedata.normalize('NFKC', m[0]), text)
+    a = [c for p in text.split(' | ') for c in re.sub('^(title|material|category|description): ', '', p) if c.isalpha()]
+    return text.lower() if len(a) >= 4 and sum(map(str.isupper, a)) * 5 >= len(a) * 4 and all(c.isupper() or c.islower() for c in a) else text
+
+
 def g6_state(sec, enc_meta):
     """6 層 / 24 層混合 2/4-bit の読み手（enc.kind が g6 または g24m）: トークンの番号 → 状態 [768] を返す。"""
     import torch
@@ -877,7 +884,7 @@ class Zeiban:
         """文を読む（国によらない分）→ 問いのベクトル・BMX の上位・読んだ層・2・4・6 桁の段の対数確率。日本語の入力（is_ja）は、2 つ目の層のある一式では、その層で読む。"""
         r = self.ja if self.ja is not None and is_ja(lex, self.ja_share) else self.base
         if self.g6:                                                                   # 文の頭に決まった文を付け、前後に印を付けて、q_len までに切る。もとの番号 → 語の表の行
-            raw = np.asarray(self.gtk.encode(self.g6['text_prefix'] + text).ids, np.int64)
+            raw = np.asarray(self.gtk.encode(self.g6['text_prefix'] + plain(text)).ids, np.int64)
             ids = np.searchsorted(self.gid, raw)
             assert (self.gid[ids] == raw).all()
         else:
@@ -1465,6 +1472,9 @@ def demo():
             continue
         raise SystemExit(f'おかしい目録を見逃した: {bad}')
     demo_words()
+    # 読み手に渡す前の直し（Rust の widen・calm と同じ決まり）
+    for a, b in (('title: STEEL BOLT M8 | material: 100% STEEL', 'title: steel bolt m8 | material: 100% steel'), ('title: ｽﾃﾝﾚｽ製 ﾎﾞﾙﾄ（ＰＣ用）', 'title: ステンレス製 ボルト（ＰＣ用）'), *((t, t) for t in ('title: USB cable', 'title: PLASTIC CASE ケース', 'title: TV', ''))):
+        assert plain(a) == b, a
     # 6 桁候補の合計確率降順（sum6）と複数国 max_p6 統合・1 位保護
     s_codes = ['300001', '300002', '300002', '300003', '300003', '300004', '300005', '300006', '300007']
     s_reps, s_more = rank_single_h6(list(range(len(s_codes))), [0.06, 0.15, 0.15, 0.14, 0.14, 0.10, 0.09, 0.09, 0.08], lambda i: s_codes[i], 5)

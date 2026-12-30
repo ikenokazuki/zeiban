@@ -378,3 +378,56 @@ impl Nfkc {
         out
     }
 }
+
+// 半角カナの続き（句読点・かぎかっこ・長音も）を全角に直す。読み手は半角カナを学んでおらず、そのまま読むと 6 桁の正解率が約 7 ポイント下がる。
+// ほかの字（全角の英数やかっこ）は変えない: 全部の字を NFKC でそろえると、ふつうの日本語の文の答えが少し悪くなる
+pub fn widen<'a>(text: &'a str, nfkc: &Nfkc) -> std::borrow::Cow<'a, str> {
+    let half = |c: char| ('\u{ff61}'..='\u{ff9f}').contains(&c);
+    if !text.contains(half) {
+        return text.into();
+    }
+    let (mut out, mut rest) = (String::with_capacity(text.len()), text);
+    while let Some(i) = rest.find(half) {
+        let j = rest[i..].find(|c| !half(c)).map_or(rest.len(), |n| i + n);
+        out.push_str(&rest[..i]);
+        out.push_str(&nfkc.nfkc(&rest[i..j]));
+        rest = &rest[j..];
+    }
+    (out + rest).into()
+}
+
+// 全部大文字の文（送り状や申告の品名に多い）は、小文字にしてから読み手に渡す。読み手は大文字だけの文をほとんど学んでおらず、そのまま読むと 6 桁の正解率が、英語で約 5 ポイント、ほかのヨーロッパの言葉で約 13 ポイント下がる。
+// 当てはまるのは、大文字・小文字の別がある字が 4 つ以上で、その 8 割以上が大文字の文だけ。別の無い字（日本語など）が 1 つでもあれば、そのまま返す。main.rs の build が付ける印（title: など）は数えない
+pub fn calm(text: &str) -> std::borrow::Cow<'_, str> {
+    let (mut all, mut up) = (0usize, 0usize);
+    for part in text.split(" | ") {
+        let part = ["title: ", "material: ", "category: ", "description: "].iter().find_map(|k| part.strip_prefix(k)).unwrap_or(part);
+        for c in part.chars().filter(|c| c.is_alphabetic()) {
+            if !c.is_uppercase() && !c.is_lowercase() {
+                return text.into();
+            }
+            all += 1;
+            up += c.is_uppercase() as usize;
+        }
+    }
+    if all >= 4 && up * 5 >= all * 4 {
+        text.to_lowercase().into()
+    } else {
+        text.into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::calm;
+
+    #[test]
+    fn calm_lowers_only_all_caps_text() {
+        assert_eq!(calm("title: STAINLESS STEEL BOLT M8 X 30MM"), "title: stainless steel bolt m8 x 30mm");
+        assert_eq!(calm("title: MEN'S SHIRT | material: 100% COTTON | description: KNITTED"), "title: men's shirt | material: 100% cotton | description: knitted");
+        assert_eq!(calm("RUBBER HOSE"), "rubber hose");
+        for t in ["title: Stainless steel bolt M8", "title: USB cable", "title: LEDランプ", "title: PLASTIC CASE ケース", "title: TV", "title: 8471.30", ""] {
+            assert_eq!(calm(t), t);
+        }
+    }
+}

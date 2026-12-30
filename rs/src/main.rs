@@ -1076,7 +1076,7 @@ impl Model {
     fn ids(&self, text: &str) -> Vec<u32> {
         match &self.enc {
             // 先頭 6 層の読み手: 決まった文 ＋ 文 を BPE で区切る
-            Reader::G6 { bpe, pre, .. } => bpe.encode(&format!("{pre}{text}"), self.q_len),
+            Reader::G6 { bpe, pre, .. } => bpe.encode(&format!("{pre}{}", tok::calm(&tok::widen(text, &self.nfkc))), self.q_len),
             Reader::Mb(_) => {
                 let mut ids = vec![self.tok.bos];
                 ids.extend(self.tok.encode(text).into_iter().take(self.q_len - 2));
