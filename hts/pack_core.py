@@ -8,7 +8,7 @@
   語の索引（bmx.doc・bmx.tf・bmx.big → bmx.post）: 語ごとに、文書の番号の差を可変長で並べる。bmx.ptr は、件数ではなくバイトの位置になる。
   語の埋め込み（g.emb）: 1 語（1 行）ずつの Huffman の流れ。符号の長さの表は全体で 1 つ（g.emb.len）、行の位置は g.emb.ptr。使う語だけを展開できる。
   読み手の層の重み（g.l<層>.<行列>）と、層ごとの入力の行列（g.ple）: Huffman（もとの 256 KB ずつ、huff8.py の encode を並べたもの）。読み込むときに全部を展開する。
-コアの残りの区画と小包: 縮むものだけ zlib（rev_update.py の zlib_form）。読み込むときに 1 回だけ展開する。
+コアの残りの区画と小包: 縮むものだけ zlib（rev_update.py の zlib_form）。読み込むときに 1 回だけ展開する。読み手の行ごとの目盛り（*.s）と正規化の重み（g.l<層>.n_*）も、ここに入る。
 目録の sha256・bytes は縮めたあとのファイルのもの。rawSha256・rawBytes は、もとの .bin のもの（小包と画像パックの coreSha256 は、こちらと照らす）。
 書いたあとに読み直し、もとの .bin とバイト単位で同じものに戻ることを確かめる（戻らなければ、何も残さずに止まる）。
 道具（split.py・rev_update.py など）は、もとの形を作る。改訂の小包（split.py の write_pack）は、format 3 のコアに合わせるときだけ縮める。
@@ -152,6 +152,7 @@ def demo() -> None:
         'label': np.frombuffer('馬\nHorses > Other\n'.encode() * 50, np.uint8), 'label_ja': np.frombuffer('生きている動物\n'.encode() * 50, np.uint8),
         'bmx.ptr': ptr, 'bmx.doc': doc, 'bmx.tf': np.where(cnt > 255, 0, cnt).astype(np.uint8), 'bmx.big': np.stack([pos, cnt[pos]], 1).astype(np.uint32),
         'g.l0.q': np.clip(rng.normal(128, 9, (32, 256)), 0, 255).astype(np.uint8), 'g.l0.q.s': rng.random(32, np.float32), 'g.l1.down': np.clip(rng.normal(99, 5, (64, 2, 32)), 0, 255).astype(np.uint8),
+        'g.l1.down.s': (np.round(rng.random(512) * 128 + 128) / 9999).astype(np.float32), 'g.l1.n_in': (np.round(rng.random(512) * 127 + 128) / 128).astype(np.float32),
         'bmx.len': np.arange(n_docs, dtype=np.uint32), 'tok.score': np.linspace(-20, 0, 4000).astype(np.float32).astype(np.float64), 'g.q_proj': np.zeros((200, 100), np.uint8),
     }
     T = {'node4': np.zeros((500, 128), np.uint8), 'node4.n': rng.random(500, np.float32), 'leaf_path': np.arange(10000, dtype=np.uint16).reshape(2000, 5), 'units': np.zeros(0, np.uint8)}
@@ -167,7 +168,7 @@ def demo() -> None:
         both(unpack, b, c)
         assert all(p.read_bytes() == (c / p.name).read_bytes() for p in a.iterdir())
         ms = {f: json.loads((b / f'{f}.json').read_text(encoding='utf-8'))['sections'] for f in ('zeiban', 'tariff-xx')}
-        assert ms['zeiban']['tok.score']['shuffle'] == 8 and ms['tariff-xx']['leaf_path']['codec'] == 'zlib' and not [k for k in ('g.q_proj', 'units') if 'codec' in {**ms['zeiban'], **ms['tariff-xx']}[k]]
+        assert ms['zeiban']['tok.score']['shuffle'] == 8 and ms['zeiban']['g.l1.n_in']['size'] < 700 and ms['tariff-xx']['leaf_path']['codec'] == 'zlib' and not [k for k in ('g.q_proj', 'units') if 'codec' in {**ms['zeiban'], **ms['tariff-xx']}[k]]
         man, raw = json.loads((b / 'zeiban.json').read_text(encoding='utf-8')), (b / 'zeiban.bin').read_bytes()
         broken = 0
         for k in ('g.l0.q', 'g.l1.down', 'g.emb', 'g.emb.len', 'g.emb.ptr', 'bmx.ptr', 'bmx.post', 'label', 'tok.score'):       # 壊れた区画は、ValueError か zlib.error で止まるか、違う値になる（ほかの落ち方をしない）

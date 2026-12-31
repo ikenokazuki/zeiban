@@ -721,18 +721,22 @@ def read_all(man: dict, raw: bytes) -> dict:
     return {k: sec(k) for k in sec.names}
 
 
+SCALES = re.compile(r'g\.(.+\.s|l\d+\.n_\w+)')          # 行ごとの目盛りと、正規化の重み（合わせて 1.4 MB。仮数を 7 ビットに丸めてあれば 0.3 MB になる）
+
+
 def zlib_form(name: str, a: np.ndarray) -> tuple[bytes, dict] | None:
     """区画 → zlib で縮めた (中身, 目録の欄)。読み込むときに 1 回だけ全部を展開する。1 割か 4 KB より縮まないものは None。
-    読み手の重み（g.*。語の区切りの表は除く）も None: 使う分だけをメモリにマップして読むので、展開すると常駐メモリが増える。
+    読み手の重み（g.*。語の区切りの表と、行ごとの目盛り・正規化の重みは除く）も None: 使う分だけをメモリにマップして読むので、展開すると常駐メモリが増える。
     2 バイト以上の数は、同じ位のバイトを集めて並べた形（shuffle）も試し、小さい方にする。"""
-    if name.startswith('g.') and not name.startswith(('g.tok.', 'g.emb.ptr')):
+    small = SCALES.fullmatch(name)
+    if name.startswith('g.') and not small and not name.startswith(('g.tok.', 'g.emb.ptr')):
         return None
     raw, w = a.tobytes(), a.dtype.itemsize
     form = [(zlib.compress(raw, 9), {})]
     if w > 1:
         form.append((zlib.compress(np.frombuffer(raw, np.uint8).reshape(-1, w).T.tobytes(), 9), {'shuffle': w}))
     z, x = min(form, key=lambda f: len(f[0]))
-    if len(z) > 0.9 * len(raw) or len(raw) - len(z) < 4096:
+    if len(z) > 0.9 * len(raw) or len(raw) - len(z) < (256 if small else 4096):
         return None
     return z, {'codec': 'zlib', 'raw': len(raw), **x}
 
