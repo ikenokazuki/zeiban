@@ -363,27 +363,19 @@ class MissingTariff(Exception):
         self.id = tid
 
 
-def huff_table(lens):
-    """256 個の符号の長さ（12 ビットまで。0 は使わない記号）→ 下の 12 ビットから引く表（記号 << 8 | 長さ。どの符号でもなければ 0）。
-    符号は正準（長さ・記号の順）で、下のビットから読む。"""
-    if len(lens) != 256 or lens.max() > 12:
-        raise ValueError('符号の長さの表が壊れている')
+def huff_rows(lens, ptr, data, width):
+    """行ごとの Huffman の流れ → uint8 [行, width]。lens は 256 個の符号の長さ（12 ビットまで。0 は使わない記号）、行 i の流れは data[ptr[i]:ptr[i + 1]]。
+    符号は正準（長さ・記号の順）で、下のビットから読む。全部の行を同時に 1 記号ずつ進める。"""
+    if len(lens) != 256 or lens.max() > 12 or len(ptr) < 1 or ptr[0] != 0 or ptr[-1] != len(data) or (np.diff(ptr.astype(np.int64)) < 0).any():
+        raise ValueError('語の埋め込みの区画が壊れている')
     tab, code, last = np.zeros(1 << 12, np.int64), 0, 0
     for n, i in sorted((int(n), i) for i, n in enumerate(lens) if n):
         code <<= n - last
         last = n
         if code >> n:
-            raise ValueError('符号の長さの表が壊れている')
+            raise ValueError('語の埋め込みの符号の表が壊れている')
         tab[int(format(code, f'0{n}b')[::-1], 2)::1 << n] = i << 8 | n
         code += 1
-    return tab
-
-
-def huff_rows(lens, ptr, data, width):
-    """行ごとの Huffman の流れ → uint8 [行, width]。行 i の流れは data[ptr[i]:ptr[i + 1]]。全部の行を同時に 1 記号ずつ進める。"""
-    if len(ptr) < 1 or ptr[0] != 0 or ptr[-1] != len(data) or (np.diff(ptr.astype(np.int64)) < 0).any():
-        raise ValueError('語の埋め込みの区画が壊れている')
-    tab = huff_table(lens)
     buf = np.concatenate([data, np.zeros(3 + 2 * width, np.uint8)]).astype(np.int64)
     pos, bad = ptr[:-1].astype(np.int64) * 8, np.zeros(len(ptr) - 1, bool)
     out = np.empty((len(pos), width), np.uint8)
@@ -398,45 +390,53 @@ def huff_rows(lens, ptr, data, width):
     return out
 
 
-def huff_many(encs, sizes):
-    """読み手の重みの区画（書き手は hts/huff8.py の encode。長さの表 256 バイト・4 本の流れのバイト数・4 本の流れ）の並びと、もとの大きさの並び → もとのバイトの並びの並び。
-    全部の区画の 4 本ずつの流れを、同時に 1 記号ずつ進める（1 つずつ読むより速い）。"""
-    tabs, parts, start, stop, cnt, at = [], [], [], [], [], 0
-    for enc, n in zip(encs, sizes):
-        size = np.frombuffer(bytes(enc[256:272]), '<u4').astype(np.int64)
-        if len(size) != 4 or 272 + size.sum() != len(enc) or n % 4:
+def ans_many(encs, sizes):
+    """読み手の重みの区画（書き手は hts/ans4.py の encode_many）の並びと、もとの大きさの並び → もとのバイトの並びの並び。全部の流れを、同時に番号 1 つずつ進める。"""
+    tabs, parts, start, stop, cnt, tid, x0, at = [], [], [], [], [], [], [], 0
+    for t, (enc, n) in enumerate(zip(encs, sizes)):
+        k = -(-n // 8192)
+        if len(enc) < 32 + 4 * k:
             raise ValueError('重みの区画が壊れている')
-        tabs.append(huff_table(enc[:256]))
-        parts.append(enc[272:])
-        end = at + np.cumsum(size)
-        start += [at, *end[:3]]
+        q = np.frombuffer(bytes(enc[:32]), '<u2').astype(np.int64)
+        head = np.frombuffer(bytes(enc[32:32 + 4 * k]), '<u2').reshape(k, 2).astype(np.int64)
+        if q.sum() != 2048 or 32 + 4 * k + head[:, 1].sum() != len(enc) or (head[:, 0] >= 2048).any():
+            raise ValueError('重みの区画が壊れている')
+        sym, step = np.empty(2048, np.int64), np.empty(2048, np.int64)
+        sym[np.arange(2048) * 1283 % 2048] = np.repeat(np.arange(16), q)
+        for s in np.flatnonzero(q):
+            step[sym == s] = q[s] + np.arange(q[s])
+        nb = 11 - np.floor(np.log2(step)).astype(np.int64)
+        tabs.append(sym | nb << 4 | (step << nb) - 2048 << 8)                 # 状態 → 番号・読むビット数・次の状態の元
+        end = at + np.cumsum(head[:, 1])
+        start += [*(end - head[:, 1])]
         stop += [*end]
-        cnt += [n // 4] * 4
-        at = end[-1]
-    tab, pos, stop, cnt = np.stack(tabs), np.array(start, np.int64) * 8, np.array(stop, np.int64), np.array(cnt, np.int64)
+        cnt += [16384] * (k - 1) + [2 * n - 16384 * (k - 1)]
+        tid += [t] * k
+        x0 += [*head[:, 0]]
+        parts.append(enc[32 + 4 * k:])
+        at = int(end[-1])
+    tab, pos, stop, cnt, tid, x = np.stack(tabs), np.array(start) * 8, np.array(stop), np.array(cnt), np.array(tid), np.array(x0)
     buf = np.concatenate([*parts, np.zeros(3, np.uint8)])
     order = np.argsort(-cnt, kind='stable')                     # 長い流れから。終わった流れは、うしろから外れていく
-    pos, tid, left = pos[order], order // 4, np.searchsorted(-cnt[order], -np.arange(cnt.max()), side='left')
-    out, last = [np.empty(n, np.uint8) for n in cnt[order]], at * 8
-    grid = np.empty((len(cnt), 4096), np.uint8)
-    for a in range(0, int(cnt.max()), 4096):
-        m = min(4096, int(cnt.max()) - a)
-        for j in range(m):
-            live = left[a + j]
-            q = pos[:live]
-            i = q >> 3
-            e = tab[tid[:live], (buf[i] | buf[i + 1].astype(np.int64) << 8 | buf[i + 2].astype(np.int64) << 16) >> (q & 7) & 4095]
-            if not e.all() or (q + (e & 255) > last).any():
-                raise ValueError('重みの区画が壊れている')
-            grid[:live, j] = e >> 8
-            q += e & 255
-        for k in range(left[a]):
-            w = min(m, len(out[k]) - a)
-            out[k][a:a + w] = grid[k, :w]
-    if ((pos + 7) // 8 != stop[order]).any():
+    pos, tid, x, left, last = pos[order], tid[order], x[order], np.searchsorted(-cnt[order], -np.arange(cnt.max()), side='left'), at * 8
+    grid = np.empty((len(cnt), int(cnt.max())), np.uint8)
+    for j, live in enumerate(left):
+        e, p = tab[tid[:live], x[:live]], pos[:live]
+        n, i = e >> 4 & 15, p >> 3
+        if (p + n > last).any():
+            raise ValueError('重みの区画が壊れている')
+        grid[:live, j] = e & 15
+        x[:live] = (e >> 8) + ((buf[i] | buf[i + 1].astype(np.int64) << 8 | buf[i + 2].astype(np.int64) << 16) >> (p & 7) & (1 << n) - 1)
+        p += n
+    if x.any() or ((pos + 7) // 8 != stop[order]).any():
         raise ValueError('重みの区画が壊れている')
-    back = np.argsort(order)
-    return [np.concatenate([out[back[4 * t + k]] for k in range(4)]) for t in range(len(tabs))]
+    back, out, a = np.argsort(order), [], 0
+    for n in sizes:
+        k = -(-n // 8192)
+        s = np.concatenate([grid[back[a + i], :cnt[a + i]] for i in range(k)])
+        out.append(s[0::2] | s[1::2] << 4)
+        a += k
+    return out
 
 
 def read_postings(ptr, post):
@@ -510,21 +510,10 @@ def read_sections(man, raw):
             return stored(name)
         if codec == 'zlib':
             cache[name] = stored(name)
-        elif codec == 'huff8':                                                           # 読み手の重みは、全部をまとめて展開する
-            ks = [k for k, x in ss.items() if x.get('codec') == 'huff8']
-            enc, sizes = [], []
-            for k in ks:                                                                    # もとの piece バイトずつ縮めて並べてある
-                z, left = np.frombuffer(raw, np.uint8, ss[k]['size'], ss[k]['offset']), ss[k]['raw']
-                while left > 0:
-                    n = 272 + int(np.frombuffer(z[256:272].tobytes().ljust(16, b'\0'), '<u4').sum(dtype=np.int64))
-                    enc.append(z[:n])
-                    sizes.append(min(left, ss[k]['piece']))
-                    z, left = z[n:], left - sizes[-1]
-                if len(z):
-                    raise ValueError('重みの区画が壊れている')
-            out = np.concatenate(huff_many(enc, sizes))
-            at = np.cumsum([0] + [ss[k]['raw'] for k in ks])
-            cache.update((k, out[i:j].reshape(ss[k]['shape'])) for k, i, j in zip(ks, at, at[1:]))
+        elif codec == 'ans4':                                                            # 読み手の重みは、全部をまとめて展開する
+            ks = [k for k, x in ss.items() if x.get('codec') == 'ans4']
+            enc = [np.frombuffer(raw, np.uint8, ss[k]['size'], ss[k]['offset']) for k in ks]
+            cache.update((k, a.reshape(ss[k]['shape'])) for k, a in zip(ks, ans_many(enc, [ss[k]['raw'] for k in ks])))
         elif codec == 'huff8-rows':
             n = ss[name + '.s']['shape'][0]
             cache[name] = huff_rows(stored(name + '.len'), stored(name + '.ptr'), stored(name), ss[name]['raw'] // n)

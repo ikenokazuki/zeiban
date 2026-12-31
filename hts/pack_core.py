@@ -7,7 +7,7 @@
 コア（目録の "format": 4）:
   語の索引（bmx.doc・bmx.tf・bmx.big → bmx.post）: 語ごとに、文書の番号の差を可変長で並べる。bmx.ptr は、件数ではなくバイトの位置になる。
   語の埋め込み（g.emb）: 1 語（1 行）ずつの Huffman の流れ。符号の長さの表は全体で 1 つ（g.emb.len）、行の位置は g.emb.ptr。使う語だけを展開できる。
-  読み手の層の重み（g.l<層>.<行列>）と、層ごとの入力の行列（g.ple）: Huffman（もとの 256 KB ずつ、huff8.py の encode を並べたもの）。読み込むときに全部を展開する。
+  読み手の層の重み（g.l<層>.<行列>）と、層ごとの入力の行列（g.ple）: 番号 1 つずつの ANS（ans4.py）。読み込むときに全部を展開する。
 コアの残りの区画と小包: 縮むものだけ zlib（rev_update.py の zlib_form）。読み込むときに 1 回だけ展開する。読み手の行ごとの目盛り（*.s）と正規化の重み（g.l<層>.n_*）も、ここに入る。
 目録の sha256・bytes は縮めたあとのファイルのもの。rawSha256・rawBytes は、もとの .bin のもの（小包と画像パックの coreSha256 は、こちらと照らす）。
 書いたあとに読み直し、もとの .bin とバイト単位で同じものに戻ることを確かめる（戻らなければ、何も残さずに止まる）。
@@ -26,12 +26,12 @@ from pathlib import Path
 import numpy as np
 
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parent.parent / 'py')]
+import ans4  # noqa: E402
 import huff8  # noqa: E402
 from rev_update import read_all, write_sections  # noqa: E402
 
 PACKED_KEYS = ('format', 'rawSha256', 'rawBytes')
-CODED = re.compile(r'g\.(l\d+\.(q|k|v|o|gate|up|down|pg|pp)|ple)')          # huff8 で縮める区画（読み手の 4 ビットの行列）
-PIECE = 1 << 18                                                                    # もとの何バイトずつ縮めるか（短いほど Python の読み手が速い。1 つにつき頭が 272 バイト）
+CODED = re.compile(r'g\.(l\d+\.(q|k|v|o|gate|up|down|pg|pp)|ple)')          # ans4 で縮める区画（読み手の 4 ビットの行列）
 
 
 def postings(ptr, doc, tf, big) -> tuple[np.ndarray, np.ndarray]:
@@ -83,15 +83,17 @@ def pack(src: Path, out: Path, stem: str = 'zeiban') -> dict:
     assert not [k for k in PACKED_KEYS if k in man and man[k] != 'zeiban-tariff'], 'もう縮めた形になっている'
     assert hashlib.sha256(raw).hexdigest() == man['sha256'] and len(raw) == man['bytes'], '中身が目録と合わない'
     assert stem != 'zeiban' or len(man['n_nodes']) == 3, '分けた形のコアだけ'
-    sec, S, extra = read_all(man, raw), {}, {}
+    sec, S, extra, coded = read_all(man, raw), {}, {}, {}
+    ks = [k for k in sec if CODED.fullmatch(k)]
+    for i in range(0, len(ks), 16):                 # まとめて書くと速いが、もとの 10 倍ほどのメモリを使うので、区画 16 個ずつ
+        coded.update(zip(ks[i:i + 16], ans4.encode_many([sec[k].tobytes() for k in ks[i:i + 16]])))
     for k, a in sec.items():
         if k == 'g.emb':
             S['g.emb.len'], S['g.emb.ptr'], S[k] = rows(a)
             extra[k] = {'codec': 'huff8-rows', 'raw': a.size}
-        elif CODED.fullmatch(k):
-            b = a.tobytes()
-            S[k] = np.frombuffer(b''.join(huff8.encode(b[i:i + PIECE]) for i in range(0, len(b), PIECE)), np.uint8)
-            extra[k] = {'codec': 'huff8', 'raw': len(b), 'piece': PIECE, 'shape': list(a.shape)}
+        elif k in coded:
+            S[k] = np.frombuffer(coded[k], np.uint8)
+            extra[k] = {'codec': 'ans4', 'raw': a.nbytes, 'shape': list(a.shape)}
         elif k == 'bmx.ptr':
             S[k], S['bmx.post'] = postings(a, sec['bmx.doc'], sec['bmx.tf'], sec['bmx.big'])
         elif k not in ('bmx.doc', 'bmx.tf', 'bmx.big'):
@@ -137,8 +139,6 @@ def unpack(src: Path, out: Path, stem: str = 'zeiban') -> dict:
 
 
 def demo() -> None:
-    global PIECE
-    PIECE = 3000                # 小さい例でも、重みの区画が 2 つ以上に分かれるように
     import zeiban
     rng = np.random.default_rng(0)
     n_docs = 20000
