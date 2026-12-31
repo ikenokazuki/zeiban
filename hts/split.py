@@ -89,12 +89,12 @@ def fine_sections(sec: dict, nn: list[int]) -> tuple[dict, dict]:
 
 def write_pack(out: Path, tariff: str, man: dict, pack: dict, core: dict) -> int:
     """国の小包を書く。core はコアの目録: 木の指紋（coreTreeId）と、重みの指紋（coreSha256。縮めたコアでは、縮める前のもの）を小包に残す。実行系は、違うコアと組もうとすると止まる。
-    縮めるのは、小包も縮めて配る版（コアの format 3 か 4）に合わせるときだけ（前の版の実行ファイルは、縮めた小包を読めない）。"""
+    縮めるのは、小包も縮めて配る版（コアの format 3 から）に合わせるときだけで、縮め方も、そのコアの版が読めるものにする（前の版の実行ファイルは、新しい縮め方を読めない）。"""
     f, raw = out / f'tariff-{tariff}.bin', {}
     ps, pb, ph = write_sections(f, pack)
-    if core.get('format') in (3, 4):
+    if core.get('format') in (3, 4, 5):
         raw = {'rawBytes': pb, 'rawSha256': ph}          # 縮める前の値（pack_core.py unpack が使う）
-        ps, pb, ph = write_sections(f, pack, squeeze=True)
+        ps, pb, ph = write_sections(f, pack, squeeze=core['format'])
     pman = {'format': 'zeiban-tariff', 'tariff': tariff, 'file': f.name, 'bytes': pb, 'sha256': ph, **raw, 'coreTreeId': core['treeId'], 'coreSha256': core.get('rawSha256', core['sha256']), 'n_fine': man['n_nodes'][3:]}
     pman.update({k: man[k] for k in TREE_KEYS if k in man})
     pman['sections'] = ps
@@ -797,14 +797,15 @@ def demo() -> None:
         }
         core = json.loads((base / 'zeiban.json').read_text(encoding='utf-8'))
         write_pack(base, 'eu', pman_old, pack_old, core)
-        # 縮めて書いた小包（format 3 のコアに合わせるとき）は、縮めずに書いたものに戻せる。小さい区画は縮めないので、大きいものを 1 つ足す
+        # 縮めて書いた小包（format 3・5 のコアに合わせるとき）は、縮めずに書いたものに戻せる。小さい区画は縮めないので、大きいものを 1 つ足す
         import pack_core
-        for d, c in (('raw', core), ('f3', {**core, 'format': 3})):
+        for d, c in (('raw', core), ('f3', {**core, 'format': 3}), ('f5', {**core, 'format': 5})):
             (root / d).mkdir()
             write_pack(root / d, 'eu', pman_old, {**pack_old, 'zero': np.zeros(9000, np.uint8)}, c)
-        pack_core.unpack(root / 'f3', root / 'back', 'tariff-eu')
-        assert (root / 'f3/tariff-eu.bin').stat().st_size < (root / 'raw/tariff-eu.bin').stat().st_size
-        assert all((root / 'back' / f).read_bytes() == (root / 'raw' / f).read_bytes() for f in ('tariff-eu.bin', 'tariff-eu.json'))
+        for d in ('f3', 'f5'):
+            pack_core.unpack(root / d, root / f'back-{d}', 'tariff-eu')
+            assert (root / d / 'tariff-eu.bin').stat().st_size < (root / 'raw/tariff-eu.bin').stat().st_size
+            assert all((root / f'back-{d}' / f).read_bytes() == (root / 'raw' / f).read_bytes() for f in ('tariff-eu.bin', 'tariff-eu.json'))
 
         # 1. 同一木での rebuild: tariff-eu.bin がバイト列まで一致し、q146 を保持・旧 nodeBias を除去
         out1 = root / 'out1'

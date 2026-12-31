@@ -4,15 +4,17 @@
     python hts/pack_core.py unpack <縮めた一式のフォルダ> <出力のフォルダ>
     python hts/pack_core.py demo
 
-コア（目録の "format": 4）:
-  語の索引（bmx.doc・bmx.tf・bmx.big → bmx.post）: 語ごとに、文書の番号の差を可変長で並べる。bmx.ptr は、件数ではなくバイトの位置になる。
+コア（目録の "format": 5）:
+  語の索引（bmx.doc・bmx.tf・bmx.big → bmx.post）: 語ごとに、文書の番号の差を可変長で並べ、ctx4.py の post4 で縮める。bmx.ptr は、件数ではなくバイトの位置になる（縮める前の並びでの位置）。
+  語の区切りの決まり（g.tok.merge）: 語ごとに、左がいちばん長い分け方だけ（ctx4.py の splits）。
   語の埋め込み（g.emb）: 1 語（1 行）ずつの Huffman の流れ。符号の長さの表は全体で 1 つ（g.emb.len）、行の位置は g.emb.ptr。使う語だけを展開できる。
   読み手の層の重み（g.l<層>.<行列>）と、層ごとの入力の行列（g.ple）: 番号 1 つずつの ANS（ans4.py）。読み込むときに全部を展開する。
+番号のベクトルの表（node4・w.node4。小包も）: 似た行を見て書く ANS（ctx4.py の near4）。
 コアの残りの区画と小包: 縮むものだけ zlib（rev_update.py の zlib_form）。読み込むときに 1 回だけ展開する。読み手の行ごとの目盛り（*.s）と正規化の重み（g.l<層>.n_*）も、ここに入る。
 目録の sha256・bytes は縮めたあとのファイルのもの。rawSha256・rawBytes は、もとの .bin のもの（小包と画像パックの coreSha256 は、こちらと照らす）。
 書いたあとに読み直し、もとの .bin とバイト単位で同じものに戻ることを確かめる（戻らなければ、何も残さずに止まる）。
-道具（split.py・rev_update.py など）は、もとの形を作る。改訂の小包（split.py の write_pack）は、format 3 のコアに合わせるときだけ縮める。
-読み手: rs/src/main.rs・rs/src/enc_g.rs・py/zeiban.py（read_sections）。
+道具（split.py・rev_update.py など）は、もとの形を作る。改訂の小包（split.py の write_pack）は、合わせるコアの format に応じて縮める。
+読み手: rs/src/main.rs・rs/src/enc_g.rs・rs/src/ctx4.rs・py/zeiban.py（read_sections）。
 """
 import hashlib
 import json
@@ -27,8 +29,9 @@ import numpy as np
 
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parent.parent / 'py')]
 import ans4  # noqa: E402
+import ctx4  # noqa: E402
 import huff8  # noqa: E402
-from rev_update import read_all, write_sections  # noqa: E402
+from rev_update import read_all, write_sections, zlib_form  # noqa: E402
 
 PACKED_KEYS = ('format', 'rawSha256', 'rawBytes')
 CODED = re.compile(r'g\.(l\d+\.(q|k|v|o|gate|up|down|pg|pp)|ple)')          # ans4 で縮める区画（読み手の 4 ビットの行列）
@@ -87,6 +90,14 @@ def pack(src: Path, out: Path, stem: str = 'zeiban') -> dict:
     ks = [k for k in sec if CODED.fullmatch(k)]
     for i in range(0, len(ks), 16):                 # まとめて書くと速いが、もとの 10 倍ほどのメモリを使うので、区画 16 個ずつ
         coded.update(zip(ks[i:i + 16], ans4.encode_many([sec[k].tobytes() for k in ks[i:i + 16]])))
+
+    def put(k, a, codec, z):
+        """z で縮むほうが小さければ、その形で置く（そうでなければ、もとのまま write_sections へ）"""
+        if z is not None and len(z) < len((zlib_form(k, a) or (a.tobytes(),))[0]):
+            S[k], extra[k] = np.frombuffer(z, np.uint8), {'codec': codec, 'raw': a.nbytes, 'dtype': a.dtype.name, 'shape': list(a.shape)}
+        else:
+            S[k] = a
+
     for k, a in sec.items():
         if k == 'g.emb':
             S['g.emb.len'], S['g.emb.ptr'], S[k] = rows(a)
@@ -95,17 +106,22 @@ def pack(src: Path, out: Path, stem: str = 'zeiban') -> dict:
             S[k] = np.frombuffer(coded[k], np.uint8)
             extra[k] = {'codec': 'ans4', 'raw': a.nbytes, 'shape': list(a.shape)}
         elif k == 'bmx.ptr':
-            S[k], S['bmx.post'] = postings(a, sec['bmx.doc'], sec['bmx.tf'], sec['bmx.big'])
+            S[k], post = postings(a, sec['bmx.doc'], sec['bmx.tf'], sec['bmx.big'])
+            tf = sec['bmx.tf'].astype(np.int64)
+            tf[sec['bmx.big'][:, 0]] = sec['bmx.big'][:, 1]
+            put('bmx.post', post, 'post4', ctx4.post4(a, sec['bmx.doc'], tf))
+        elif k == 'g.tok.merge':
+            put(k, a, 'splits', ctx4.splits(a, sec['g.tok.char']))
         elif k not in ('bmx.doc', 'bmx.tf', 'bmx.big'):
             S[k] = a
     assert src.resolve() != out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     part = out / (man['file'] + '.part')
     try:
-        ss, size, sha = write_sections(part, S, squeeze=True)
+        ss, size, sha = write_sections(part, S, squeeze=5, coded=extra)
         for k, x in extra.items():
             ss[k].update(x)
-        new = {**man, **({'format': 4} if stem == 'zeiban' else {}), 'bytes': size, 'sha256': sha, 'rawBytes': len(raw), 'rawSha256': man['sha256'], 'sections': ss}
+        new = {**man, **({'format': 5} if stem == 'zeiban' else {}), 'bytes': size, 'sha256': sha, 'rawBytes': len(raw), 'rawSha256': man['sha256'], 'sections': ss}
         with tempfile.TemporaryDirectory(dir=out) as td:
             write_raw(new, part.read_bytes(), Path(td) / 'back')
         part.replace(out / man['file'])
@@ -145,7 +161,7 @@ def demo() -> None:
     lists = [np.sort(rng.choice(n_docs, k, replace=False)) for k in (0, 1, 3000, 0, 17, 9000)] + [np.array([0, 1, n_docs - 1]), np.zeros(0, int)]
     ptr = np.concatenate([[0], np.cumsum([len(x) for x in lists])]).astype(np.uint32)
     doc, cnt = np.concatenate(lists).astype(np.uint16), rng.geometric(0.6, ptr[-1])
-    cnt[[0, 5, 4000]] = [256, 70000, 255]
+    cnt[[0, 5, 4000]] = [256, 30000, 255]
     pos = np.flatnonzero(cnt > 255)
     S = {
         'g.emb': np.clip(rng.normal(128, 30, (300, 256)), 0, 255).astype(np.uint8), 'g.emb.s': rng.random(300, np.float32),
@@ -154,8 +170,11 @@ def demo() -> None:
         'g.l0.q': np.clip(rng.normal(128, 9, (32, 256)), 0, 255).astype(np.uint8), 'g.l0.q.s': rng.random(32, np.float32), 'g.l1.down': np.clip(rng.normal(99, 5, (64, 2, 32)), 0, 255).astype(np.uint8),
         'g.l1.down.s': (np.round(rng.random(512) * 128 + 128) / 9999).astype(np.float32), 'g.l1.n_in': (np.round(rng.random(512) * 127 + 128) / 128).astype(np.float32),
         'bmx.len': np.arange(n_docs, dtype=np.uint32), 'tok.score': np.linspace(-20, 0, 4000).astype(np.float32).astype(np.float64), 'g.q_proj': np.zeros((200, 100), np.uint8),
+        'g.tok.merge': ctx4.toy()[4], 'g.tok.char': ctx4.toy()[5],
     }
-    T = {'node4': np.zeros((500, 128), np.uint8), 'node4.n': rng.random(500, np.float32), 'leaf_path': np.arange(10000, dtype=np.uint16).reshape(2000, 5), 'units': np.zeros(0, np.uint8)}
+    near = np.clip(rng.normal(8, 2.4, (9, 128)).round(), 1, 15).astype(np.uint8)[rng.integers(9, size=400)]
+    near = np.where(rng.random(near.shape) < .2, 8, near).astype(np.uint8)
+    T = {'node4': np.zeros((500, 128), np.uint8), 'w.node4': near[:, 0::2] | near[:, 1::2] << 4, 'node4.n': rng.random(500, np.float32), 'leaf_path': np.arange(10000, dtype=np.uint16).reshape(2000, 5), 'units': np.zeros(0, np.uint8)}
     with tempfile.TemporaryDirectory() as td:
         a, b, c = (Path(td) / x for x in 'abc')
         a.mkdir()
@@ -168,10 +187,10 @@ def demo() -> None:
         both(unpack, b, c)
         assert all(p.read_bytes() == (c / p.name).read_bytes() for p in a.iterdir())
         ms = {f: json.loads((b / f'{f}.json').read_text(encoding='utf-8'))['sections'] for f in ('zeiban', 'tariff-xx')}
-        assert ms['zeiban']['tok.score']['shuffle'] == 8 and ms['zeiban']['g.l1.n_in']['size'] < 700 and ms['tariff-xx']['leaf_path']['codec'] == 'zlib' and not [k for k in ('g.q_proj', 'units') if 'codec' in {**ms['zeiban'], **ms['tariff-xx']}[k]]
+        assert ms['zeiban']['tok.score']['shuffle'] == 8 and ms['zeiban']['g.l1.n_in']['size'] < 700 and ms['tariff-xx']['leaf_path']['codec'] == 'zlib' and (ms['tariff-xx']['w.node4']['codec'], ms['zeiban']['bmx.post']['codec'], ms['zeiban']['g.tok.merge']['codec']) == ('near4', 'post4', 'splits') and not [k for k in ('g.q_proj', 'units') if 'codec' in {**ms['zeiban'], **ms['tariff-xx']}[k]]
         man, raw = json.loads((b / 'zeiban.json').read_text(encoding='utf-8')), (b / 'zeiban.bin').read_bytes()
         broken = 0
-        for k in ('g.l0.q', 'g.l1.down', 'g.emb', 'g.emb.len', 'g.emb.ptr', 'bmx.ptr', 'bmx.post', 'label', 'tok.score'):       # 壊れた区画は、ValueError か zlib.error で止まるか、違う値になる（ほかの落ち方をしない）
+        for k in ('g.l0.q', 'g.l1.down', 'g.emb', 'g.emb.len', 'g.emb.ptr', 'bmx.ptr', 'bmx.post', 'g.tok.merge', 'label', 'tok.score'):       # 壊れた区画は、ValueError か zlib.error で止まるか、違う値になる（ほかの落ち方をしない）
             for _ in range(20):
                 x, s = bytearray(raw), man['sections'][k]
                 x[s['offset'] + int(rng.integers(s['size']))] ^= 1 << int(rng.integers(8))

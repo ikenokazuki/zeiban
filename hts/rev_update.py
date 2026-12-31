@@ -28,7 +28,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from hts import ja_labels as JL, rev_diff as RD, tree as T  # noqa: E402
+from hts import ctx4, ja_labels as JL, rev_diff as RD, tree as T  # noqa: E402
 
 LEVELS = (2, 4, 6, 8, 10)
 NONE = 0xFFFF
@@ -741,8 +741,8 @@ def zlib_form(name: str, a: np.ndarray) -> tuple[bytes, dict] | None:
     return z, {'codec': 'zlib', 'raw': len(raw), **x}
 
 
-def write_sections(path: Path, S: dict, squeeze: bool = False) -> tuple[dict, int, str]:
-    """区画を 64 バイトの境界にそろえて書く → (目録の sections, 大きさ, sha256)。squeeze なら、縮む区画を zlib で縮める（zlib_form）。目録の dtype・shape は、縮めた区画でももとの並びのもの。"""
+def write_sections(path: Path, S: dict, squeeze: int = 0, coded=()) -> tuple[dict, int, str]:
+    """区画を 64 バイトの境界にそろえて書く → (目録の sections, 大きさ, sha256)。squeeze（合わせるコアの format。0 は縮めない）なら、縮む区画を zlib で縮める（zlib_form）。5 からは、番号のベクトルの表を near4（ctx4.py）でも書いて、小さい方にする。もう縮めてある coded の区画は、そのまま書く。目録の dtype・shape は、縮めた区画でももとの並びのもの。"""
     sec, at = {}, 0
     h = hashlib.sha256()
     with open(path, 'wb') as f:
@@ -754,7 +754,9 @@ def write_sections(path: Path, S: dict, squeeze: bool = False) -> tuple[dict, in
                 f.write(z)
                 h.update(z)
                 at += pad
-            raw_b, extra = squeeze and zlib_form(name, a) or (a.tobytes(), {})
+            raw_b, extra = squeeze and name not in coded and zlib_form(name, a) or (a.tobytes(), {})
+            if squeeze >= 5 and name in ('node4', 'w.node4') and a.size and len(z := ctx4.near4(a)) < len(raw_b):
+                raw_b, extra = z, {'codec': 'near4', 'raw': a.nbytes}
             sec[name] = {'offset': at, 'size': len(raw_b), 'dtype': a.dtype.name, 'shape': list(a.shape), **extra}
             f.write(raw_b)
             h.update(raw_b)

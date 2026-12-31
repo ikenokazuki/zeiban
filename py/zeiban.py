@@ -23,6 +23,7 @@ import json
 import math
 import os
 import re
+import struct
 import sys
 import unicodedata
 import zlib
@@ -439,6 +440,146 @@ def ans_many(encs, sizes):
     return out
 
 
+def ctx4_open(enc, side, n_ctx):
+    """hts/ctx4.py の頭 → (割り当ての前にある中身, 場合ごとの表, 流れ, 始めの状態)。表は、状態 → (番号, 読むビット数, 次の状態の元)"""
+    enc = bytes(enc)
+    k, x = struct.unpack_from('<IH', enc)
+    head = zlib.decompress(enc[6:6 + k])
+    if len(head) != side + n_ctx * 32 or x >= 2048:
+        raise ValueError('縮めた区画が壊れている')
+    q = np.frombuffer(head, np.uint8, offset=side).reshape(2, n_ctx, 16)
+    tabs = [None] * n_ctx
+    for c, f in enumerate(q[0].astype(np.int64) | q[1].astype(np.int64) << 8):
+        if not f.any():
+            continue
+        if f.sum() != 2048:
+            raise ValueError('縮めた区画が壊れている')
+        sym, step = np.empty(2048, np.int64), np.empty(2048, np.int64)
+        sym[np.arange(2048) * 1283 % 2048] = np.repeat(np.arange(16), f)
+        for s in np.flatnonzero(f):
+            step[sym == s] = f[s] + np.arange(f[s])
+        nb = 11 - np.floor(np.log2(step)).astype(np.int64)
+        tabs[c] = list(zip(sym.tolist(), nb.tolist(), ((step << nb) - 2048).tolist()))
+    return head[:side], tabs, enc[6 + k:], x
+
+
+class Bits:
+    """流れを前から読む（ビットは下から）"""
+
+    def __init__(self, b):
+        self.b, self.at, self.w, self.n = b, 0, 0, 0
+
+    def take(self, k):
+        while self.n < k:
+            if self.at >= len(self.b):
+                raise ValueError('縮めた区画が途中で切れている')
+            self.w |= int.from_bytes(self.b[self.at:self.at + 8], 'little') << self.n
+            self.n += 8 * min(8, len(self.b) - self.at)
+            self.at += 8
+        v = self.w & (1 << k) - 1
+        self.w >>= k
+        self.n -= k
+        return v
+
+    def end(self, x):
+        if x or self.w or self.n > 7 or self.at < len(self.b):
+            raise ValueError('縮めた区画が壊れている')
+
+
+def read_near4(enc, shape):
+    """番号のベクトルの表（書き手は hts/ctx4.py の near4）→ uint8 [行, 幅]。1 つずつ読むので、大きい表では数秒かかる（配る実行ファイルの読み手は rs/src/ctx4.rs）"""
+    n, w = shape[0], shape[1] * 2
+    side, tabs, body, x = ctx4_open(enc, 3 * n, 13 * 16)
+    go, cls, r, rows = np.frombuffer(side, np.uint8, 2 * n).reshape(2, n).astype(np.int64), side[2 * n:], Bits(body), []
+    for i, back in enumerate((go[0] | go[1] << 8).tolist()):
+        if not (0 < back <= i or i == back == 0) or cls[i] >= 13:
+            raise ValueError('縮めた区画が壊れている')
+        tab, row = tabs[cls[i] * 16:cls[i] * 16 + 16], []
+        for y in rows[i - back] if back else [0] * w:
+            t = tab[y]
+            if t is None:
+                raise ValueError('縮めた区画が壊れている')
+            s, k, base = t[x]
+            x = base + r.take(k)
+            row.append(s)
+        rows.append(row)
+    r.end(x)
+    v = np.array(rows, np.uint8).reshape(n, w)
+    return v[:, 0::2] | v[:, 1::2] << 4
+
+
+def read_post4(enc, ptr, size):
+    """語の索引（書き手は hts/ctx4.py の post4）→ hts/pack_core.py の postings の並び（read_postings が読む）"""
+    _, tabs, body, x = ctx4_open(enc, 0, 17 * 17 + 17 * 16)
+    r, out = Bits(body), bytearray()
+
+    def num(c):
+        nonlocal x
+        if tabs[c] is None:
+            raise ValueError('縮めた区画が壊れている')
+        s, k, base = tabs[c][x]
+        x = base + r.take(k)
+        return s, s + 1 if s < 3 else (1 << s - 1) + r.take(s - 1)
+
+    for stop in np.asarray(ptr)[1:].tolist():
+        g1, g2, t1 = 16, 16, 16
+        while len(out) < stop:
+            g, gap = num(g1 * 17 + g2)
+            t, tf = num(289 + t1 * 16 + g)
+            v = gap - (g1 == 16) << 1 | (tf != 1)
+            while True:
+                out.append(v & 127 | (v > 127) << 7)
+                v >>= 7
+                if not v:
+                    break
+            if tf != 1:
+                out += bytes([tf]) if tf < 256 else b'\0' + tf.to_bytes(4, 'little')
+            g1, g2, t1 = g, g1, t
+        if len(out) != stop:
+            raise ValueError('縮めた区画が壊れている')
+    r.end(x)
+    if len(out) != size:
+        raise ValueError('縮めた区画が壊れている')
+    return np.frombuffer(bytes(out), np.uint8)
+
+
+def read_splits(enc, chars, n):
+    """語の区切りの決まり（書き手は hts/ctx4.py の splits）→ uint32 [n, 4]（左・右・順位・つないだ語。左、右の小さい順）"""
+    b = zlib.decompress(bytes(enc))
+    if len(b) % 4 != 2:
+        raise ValueError('語の区切りの区画が壊れている')
+    first, a = b[0] | b[1] << 8, np.frombuffer(b, np.uint8, offset=2).reshape(2, 2, -1).astype(np.int64)
+    pairs, text = (a[:, 0] | a[:, 1] << 8).T.tolist(), {int(i): chr(int(c)) for c, i in chars}
+    left = {first + i: p for i, p in enumerate(pairs)}
+    for c in left:                                             # 左か右が後ろの番号の語のこともあるので、要るものから順に作る
+        todo = [c]
+        while todo and len(todo) < 1000:
+            k = todo[-1]
+            if k in text:
+                todo.pop()
+                continue
+            need = [p for p in left.get(k, (-1,)) if p not in text]
+            if any(p not in left for p in need):
+                raise ValueError('語の区切りの区画が壊れている')
+            if need:
+                todo += need
+            else:
+                text[k] = text[left[k][0]] + text[left[k][1]]
+                todo.pop()
+        if todo:
+            raise ValueError('語の区切りの区画が壊れている')
+    ids, out = {s: i for i, s in text.items()}, []
+    for c in left:
+        s = text[c]
+        for k in range(len(s) - 1, 0, -1):
+            x, y = ids.get(s[:k]), ids.get(s[k:])
+            if x is not None and y is not None:
+                out.append((x, y, len(out), c))
+    if len(out) != n:
+        raise ValueError('語の区切りの区画が壊れている')
+    return np.array(sorted(out), np.uint32)
+
+
 def read_postings(ptr, post):
     """圧縮した索引（語 w の行は post[ptr[w]:ptr[w + 1]]）→ もとの 4 つの区画 {bmx.ptr, bmx.doc, bmx.tf, bmx.big}。
     1 件は、可変長の数（7 ビットずつ、下から）(前の文書の番号との差) * 2 + (回数が 1 でない)。回数が 1 でなければ、続けて回数の 1 バイト。それが 0 なら、続けて u32 の回数。"""
@@ -479,9 +620,9 @@ def read_postings(ptr, post):
 
 
 def read_sections(man, raw):
-    """目録と中身 → 区画の名前から並びを読む関数。圧縮した一式（書き手は hts/pack_core.py。コアの目録の "format": 2〜4）も、もとの区画の名前と並びで読める。
+    """目録と中身 → 区画の名前から並びを読む関数。圧縮した一式（書き手は hts/pack_core.py。コアの目録の "format": 2〜5）も、もとの区画の名前と並びで読める。
     圧縮していない区画は写さない。圧縮した区画は、初めて読むときに展開して覚えておく。関数の names は、もとの区画の名前の並び。"""
-    if man.get('format') not in (None, 2, 3, 4, 'zeiban-tariff'):
+    if man.get('format') not in (None, 2, 3, 4, 5, 'zeiban-tariff'):
         raise ValueError(f"この版の zeiban では読めない一式（format {man['format']}）。zeiban を新しくする")
     ss, cache = man['sections'], {}
 
@@ -499,11 +640,14 @@ def read_sections(man, raw):
         a = np.frombuffer(b, s['dtype'])
         return a if man.get('format') == 2 else a.reshape(s['shape'])                  # format 2 の品名の shape は、縮めたあとの大きさ
 
+    coded = lambda k: raw[ss[k]['offset']:ss[k]['offset'] + ss[k]['size']]
+
     def sec(name):
         if name in cache:
             return cache[name]
         if name in ('bmx.ptr', 'bmx.doc', 'bmx.tf', 'bmx.big') and 'bmx.post' in ss:
-            cache.update(read_postings(stored('bmx.ptr'), stored('bmx.post')))
+            ptr, s = stored('bmx.ptr'), ss['bmx.post']
+            cache.update(read_postings(ptr, read_post4(coded('bmx.post'), ptr, s['raw']) if s.get('codec') == 'post4' else stored('bmx.post')))
             return cache[name]
         codec = ss[name].get('codec')
         if codec is None:
@@ -514,6 +658,10 @@ def read_sections(man, raw):
             ks = [k for k, x in ss.items() if x.get('codec') == 'ans4']
             enc = [np.frombuffer(raw, np.uint8, ss[k]['size'], ss[k]['offset']) for k in ks]
             cache.update((k, a.reshape(ss[k]['shape'])) for k, a in zip(ks, ans_many(enc, [ss[k]['raw'] for k in ks])))
+        elif codec == 'near4':
+            cache[name] = read_near4(coded(name), ss[name]['shape'])
+        elif codec == 'splits':
+            cache[name] = read_splits(coded(name), stored('g.tok.char'), ss[name]['shape'][0])
         elif codec == 'huff8-rows':
             n = ss[name + '.s']['shape'][0]
             cache[name] = huff_rows(stored(name + '.len'), stored(name + '.ptr'), stored(name), ss[name]['raw'] // n)

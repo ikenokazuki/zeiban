@@ -5,11 +5,11 @@ use anyhow::{bail, Context, Result};
 use crate::huff::peek;
 
 const R: u32 = 11;
-const L: usize = 1 << R;
+pub const L: usize = 1 << R;
 const LANE: usize = 1 << 13; // 流れ 1 本ぶんの、もとのバイト数
 
 // 状態 → 次の状態の元 << 8 | 読むビット数 << 4 | 番号
-fn table(q: &[u16; 16]) -> Result<Box<[u32; L]>> {
+pub fn table(q: &[u16; 16]) -> Result<Box<[u32; L]>> {
     if q.iter().map(|&x| x as usize).sum::<usize>() != L {
         bail!("ans4: 割り当ての合計が {L} でない");
     }

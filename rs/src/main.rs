@@ -48,6 +48,7 @@
 // WebAssembly（wasm32-unknown-unknown。rs/build-wasm.sh）では、実行ファイルの代わりに、呼び出す口を出す（下の mod wasm）。
 //   ファイルも標準入出力も使わない: 呼び手が、目録と一式の中身を wasm のメモリに書いて渡す。入力と応答は、上の JSON の 1 行と同じ。スレッドは 1 本。
 mod ans;
+mod ctx4;
 mod enc;
 mod enc_g;
 #[cfg(not(target_arch = "wasm32"))]
@@ -171,15 +172,15 @@ fn inflate_all(man: &Value, map: &[u8]) -> Result<HashMap<String, Buf>> {
             Some(e) if e <= map.len() as u64 => Ok(None),
             _ => bail!("{k} 区画の位置が、一式の外にある"),
         },
-        Some("zlib" | "ans4") => Ok(Some((k.clone(), inflate(s, map).with_context(|| format!("{k} 区画が壊れている"))?))),
+        Some("zlib" | "ans4" | "near4" | "post4" | "splits") => Ok(Some((k.clone(), inflate(s, &man["sections"], map).with_context(|| format!("{k} 区画が壊れている"))?))),
         Some(c) => bail!("{k} 区画の圧縮の形 {c} を、この版の zeiban では読めない"),
     };
     secs.par_iter().filter_map(|x| open(x).transpose()).collect()
 }
 
-// 縮めた区画の中身。codec が ans4 なら ans.rs の形（書き手は hts/pack_core.py。読み手の重み）、ほかは zlib（書き手は hts/rev_update.py の zlib_form）。目録の raw = もとの大きさ。shuffle（1 つの数のバイト数）があれば、
+// 縮めた区画の中身。codec が ans4 なら ans.rs の形（書き手は hts/pack_core.py。読み手の重み）、near4・post4・splits なら ctx4.rs の形（ほかの区画 secs を見て戻すものがある）、ほかは zlib（書き手は hts/rev_update.py の zlib_form）。目録の raw = もとの大きさ。shuffle（1 つの数のバイト数）があれば、
 // 同じ位のバイトを集めて並べてあるので、数ごとに戻す
-fn inflate(s: &Value, map: &[u8]) -> Result<Buf> {
+fn inflate(s: &Value, secs: &Value, map: &[u8]) -> Result<Buf> {
     let num = |k: &str| s[k].as_u64().map(|x| x as usize).with_context(|| format!("目録の {k}"));
     let (at, n, raw) = (num("offset")?, num("size")?, num("raw")?);
     let z = at.checked_add(n).and_then(|e| map.get(at..e)).context("位置")?;
@@ -189,9 +190,20 @@ fn inflate(s: &Value, map: &[u8]) -> Result<Buf> {
     let mut buf = Buf(vec![0u64; raw.div_ceil(8)], raw);
     // SAFETY: u64 の並びを、同じ場所のバイトの並びとして使う（境界は常にそろい、どのビットの並びも有効）
     let out: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(buf.0.as_mut_ptr().cast(), raw) };
-    if s["codec"] == "ans4" {
-        ans::decode(z, out)?;
-        return Ok(buf);
+    // 決まりや索引を戻すときに要る、ほかの区画（数の並び）
+    let nums = |k: &str| -> Result<Vec<u32>> {
+        let s = &secs[k];
+        let b = if s["codec"].is_null() { None } else { Some(inflate(s, &Value::Null, map)?) };
+        let at = |k: &str| s[k].as_u64().unwrap_or(u64::MAX) as usize;
+        let b = b.as_deref().or_else(|| map.get(at("offset")..at("offset").checked_add(at("size"))?)).with_context(|| format!("{k} 区画"))?;
+        Ok(b.chunks_exact(4).map(|x| u32::from_le_bytes(x.try_into().unwrap())).collect())
+    };
+    match s["codec"].as_str() {
+        Some("ans4") => return ans::decode(z, out).map(|_| buf),
+        Some("near4") => return ctx4::near4(z, s["shape"][0].as_u64().unwrap_or(0) as usize, out).map(|_| buf),
+        Some("post4") => return ctx4::post4(z, &nums("bmx.ptr")?, out).map(|_| buf),
+        Some("splits") => return ctx4::splits(z, &nums("g.tok.char")?, out).map(|_| buf),
+        _ => {}
     }
     let fill = |to: &mut [u8]| matches!(miniz_oxide::inflate::decompress_slice_iter_to_slice(to, std::iter::once(z), true, false), Ok(k) if k == raw);
     let ok = match s["shuffle"].as_u64().unwrap_or(1) as usize {
@@ -885,7 +897,7 @@ impl Model {
 
     fn from_bundle(b: &'static Bundle, #[cfg(not(target_arch = "wasm32"))] dir: std::path::PathBuf) -> Result<Self> {
         // 目録の format: 無ければもとの形。2〜4 は縮めた形（hts/pack_core.py。3 は、読み手の重みのほかの縮む区画も zlib、4 は、読み手の重みも ans4）
-        if !matches!(&b.man["format"], Value::Null) && !matches!(b.man["format"].as_u64(), Some(2..=4)) {
+        if !matches!(&b.man["format"], Value::Null) && !matches!(b.man["format"].as_u64(), Some(2..=5)) {
             bail!("この版の zeiban では読めない一式（format {}）。zeiban を新しくする", b.man["format"]);
         }
         let num = |k: &str| b.man[k].as_u64().map(|x| x as usize).with_context(|| format!("目録の {k}"));
@@ -2393,7 +2405,7 @@ mod tests {
         let (a, b) = (z(&raw), z(&planes));
         let map: &'static [u8] = [&a[..], &b[..]].concat().leak();
         let sec = |at: usize, n: usize, raw: usize| json!({ "offset": at, "size": n, "raw": raw });
-        assert_eq!(&inflate(&sec(0, a.len(), 4000), map).unwrap()[..], &raw[..]);
+        assert_eq!(&inflate(&sec(0, a.len(), 4000), &Value::Null, map).unwrap()[..], &raw[..]);
         let mut s = sec(a.len(), b.len(), 4000);
         s["shuffle"] = json!(4);
         let man = json!({ "bytes": map.len(), "sections": { "x": s.clone() } });
@@ -2403,10 +2415,10 @@ mod tests {
         }
         assert_eq!(Bundle::from_parts(m2.clone(), map).unwrap().get::<u32>("x").unwrap(), &nums[..]);
         // 大きさの違い・割り切れない shuffle・位置の外・壊れた中身・知らない圧縮の形は、エラーになる
-        assert!(inflate(&sec(0, a.len(), 3999), map).is_err() && inflate(&sec(0, a.len(), 4001), map).is_err());
-        assert!(inflate(&sec(map.len(), 8, 4000), map).is_err() && inflate(&sec(3, a.len(), 4000), map).is_err());
+        assert!(inflate(&sec(0, a.len(), 3999), &Value::Null, map).is_err() && inflate(&sec(0, a.len(), 4001), &Value::Null, map).is_err());
+        assert!(inflate(&sec(map.len(), 8, 4000), &Value::Null, map).is_err() && inflate(&sec(3, a.len(), 4000), &Value::Null, map).is_err());
         s["shuffle"] = json!(3);
-        assert!(inflate(&s, map).is_err());
+        assert!(inflate(&s, &Value::Null, map).is_err());
         m2["sections"]["x"]["codec"] = json!("lz4");
         assert!(Bundle::from_parts(m2, map).is_err());
         // 読み手の重みの区画（ans4）。番号 7 だけの並び
