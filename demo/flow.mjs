@@ -14,10 +14,10 @@ export function next(classify, { item, eu, answers: a }) {
   const skip = a.euSkip ?? a.skip; // euSkip は、米国で外した分も含む
   let e = ask('eu', a.euPrefix ?? a.prefix?.slice(0, 6), skip);
   // 6 桁は世界共通なので、米国で決まったものにそろえる。EU で 6 桁を聞き直さず、その 6 桁の中だけを聞く
-  if (e.r.sixDigit !== us.r.sixDigit) {
-    e = ask('eu', us.r.sixDigit, skip);
-    e.r.confidenceScore *= us.r.sixDigitConfidence; // 6 桁を決めたときの値なので、その 6 桁の可能性を掛ける
-  } else if (e.q?.digits === 6) e.q = ask('eu', us.r.sixDigit, skip).q;
+  const moved = e.r.sixDigit !== us.r.sixDigit;
+  if (moved) e = ask('eu', us.r.sixDigit, skip);
+  else if (e.q?.digits === 6) e.q = ask('eu', us.r.sixDigit, skip).q;
+  if (moved || a.euPrefix) e.r.confidenceScore *= us.r.sixDigitConfidence; // 6 桁を決めたときの値なので、その 6 桁の可能性を掛ける
   return e.q ? { tariff: 'eu', question: e.q } : { us: us.r, eu: e.r };
 }
 
@@ -28,3 +28,13 @@ export function answer(a, { tariff, question: q }, choice) {
   const [prefix, skip] = tariff === 'eu' ? ['euPrefix', 'euSkip'] : ['prefix', 'skip'];
   return choice === 'none' ? { ...a, [skip]: q.noneOfThese.skip } : { ...a, [prefix]: choice.prefix };
 }
+
+/** 結果の番号ごとの [質問で選んだ番号, 可能性]。EU の質問は 6 桁の中だけを聞くので、その答えで 6 桁は決まらない */
+export const marks = (a, us, eu) => ({ HTS: [a.prefix, us.confidenceScore], ...(eu && { EU: [a.euPrefix ?? a.prefix, eu.confidenceScore] }), HS: [a.prefix, us.sixDigitConfidence] });
+
+/** 結果の「可能性」の帯。[下の端（％）, テスト用の品で、10 品のうち何品が正解だったか（README の「確度の当たり具合」。6 桁と米国の 10 桁）] */
+export const BANDS = [[90, '9'], [70, '7'], [50, '5'], [0, '3〜4']];
+/** 画面に出す％。見積もりなので、100% とは書かない */
+export const shown = (p) => Math.min(99, Math.round(p * 100));
+/** 番号が、結果の見かたの何行目に当たるか。0 は質問の答えで決まったもの、1 からは BANDS の順 */
+export const level = (answered, p) => (answered && p > 0.995 ? 0 : 1 + BANDS.findIndex(([from]) => shown(p) >= from));

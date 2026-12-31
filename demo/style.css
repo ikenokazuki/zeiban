@@ -47,9 +47,15 @@ button.small { padding: 6px 12px; font-size: .9rem; }
 .code-block { padding: 12px 0; border-top: 1px solid var(--line); }
 .code-block .row { margin-top: 0; }
 .code-block p { margin: 4px 0 0; }
+.legend { list-style: none; margin: 8px 0; padding: 0; overflow: hidden; border: 1px solid var(--line); border-radius: 8px; font-size: .9rem; }
+.legend li { display: grid; grid-template-columns: 11em 1fr; gap: 2px 16px; padding: 8px 12px; }
+.legend li + li { border-top: 1px solid var(--line); }
+.legend .now { background: color-mix(in srgb, var(--blue) 10%, var(--card)); }
+.legend small { display: block; font-weight: 400; }
+@media (max-width: 480px) { .legend li { grid-template-columns: 1fr; } }
 .code { font-size: 1.6rem; font-weight: 700; font-variant-numeric: tabular-nums; margin-right: 8px; }
 .hint { color: var(--dim); font-size: .9rem; margin: 0; }
-.credit { margin-top: 8px; }
+.credit { margin: 8px 0; }
 #status { color: var(--blue); }
 #error { color: var(--red); }
 #status, #error { margin: 12px 0 0; }

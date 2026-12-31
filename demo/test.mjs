@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { answer, next } from './flow.mjs';
+import { answer, BANDS, level, marks, next } from './flow.mjs';
 import { gloss } from './gloss.mjs';
 
 const site = path.resolve(process.argv[2]);
@@ -51,6 +51,11 @@ const mug = finish({ name: 'マグカップ', material: '陶器' }, (s) => {
   return first(s);
 });
 assert.ok(mug.n > 0 && six(mug.eu) === '691200' && !mug.answers.prefix);
+// 6 桁は聞いていないので、「質問の答えで決定」にはしない。その中で選んだ EU の番号も、6 桁より確かにはならない
+const m = marks(mug.answers, mug.us, mug.eu);
+assert.ok(level(...m.HS) > 0, '聞いていない 6 桁が、答えで決まったことになっている');
+assert.ok(m.EU[1] <= m.HS[1], 'EU の番号が、6 桁より確かになっている');
+assert.deepEqual(marks({ prefix: 'x' }, { confidenceScore: 1, sixDigitConfidence: 2 }, { confidenceScore: 3 }), { HTS: ['x', 1], EU: ['x', 3], HS: ['x', 2] });
 
 // 「どれでもない」は、出した選択肢を外して次を出す。「あとで答える」は、いまの 1 位で終わる
 const q2 = step(bag, answer({}, q1, 'none'));
@@ -81,5 +86,18 @@ assert.ok(lines.size > 5 && plain.length < lines.size / 2, `訳が引けない: 
 // ページに書いた正解率は、README（いまの版）にある数か
 const rates = (f) => readFileSync(new URL(f, import.meta.url), 'utf8').match(/\d+\.\d%/g);
 for (const r of rates('index.html')) assert.ok(rates('../README.md').includes(r), `README に無い正解率: ${r}`);
+
+// 結果の見かた（凡例）の割合は、README の「確度の当たり具合」の表を、品の数で合わせたものか。6 桁と 10 桁の両方を見る
+const rows = [...readFileSync(new URL('../README.md', import.meta.url), 'utf8').replaceAll('**', '').matchAll(/^\| .+ \| (6|10) \|((?: (?:[\d.]+|—)（\d+） \|){4})$/gm)];
+assert.equal(rows.length, 5, 'README の「確度の当たり具合」の表の形が変わった');
+const right = (digits, column) => { // 10 品のうち何品が正解か
+  const cells = rows.filter((r) => r[1] === digits).map((r) => r[2].match(/[\d.—]+（\d+）/g)[column].match(/[\d.]+/g).map(Number));
+  const [hit, all] = cells.reduce(([h, a], [rate, n]) => (n === undefined ? [h, a] : [h + rate * n, a + n]), [0, 0]);
+  return Math.min(9, Math.round((10 * hit) / all)); // 「10 品のうち 10 品」とは書かない
+};
+const measured = [3, 2, 1, 0].map((column) => [...new Set([right('6', column), right('10', column)])].sort().join('〜'));
+assert.deepEqual(BANDS.map(([, n]) => n), measured, '凡例の割合が README の表と違う（flow.mjs の BANDS を直す）');
+// 画面に出す％と同じ丸めで分ける
+assert.deepEqual([[true, 1], [true, 0.6], [false, 1], [false, 0.895], [false, 0.894], [false, 0.695], [false, 0.694], [false, 0.495], [false, 0.494], [false, 0]].map(([a, p]) => level(a, p)), [0, 3, 1, 1, 2, 2, 3, 3, 4, 4]);
 
 console.log('demo ok', JSON.parse(read('tariff-us.json')).htsRelease, JSON.parse(read('tariff-eu.json')).htsRelease, `訳の無い選択肢 ${plain.length}/${lines.size}`);
