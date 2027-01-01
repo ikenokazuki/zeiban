@@ -23,7 +23,7 @@ name: wheels
 #   次の版のタグを push する直前に設定する。
 #
 # 改訂の一式（リリース `<もとの版>-hts-<関税表の版>`。watch.yml が下書きで作る）は、下のジョブ rev・rev-pypi・rev-npm が PyPI と npm に出す。
-#   引き金: 人が下書きのリリースを公開したとき（release: published）。または手で、revision にタグを入れて回す（dry_run なら、組んで確かめるだけ。下書きのままでも回せる）。
+#   引き金: 人が下書きのリリースを公開したとき（release: published）・watch.yml が自動で公開したとき（watch.yml が revision にタグを入れて起動する）。または手で、revision にタグを入れて回す（dry_run なら、組んで確かめるだけ。下書きのままでも回せる）。
 #   小包の改訂（リリースに tariff-<国>.json がある。v0.8.0 から）: zeiban-tariff-<国> を PyPI に `<もとの版>.post<n>`（環境 `pypi-tariff-<国>`）、
 #     npm に `<もとの版の頭 2 つ>.<n>`（環境 `npm`）で出す。コア・実行ファイルはもとの版のまま。
 #   1 つの一式の改訂（v0.7.x）: zeiban-bundle を `<もとの版>.post<n>` で出す（環境 `pypi-bundle`）。npm: zeiban を `<もとの版の頭 2 つ>.<n>`（環境 `npm`）で出す。
@@ -779,3 +779,20 @@ jobs:
           npm publish --tag latest --access public
           echo "npm に $PKG@$NPM_V を公開した。" >> "$GITHUB_STEP_SUMMARY"
 
+  # watch.yml が起動した改訂の公開の失敗は、誰にもメールが届かないので、issue で知らせる
+  rev-report:
+    name: Report a failed revision release
+    needs: [rev, rev-pypi, rev-npm]
+    if: ${{ failure() && github.actor == 'github-actions[bot]' }}
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      REV_TAG: ${{ inputs.revision }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - run: >-
+          gh issue create --title "関税表の改訂 ${REV_TAG} の、PyPI・npm への公開が止まった"
+          --body "GitHub のリリースは公開済み。直したら、wheels.yml を revision=${REV_TAG} で回し直す（出し終えた所は飛ばされる）。記録: ${RUN_URL}"

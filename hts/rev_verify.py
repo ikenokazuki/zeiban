@@ -11,8 +11,8 @@
 使い方:
   python3 hts/rev_verify.py demo
   python3 hts/rev_verify.py check <もとの一式> <新しい一式> <新しい版.json.gz> --bin <zeiban> --wasm <zeiban.wasm> [--stats stats.json]
-  python3 hts/rev_verify.py pack <国> <もとのリリース（コアと小包）> <新しいコアと小包> <新しい版.json.gz> --bin <zeiban> --wasm <zeiban.wasm> [--stats rebuild.json]
-    → 標準出力に報告（Markdown）。関門を通らなければ、終了コード 1
+  python3 hts/rev_verify.py pack <国> <もとのリリース（コアと小包）> <新しいコアと小包> <新しい版.json.gz> --bin <zeiban> --wasm <zeiban.wasm> [--stats rebuild.json] [--hold hold.txt]
+    → 標準出力に報告（Markdown）。関門を通らなければ、終了コード 1。hold.txt には、人が見るまで公開しないほうがよい理由を書く（空なら、自動で公開してよい）
 """
 import argparse
 import gzip
@@ -23,6 +23,7 @@ import struct
 import subprocess
 import sys
 import zlib
+from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -43,6 +44,7 @@ FIXTURES = [
 ]
 KINDS = {'attribute', 'heading6', 'heading8', 'leaf10'}
 SAME_SCORE = 1e-5                                          # 葉の増減が無いときの、もとの一式との点の差の上限
+MOVED_MAX, GONE_MAX = 0.05, 0.25                            # 自動で公開してよい変化の上限: 替わった葉の割合・1 つの類で消えた葉の割合（米国 2025〜2026 年と EU の改訂 58 組の最大は 0.027・0.11）
 KEEP_MIN, AGREE_MIN = 0.5, 0.8                              # 1 位が保たれた割合・実行ファイルと WASM の 1 位の一致の、下限（大きな壊れを止めるための線）
 KIN_MIN = 0.9                                              # 消えた葉の公式の文で尋ねて、中身を引き継いだ葉が返る割合の下限（kin_lines）
 
@@ -224,6 +226,13 @@ def kin_lines(tree, rows):
     return [(o, kin[o], ', '.join([x for i in [*tree.ancestors(tree.leaf_of[o]), tree.leaf_of[o]] if (x := text(i))][-3:])) for o in sorted(kin)]
 
 
+def too_big(old, new):
+    """配布元のデータの欠けを疑うほど大きい変化 → 理由の並び（空なら、自動で公開してよい）"""
+    old, new = set(old), set(new)
+    n, gone, moved = Counter(c[:2] for c in old), Counter(c[:2] for c in old - new), len(old ^ new) / len(old)
+    return [f'類 {k} の葉が {n[k]} のうち {g} 消えた' for k, g in sorted(gone.items()) if n[k] >= 10 and g / n[k] > GONE_MAX] + ([f'葉の {moved:.1%} が替わった'] if moved > MOVED_MAX else [])
+
+
 def check_pack(a):
     """split.py rebuild で作った改訂の小包の確かめ。もとのリリース（コアと小包）と比べる。上の 1〜5 に加えて:
     コアのファイルがもとのリリースと同じ・小包の印（decode）と語の部品の重み（words）がもとの小包と同じ・両方の版にある番号の、語の部品の節がもとの小包と同じ・消えた葉の公式の文で、その中身を引き継いだ葉が返る（kin_lines）・6 桁をコアが決める小包（コアか小包の目録が decode: hs6）では、6 桁の答えと確度が、もとの小包の答えと 1 文字も違わない。
@@ -295,6 +304,8 @@ def check_pack(a):
             if man.get('q146')
             else f"学習はし直していない。Other の重みと確度の係数は、もとの小包のものを引き継いだ（`hts/split.py rebuild`。`{' '.join(stats.get('strategy', []))}`）。")
     md += ['', note]
+    if a.hold:
+        a.hold.write_text(''.join(f'- {x}\n' for x in too_big(leaves0, leaves)), encoding='utf-8')
     print('\n'.join(md))
     return 1 if bad else 0
 
@@ -346,6 +357,9 @@ def demo():
     assert ja_line({'ja_missing6': [str(i) for i in range(25)]})[0].endswith('19 ほか 5 件）')    # 多いときは頭の 20 件だけ並べる
     other = [dict(o, codes=['b'] * 5) for o in outs]
     assert compare(outs, other, False)[0] == 0.0 and compare(outs, other, False)[2]
+    few = [f'{c:02d}{i:08d}' for c in (1, 2) for i in range(200)]
+    assert too_big(few, few) == [] and too_big(few, few[3:] + ['0100009999']) == [] and too_big(few, few[:200]) == ['類 02 の葉が 200 のうち 200 消えた', '葉の 50.0% が替わった']
+    assert len(too_big(few + ['0300000001'] * 1, few)) == 0 and too_big(few, few + [f'03{i:08d}' for i in range(30)]) == ['葉の 7.5% が替わった']      # 葉の少ない類が消えただけなら止めない
     print('demo ok')
 
 
@@ -366,6 +380,7 @@ def main():
     k.add_argument('--bin', type=Path, required=True)
     k.add_argument('--wasm', type=Path, required=True)
     k.add_argument('--stats', type=Path, help='split.py rebuild の出力（JSON）')
+    k.add_argument('--hold', type=Path, help='自動で公開しないほうがよい理由を書くファイル')
     a = ap.parse_args()
     sys.exit(demo() if a.cmd == 'demo' else check(a) if a.cmd == 'check' else check_pack(a))
 
