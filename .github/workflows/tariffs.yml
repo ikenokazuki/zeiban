@@ -1,0 +1,37 @@
+name: tariffs
+
+# 公開ずみの国の小包の一覧 tariffs.json（hts/pack_index.py）を、いちばん新しい本体のリリースに置く。pip・npm の update が、入っている小包より新しいものを探すのに使う。
+# 置くのは、wheels.yml が小包を出し終えたあと（公開ずみの pip・npm の包みで動くことを確かめてある）と、リリースを取り下げたとき。手でも動かせる。
+# 中身が変わらなければ、何もしない
+on:
+  workflow_call:
+  release:
+    types: [unpublished, deleted]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  list:
+    runs-on: ubuntu-latest
+    concurrency: tariffs
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+      - name: Make the list and put it on the latest release
+        shell: bash
+        run: |
+          python3 hts/pack_index.py demo
+          gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" > releases.json
+          python3 hts/pack_index.py < releases.json > tariffs.json
+          URL="https://github.com/$GH_REPO/releases/latest/download/tariffs.json"
+          if curl -fsSL "$URL" | cmp -s - tariffs.json; then echo "変わっていない"; exit 0; fi
+          TAG=$(gh release view --json tagName -q .tagName)
+          gh release upload "$TAG" tariffs.json --clobber
+          curl -fsSL --retry 6 --retry-all-errors "$URL" | cmp - tariffs.json
+          echo "一覧を $TAG に置いた: $URL" >> "$GITHUB_STEP_SUMMARY"

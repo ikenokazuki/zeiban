@@ -922,8 +922,8 @@ GitHub のランナーで、同じ公開の入力 `64` 件を、実行系ごと�
 | `releases/` | 関税率表の版ごとの JSON（gzip）と、索引 `index.json`（版の名前・日付・sha256・葉の数・型）。EU の表は `releases/eu/`。リリースのファイルの sha256 は `releases/zeiban-<タグ>.sha256`（パッケージを組むときに照らす） |
 | `diffs/` | となり合う版の差分（増えた葉・消えた葉・文が変わった葉・消えた葉の行き先・型） |
 | `bulletins/` | 税関の公報から抜き出した、判例の取り消し・変更の告示 |
-| `hts/` | `tree.py`（JSON から木を作る）・`rev_diff.py`（差分）・`rev_remap.py`（正解の付け替え）・`rev_update.py`（再学習なし版更新）・`rev_verify.py`（組み立て直した一式の確かめ）・`split.py`（コアと国の小包に分ける・改訂の小包）・`words.py`（語の部品をコアと小包に入れる）・`pack_core.py`（コアを配布の形に縮める・戻す）・`eu_tree.py`（EU の表を取って木にする・EU の見張り）・`watch.py`（版の見張り）・`bulletin.py`（公報の見張り）・`ja_labels.py`（日本の関税率表の品名。表は `ja/hs6_ja.json`）・`ja_verify.py`（日本語の欄の確かめ） |
-| `.github/workflows/` | 見張りの定期実行（米国の版は毎日、EU の表・公報・日本の関税率表は毎週）と、改訂の小包の作り直し・パッケージの組み立て・デモページの公開 |
+| `hts/` | `tree.py`（JSON から木を作る）・`rev_diff.py`（差分）・`rev_remap.py`（正解の付け替え）・`rev_update.py`（再学習なし版更新）・`rev_verify.py`（組み立て直した一式の確かめ）・`split.py`（コアと国の小包に分ける・改訂の小包）・`words.py`（語の部品をコアと小包に入れる）・`pack_core.py`（コアを配布の形に縮める・戻す）・`eu_tree.py`（EU の表を取って木にする・EU の見張り）・`watch.py`（版の見張り）・`pack_index.py`（公開ずみの小包の一覧 `tariffs.json`。`update` が見る）・`bulletin.py`（公報の見張り）・`ja_labels.py`（日本の関税率表の品名。表は `ja/hs6_ja.json`）・`ja_verify.py`（日本語の欄の確かめ） |
+| `.github/workflows/` | 見張りの定期実行（米国の版は毎日、EU の表・公報・日本の関税率表は毎週）と、改訂の小包の作り直し・パッケージの組み立て・公開ずみの小包の一覧・デモページの公開 |
 
 道具の自己確認:
 
@@ -937,6 +937,7 @@ python3 hts/words.py demo
 python3 hts/pack_core.py demo
 python3 hts/huff8.py
 python3 hts/eu_tree.py demo
+python3 hts/pack_index.py demo
 python3 hts/bulletin.py demo
 python3 hts/ja_labels.py demo
 python3 hts/ja_verify.py demo

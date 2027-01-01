@@ -390,6 +390,8 @@ jobs:
           mv zeiban zeiban-linux-x86_64 && chmod +x zeiban-linux-x86_64
           sha256sum zeiban-linux-x86_64 | tee zeiban-linux-x86_64.sha256
           gh release upload "$CORE_RELEASE" zeiban-linux-x86_64 zeiban-linux-x86_64.sha256 --clobber
+          # pip・npm の update は、公開ずみの小包の一覧を、いちばん新しいリリースから取る。最後のジョブ list が作り直すまでは、いまの一覧を引き継ぐ（無いと、そのあいだ取れない）
+          if curl -fsSLO "https://github.com/$GH_REPO/releases/latest/download/tariffs.json"; then gh release upload "$CORE_RELEASE" tariffs.json --clobber; fi
           gh release edit "$CORE_RELEASE" --draft=false --latest
           echo "公開した: https://github.com/$GH_REPO/releases/tag/$CORE_RELEASE" >> "$GITHUB_STEP_SUMMARY"
 
@@ -778,6 +780,15 @@ jobs:
           if npm view "$PKG@$NPM_V" version > /dev/null 2>&1; then echo "$PKG@$NPM_V は npm にもう在る。何もしない"; exit 0; fi
           npm publish --tag latest --access public
           echo "npm に $PKG@$NPM_V を公開した。" >> "$GITHUB_STEP_SUMMARY"
+
+  # 公開ずみの小包の一覧（pip・npm の update が見る）に、いま出したものを載せる
+  list:
+    name: List the published tariff packs
+    needs: [publish-npm, rev-pypi, rev-npm]
+    if: ${{ !cancelled() && !failure() && (needs.publish-npm.result == 'success' || needs.rev-npm.result == 'success') }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/tariffs.yml
 
   # watch.yml が起動した改訂の公開の失敗は、誰にもメールが届かないので、issue で知らせる
   rev-report:
