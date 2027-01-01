@@ -511,5 +511,14 @@
   "source": "USITC reststop/exportList",
   "leaves": 19926,
   "kind": "A"
+ },
+ {
+  "name": "2027HTSBasic",
+  "date": "2026-12-31",
+  "file": "2027HTSBasic.json.gz",
+  "sha256": "2da1625d9b3271300fa23f72c173c3ef4afb370399c83958b43ca3e4d1bd1c4b",
+  "source": "USITC reststop/exportList",
+  "leaves": 19984,
+  "kind": "C"
  }
 ]
