@@ -82,10 +82,10 @@ jobs:
         run: python3 hts/ref_revoke.py demo
       - name: もとの参照データベース（コードの最新のリリース）
         run: |
-          BASE=$(gh release list --exclude-drafts --exclude-pre-releases --json tagName -q '[.[].tagName | select((contains("-hts-") or contains("-ref-")) | not)][0]')
+          BASE=$(gh release list --limit 1000 --exclude-drafts --exclude-pre-releases --json tagName -q '[.[].tagName | select((contains("-hts-") or contains("-ref-")) | not)][0]')
           test -n "$BASE"
           gh release download "$BASE" -D base -p zeiban-ref.sqlite -p NOTICE.ref-pack.txt
-          PUBLISHED=$(gh release list --exclude-drafts --json tagName -q "[.[].tagName | select(startswith(\"$BASE-ref-\"))][0]")
+          PUBLISHED=$(gh release list --limit 1000 --exclude-drafts --json tagName -q "[.[].tagName | select(startswith(\"$BASE-ref-\"))][0]")
           # 公開済みの参照データベースの版があれば取る（その版が外した判例で、B の issue を閉じてよいか・作り直しが要るかを決める）
           if [ -n "$PUBLISHED" ]; then
             gh release download "$PUBLISHED" -D pub -p zeiban-ref.sqlite

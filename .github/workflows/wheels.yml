@@ -541,6 +541,7 @@ jobs:
       mode: ${{ steps.m.outputs.mode }}
       pkg: ${{ steps.m.outputs.pkg }}
       env: ${{ steps.m.outputs.env }}
+      newest: ${{ steps.code.outputs.newest }}
     defaults:
       run:
         shell: bash
@@ -569,13 +570,17 @@ jobs:
           cat "$GITHUB_OUTPUT"
       # 改訂のリリースには実行ファイルが入っていないので、GitHub の「Latest」の印は、コードの版（`-hts-` でない最新のリリース）に残す。
       # 下書きを画面で公開すると、既定で改訂のほうに印が付くので、ここで戻す。
+      # PyPI と npm に出すのは、そのコードの版の改訂だけ（前の版の分まで npm に出すと、npm の latest が前の版に戻る）。前の版の分は、確かめて、update が見る一覧にだけ載せる。
       - name: Keep the Latest mark on the code release
-        if: ${{ github.event_name == 'release' }}
+        id: code
+        env:
+          BASE: ${{ steps.v.outputs.base }}
         run: |
-          CODE=$(gh release list --exclude-drafts --exclude-pre-releases --json tagName -q '[.[].tagName | select((contains("-hts-") or contains("-ref-")) | not)][0]')
-          test -n "$CODE"
-          gh release edit "$CODE" --latest
-          echo "Latest の印: $CODE"
+          CODE=$(gh release list --limit 1000 --exclude-drafts --exclude-pre-releases --json tagName -q '.[].tagName' | python3 hts/rev_pkg.py bases | python3 -c "import json, sys; print(json.load(sys.stdin)[0])")
+          if [ "$GITHUB_EVENT_NAME" = release ]; then gh release edit "$CODE" --latest; fi
+          if [ "$BASE" = "$CODE" ]; then NEWEST=true; else NEWEST=false; fi
+          echo "newest=$NEWEST" | tee -a "$GITHUB_OUTPUT"
+          echo "いちばん新しい本体: $CODE"
       # npm の包み（zeiban.mjs・package.json・README）は、もとの版のコードのものを使う。wasm も、もとの版のリリースのもの
       - uses: actions/checkout@v6
         with:
@@ -709,6 +714,7 @@ jobs:
           NPM_V: ${{ steps.v.outputs.npm }}
           HTS: ${{ steps.v.outputs.hts }}
           DRY: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          NEWEST: ${{ steps.code.outputs.newest }}
           PKG: ${{ steps.m.outputs.pkg }}
           MODE: ${{ steps.m.outputs.mode }}
         run: |
@@ -722,6 +728,7 @@ jobs:
             echo "| npm | ${PKG} | \`${NPM_V}\` |"
             echo
             if [ "$DRY" = "true" ]; then echo "dry_run: 組んで確かめただけで、公開していない。"; fi
+            if [ "$NEWEST" = "false" ]; then echo "前の本体の分なので、PyPI と npm には出さない。"; fi
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v6
         with:
@@ -735,7 +742,7 @@ jobs:
   rev-pypi:
     name: Publish the revision bundle to PyPI
     needs: rev
-    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+    if: ${{ needs.rev.outputs.newest == 'true' && !inputs.dry_run }}
     runs-on: ubuntu-latest
     environment: ${{ needs.rev.outputs.env }}      # 小包の改訂は pypi-tariff-<国>、1 つの一式の改訂は pypi-bundle
     permissions:
@@ -754,7 +761,7 @@ jobs:
   rev-npm:
     name: Publish the revision bundle to npm
     needs: rev
-    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+    if: ${{ needs.rev.outputs.newest == 'true' && !inputs.dry_run }}
     runs-on: ubuntu-latest
     environment: npm
     permissions:
@@ -788,8 +795,8 @@ jobs:
   # 公開ずみの小包の一覧（pip・npm の update が見る）に、いま出したものを載せる
   list:
     name: List the published tariff packs
-    needs: [publish-npm, rev-pypi, rev-npm]
-    if: ${{ !cancelled() && !failure() && (needs.publish-npm.result == 'success' || needs.rev-npm.result == 'success') }}
+    needs: [publish-npm, rev, rev-pypi, rev-npm]
+    if: ${{ !cancelled() && !failure() && !inputs.dry_run && (needs.publish-npm.result == 'success' || needs.rev.result == 'success') }}
     permissions:
       contents: write
     uses: ./.github/workflows/tariffs.yml
@@ -797,7 +804,7 @@ jobs:
   # watch.yml が起動した改訂の公開の失敗は、誰にもメールが届かないので、issue で知らせる
   rev-report:
     name: Report a failed revision release
-    needs: [rev, rev-pypi, rev-npm]
+    needs: [rev, rev-pypi, rev-npm, list]
     if: ${{ failure() && github.actor == 'github-actions[bot]' }}
     runs-on: ubuntu-latest
     permissions:

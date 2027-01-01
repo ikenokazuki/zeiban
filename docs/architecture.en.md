@@ -216,6 +216,7 @@ The core (the 24-layer reader and the 2-, 4- and 6-digit nodes) stays frozen; fr
 | Checks (`hts/rev_verify.py pack`) | the core is unchanged, the leaves equal the new tree, the executable and WebAssembly agree, the 6-digit answers and confidence match the previous pack exactly (the core decides them), the official wording of a removed line returns the line that inherited from it (at least 90% of the time), and more; it also reports how many 10-digit first answers are kept | the same |
 
 - **The core does not change.** A revision rebuilds only that tariff's pack (`tariff-<name>.json`, `.bin`). If every check passes and the change is not too large (at most 5% of the leaves changed, and no chapter lost more than 25% of its leaves), the release (`<base version>-hts-<schedule version>`) is published right away; a larger change stays a draft, and a person decides. On publishing, `.github/workflows/wheels.yml` puts `zeiban-tariff-<name>` `<base version>.post<n>` on PyPI and publishes `<major>.<minor>.<n>` to npm directly via Trusted Publishing.
+- **Earlier versions keep getting new packs too.** The base versions are the newest core release and every core release from `v0.14.0` on, which can use `update` (above; `hts/rev_pkg.py bases`). Each is checked with the executable and WebAssembly of its own release and with the pip and npm packages of that version. Packs for earlier versions go only to GitHub releases and `tariffs.json`, not to PyPI or npm.
 
 ## Differences from v0.7.x
 

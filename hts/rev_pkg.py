@@ -3,6 +3,8 @@
 #   python3 hts/rev_pkg.py check 2026HTSRev24                  → 入っている zeiban と zeiban-bundle で、関税表の版と応答の形を確かめる（1 つの一式の版）
 #   python3 hts/rev_pkg.py check-pack us 2026HTSRev25          → 入っている zeiban と zeiban-tariff-<国> で、同じく（コアと小包の版。v0.8.0 から）
 #   python3 hts/rev_pkg.py next v0.13.1                      → 本体の次の版の番号が、npm に出した改訂の小包より新しいか（古ければ止まる）
+#   gh release list --limit 1000 --exclude-drafts --exclude-pre-releases --json tagName -q '.[].tagName' | python3 hts/rev_pkg.py bases
+#                                                            → 改訂の小包を作る本体のリリース（JSON）。頭がいちばん新しい本体
 #   python3 hts/rev_pkg.py demo
 # 版の番号の決まり（関税表の版 YYYY HTS RevNN を、YYYY と 3 桁の NN をつないだ数 n にする。Basic は 000）:
 #   PyPI の zeiban-bundle: <もとの版>.post<n>   例 0.6.2.post2026024（もとの版より新しく、次の版より古い。pip は自動で新しいほうを入れる）
@@ -14,6 +16,7 @@ import json
 import re
 import sys
 
+UPDATE_FROM = (0, 14, 0)                                   # update（更新しなくても最新の関税表で答える）が使える、いちばん古い本体
 TAG = re.compile(r'^v(\d+\.\d+\.\d+)-hts-((\d{4})HTS(?:Basic|Rev(\d{1,3}))|XI-(20\d{6}))$')
 
 
@@ -24,6 +27,13 @@ def versions(tag):
     base, hts, year, rev, xi = m.groups()
     n = xi or f'{year}{int(rev or 0):03d}'
     return {'base': f'v{base}', 'hts': hts, 'tariff': 'eu' if xi else 'us', 'pypi': f'{base}.post{n}', 'npm': f"{base.rsplit('.', 1)[0]}.{n}"}
+
+
+def bases(tags):
+    """公開ずみのリリースのタグ → 改訂の小包を作る本体。いちばん新しい本体（PyPI・npm にも出す）と、update が使える前の本体の全部（GitHub のリリースにだけ置く）。"""
+    num = lambda v: tuple(map(int, v[1:].split('.')))
+    core = sorted((t for t in tags if re.fullmatch(r'v\d+\.\d+\.\d+', t)), key=num, reverse=True)
+    return core[:1] + [v for v in core[1:] if num(v) >= UPDATE_FROM]
 
 
 def stale(tag, published):
@@ -95,6 +105,8 @@ def demo():
     a, b, c = (versions(t)['pypi'] for t in ('v0.6.2-hts-2026HTSRev9', 'v0.6.2-hts-2026HTSRev24', 'v0.6.2-hts-2027HTSBasic'))
     assert num(a) < num(b) < num(c) and num('0.6.2') < num(a) and num(c)[:3] < num('0.6.3')
     assert stale('v0.13.1', ['0.12.2026024', '0.13.0', '0.13.2026025', '0.13.0-hts.1']) == ['0.13.2026025'] and not stale('v0.14.0', ['0.13.0', '0.13.2026025']) and not stale('v0.13.1', ['0.13.0'])
+    revs = ['v0.13.0-hts-2027HTSRev1', 'v0.9.0', 'v0.13.0-ref-v60n42', 'v0.13.0', 'v0.10.0']
+    assert bases(revs) == ['v0.13.0'] and bases(['v0.14.0', *revs]) == ['v0.14.0'] and bases(['v0.14.1', 'v0.15.0', 'v0.14.0', *revs]) == ['v0.15.0', 'v0.14.1', 'v0.14.0']
     print('demo ok')
 
 
@@ -108,7 +120,9 @@ if __name__ == '__main__':
         check_pack(sys.argv[2], sys.argv[3])
     elif cmd == 'next':
         next_ok(sys.argv[2])
+    elif cmd == 'bases':
+        print(json.dumps(bases(sys.stdin.read().split())))
     elif cmd == 'demo':
         demo()
     else:
-        raise SystemExit(__doc__ or '使い方: rev_pkg.py versions <タグ> | check <関税表の版> | check-pack <国> <版> | next <タグ> | demo')
+        raise SystemExit(__doc__ or '使い方: rev_pkg.py versions <タグ> | check <関税表の版> | check-pack <国> <版> | next <タグ> | bases | demo')

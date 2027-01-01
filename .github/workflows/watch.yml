@@ -4,6 +4,7 @@ name: watch
 #   米国（ジョブ watch、毎日）: USITC の版の一覧を見て、新しい版の JSON を releases/ に、差分を diffs/ に保存する。
 #   EU（ジョブ eu-watch、毎週月曜と 1 月 2 日）: HMRC の Trade Tariff API の北アイルランド版を取り直し、商品の行が変わっていれば releases/eu/ と diffs/eu/ に保存する。
 #   商品の行が変わった版（型 B・C）では、ジョブ rebuild が学習し直さずに組み立て直し、確かめを通ったものを「下書き」のリリースに置く。
+#     もとにする本体は、いちばん新しい本体と、update（更新しなくても最新の関税表で答える）が使える前の本体の全部（hts/rev_pkg.py の bases）。
 #     見張り（定時の実行）が見つけた小包の改訂で、変化が大きすぎないもの（hts/rev_verify.py の too_big）は、そのまま公開し、wheels.yml を起動して PyPI と npm に出す。
 #     変化が大きいもの・手で頼んだ組み立て直し・1 つの一式の形は、下書きのまま置き、公開するかどうかは人が決める。
 #     もとのリリースがコアと国の小包の形（v0.8.0 から）なら、その国の小包だけを作り直す（hts/split.py rebuild → hts/rev_verify.py pack）。コアは変えない。
@@ -118,7 +119,7 @@ jobs:
           url=$(gh issue create --title "EU の関税表（北アイルランド版）の改訂 ${NEW}: 商品の行が変わった（型 ${KIND}）" --body-file summary.md)
           echo "issue=${url}" >> "$GITHUB_OUTPUT"
 
-  # 組み立て直す版の並び（手で入れた版、米国・EU の見張りの型 B・C の版）
+  # 組み立て直す版（手で入れた版、米国・EU の見張りの型 B・C の版）と、もとにする本体（hts/rev_pkg.py の bases）の並び
   targets:
     needs: [watch, eu-watch]
     if: ${{ !cancelled() }}
@@ -126,8 +127,11 @@ jobs:
     outputs:
       list: ${{ steps.t.outputs.list }}
     steps:
+      - uses: actions/checkout@v4
       - id: t
+        shell: bash            # 明示すると pipefail が付く（付けないと、gh の失敗が隠れて、組み立て直す本体が無いことになる）
         env:
+          GH_TOKEN: ${{ github.token }}
           MANUAL: ${{ inputs.rebuild }}
           US_NEW: ${{ needs.watch.outputs.new }}
           US_KIND: ${{ needs.watch.outputs.kind }}
@@ -135,6 +139,7 @@ jobs:
           EU_NEW: ${{ needs.eu-watch.outputs.new }}
           EU_ISSUE: ${{ needs.eu-watch.outputs.issue }}
         run: |
+          gh release list --limit 1000 --exclude-drafts --exclude-pre-releases --json tagName -q '.[].tagName' | python3 hts/rev_pkg.py bases > bases.json
           python3 - <<'EOF' >> "$GITHUB_OUTPUT"
           import json, os
           e = os.environ
@@ -145,7 +150,7 @@ jobs:
               t.append({'new': e['US_NEW'], 'issue': e.get('US_ISSUE', '')})
           if e.get('EU_NEW'):
               t.append({'new': e['EU_NEW'], 'issue': e.get('EU_ISSUE', '')})
-          print('list=' + json.dumps(t))
+          print('list=' + json.dumps([{**x, 'base': b, 'newest': not i} for x in t for i, b in enumerate(json.load(open('bases.json')))]))
           EOF
 
   rebuild:
@@ -168,6 +173,8 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       NEW: ${{ matrix.target.new }}
+      BASE: ${{ matrix.target.base }}
+      NEWEST: ${{ matrix.target.newest }}   # いちばん新しい本体か。前の本体の分は、update（更新しなくても最新の関税表で答える）のためのもので、PyPI と npm には出さない
       ISSUE: ${{ matrix.target.issue }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
@@ -187,22 +194,22 @@ jobs:
           python3 hts/split.py demo
           python3 hts/pack_core.py demo
           python3 hts/words.py demo
-      - name: もとのリリース（学習した最新のリリース）
+      - name: もとのリリース
         run: |
           if [[ "$NEW" =~ ^[0-9]{4}HTS[A-Za-z0-9]{1,12}$ ]]; then T=us; TREE="releases/$NEW.json.gz"
           elif [[ "$NEW" =~ ^XI-20[0-9]{6}$ ]]; then T=eu; TREE="releases/eu/$NEW.json.gz"
           else echo "版の名前の形が違う: $NEW"; exit 1; fi
           test -f "$TREE"
-          BASE=$(gh release list --exclude-drafts --exclude-pre-releases --json tagName -q '[.[].tagName | select((contains("-hts-") or contains("-ref-")) | not)][0]')
           if gh release view "$BASE" --json assets -q '.assets[].name' | grep -qx 'tariff-us.json'; then MODE=pack; else MODE=bundle; fi
-          { echo "T=$T"; echo "TREE=$TREE"; echo "BASE=$BASE"; echo "MODE=$MODE"; echo "TAG=$BASE-hts-$NEW"; } >> "$GITHUB_ENV"
+          { echo "T=$T"; echo "TREE=$TREE"; echo "MODE=$MODE"; echo "TAG=$BASE-hts-$NEW"; } >> "$GITHUB_ENV"
           echo "もとのリリース $BASE（形 $MODE）・国 $T・木 $TREE"
           if [ "$MODE" = bundle ] && [ "$T" = eu ]; then
             echo "SKIP=1" >> "$GITHUB_ENV"
             echo "EU の小包は、コアと小包の形のリリース（v0.8.0 から）がもとのときだけ作る。$BASE は前の 1 つの一式の形なので作らない。" | tee -a "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          gh release download "$BASE" -D rt -p zeiban.wasm
+          gh release download "$BASE" -D rt -p zeiban.wasm -p zeiban-linux-x86_64
+          chmod +x rt/zeiban-linux-x86_64
           if [ "$MODE" = pack ]; then
             gh release download "$BASE" -D base -p zeiban.bin -p zeiban.json -p tokenizer.json -p bmx-tokenizer.json -p 'tariff-*.json' -p 'tariff-*.bin'
           else
@@ -219,16 +226,13 @@ jobs:
           else
             python3 hts/rev_update.py update base "releases/$OLD.json.gz" "$TREE" out --strategy blend | tee stats.json
           fi
-      - name: 実行ファイル
-        if: env.SKIP != '1'
-        run: cargo build --release --locked --manifest-path rs/Cargo.toml
       - name: 確かめ
         if: env.SKIP != '1'
         run: |
           if [ "$MODE" = pack ]; then
-            python3 hts/rev_verify.py pack "$T" base out "$TREE" --bin rs/target/release/zeiban --wasm rt/zeiban.wasm --stats stats.json --hold hold.txt | tee report.md
+            python3 hts/rev_verify.py pack "$T" base out "$TREE" --bin rt/zeiban-linux-x86_64 --wasm rt/zeiban.wasm --stats stats.json --hold hold.txt | tee report.md
           else
-            python3 hts/rev_verify.py check base out "$TREE" --bin rs/target/release/zeiban --wasm rt/zeiban.wasm --stats stats.json | tee report.md
+            python3 hts/rev_verify.py check base out "$TREE" --bin rt/zeiban-linux-x86_64 --wasm rt/zeiban.wasm --stats stats.json | tee report.md
           fi
           cat report.md >> "$GITHUB_STEP_SUMMARY"
       - name: 下書きのリリース
@@ -247,7 +251,9 @@ jobs:
           if [ "$(gh release view "$TAG" --json isDraft -q .isDraft 2>/dev/null)" = "true" ]; then gh release delete "$TAG" --yes; fi   # 前に作った下書きは作り直す。公開済みなら、下の create が止まる
           { cat report.md; echo; echo "$WHAT"; } > notes.md
           # パッケージの版（hts/rev_pkg.py）。公開すると wheels.yml が PyPI と npm に出すので、利用者向けの入れ方をリリースの文に、持ち主向けの手順を報告に足す
-          if python3 hts/rev_pkg.py versions "$TAG" > v.json; then
+          if [ "$NEWEST" = false ]; then
+            { echo; echo "\`${BASE}\` を、パッケージを更新せずに使っている人（\`update\`）のための小包。PyPI と npm には出さない。"; } | tee -a report.md >> notes.md
+          elif python3 hts/rev_pkg.py versions "$TAG" > v.json; then
             PYPI_V=$(python3 -c "import json; print(json.load(open('v.json'))['pypi'])")
             NPM_V=$(python3 -c "import json; print(json.load(open('v.json'))['npm'])")
             if [ -n "$PKG" ]; then
@@ -271,11 +277,11 @@ jobs:
           else
             gh release edit "$TAG" --draft=false --latest=false
             gh workflow run wheels.yml --ref "$GITHUB_REF_NAME" -f revision="$TAG"
-            echo "リリース $TAG を公開した。PyPI と npm には wheels.yml が出す。" > done.md
+            echo "リリース $TAG を公開した。PyPI・npm（いちばん新しい本体の分だけ）と、update が見る一覧には、wheels.yml が出す。" > done.md
           fi
           cat done.md >> "$GITHUB_STEP_SUMMARY"
           if [ -n "$ISSUE" ]; then gh issue comment "$ISSUE" --body-file done.md; fi
       - name: 失敗の知らせ
         if: failure() && env.ISSUE != ''
         run: |
-          gh issue comment "$ISSUE" --body "組み立て直しか公開が途中で止まった: ${RUN_URL}"
+          gh issue comment "$ISSUE" --body "組み立て直しか公開が途中で止まった（もとの本体 ${BASE}）: ${RUN_URL}"
