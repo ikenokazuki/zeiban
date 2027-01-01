@@ -253,9 +253,11 @@ def join(core_dir: Path, tariff: str, out: Path) -> dict:
     nn = cman['n_nodes'] + pman['n_fine']
     base = sum(nn[:3])
     assert len(core['doc_path']) == nn[4] and (core['doc_path'] == pack['leaf_path'][:, :3]).all(), 'コアの文書と小包の葉の道筋が合わない'
+    if 'node' in core and 'node4' in pack:          # コアの節だけが 1 バイトの一式（format 5 から）: 4 ビットにそろえてつなぐ。改訂で要るのは小包の節だけで、コアのファイルは変えない
+        core['node4'], core['node4.n'] = RU.pack_node4(np.stack([RU.quant_int4_vec(v) for v in core.pop('node').reshape(base, -1)]))
     sec = {}
     for k, a in core.items():
-        if k in ('doc_path', 'code6') or k.startswith('w.'):
+        if k in ('doc_path', 'code6', *(('node.s',) if 'node4' in core else ())) or k.startswith('w.'):
             continue
         if k in ('node4', 'node4.n', 'node', 'node.s'):
             a = np.concatenate([a, pack[k]])
@@ -806,6 +808,20 @@ def demo() -> None:
             pack_core.unpack(root / d, root / f'back-{d}', 'tariff-eu')
             assert (root / d / 'tariff-eu.bin').stat().st_size < (root / 'raw/tariff-eu.bin').stat().st_size
             assert all((root / f'back-{d}' / f).read_bytes() == (root / 'raw' / f).read_bytes() for f in ('tariff-eu.bin', 'tariff-eu.json'))
+
+        # コアを作ったときの国の小包（doc_leaf なし）は、コアの節が 1 バイトでも、4 ビットの 1 つの一式に戻せる（米国の改訂の rebuild の 1 歩目）
+        (root / 'us').mkdir()
+        v6 = rng.normal(size=(base_n, 256))
+        q6 = np.round(v6 / np.abs(v6).max(1, keepdims=True) * 127).astype(np.int8)
+        cs, cb, ch = write_sections(root / 'us/zeiban.bin', {**core_sec, 'node': q6, 'node.s': (1 / np.linalg.norm(q6.astype(float), axis=1)).astype(np.float32)})
+        cus = {**cman, 'bytes': cb, 'sha256': ch, 'sections': cs}
+        (root / 'us/zeiban.json').write_text(json.dumps(cus), encoding='utf-8')
+        write_pack(root / 'us', 'us', {'htsRelease': 'US', 'n_nodes': lv_old['n_nodes']}, {k: v for k, v in pack_old.items() if k != 'doc_leaf'}, cus)
+        join(root / 'us', 'us', root / 'one')
+        one = load(root / 'one')[1]
+        assert one['node4'].shape == (base_n + n8 + n10, 128) and 'node' not in one and 'node.s' not in one
+        assert np.array_equal(one['node4'][base_n:], n4_old) and np.array_equal(one['node4.n'][base_n:], n4n_old)
+        assert ((RU.unpack_node4(one['node4'][:base_n]) * one['node4.n'][:base_n, None] * v6).sum(1) / np.linalg.norm(v6, axis=1) > 0.98).all()
 
         # 1. 同一木での rebuild: tariff-eu.bin がバイト列まで一致し、q146 を保持・旧 nodeBias を除去
         out1 = root / 'out1'
