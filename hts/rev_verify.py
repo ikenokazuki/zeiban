@@ -44,6 +44,7 @@ FIXTURES = [
 KINDS = {'attribute', 'heading6', 'heading8', 'leaf10'}
 SAME_SCORE = 1e-5                                          # 葉の増減が無いときの、もとの一式との点の差の上限
 KEEP_MIN, AGREE_MIN = 0.5, 0.8                              # 1 位が保たれた割合・実行ファイルと WASM の 1 位の一致の、下限（大きな壊れを止めるための線）
+KIN_MIN = 0.9                                              # 消えた葉の公式の文で尋ねて、中身を引き継いだ葉が返る割合の下限（kin_lines）
 
 
 def section(raw, s):
@@ -212,9 +213,20 @@ def word_rows(d, man, leaves):
     return out
 
 
+def kin_lines(tree, rows):
+    """分かれた行の確かめの問い: 消えた葉 → (葉, その中身を引き継いだ葉の集まり, 公式の道筋の文の下の 3 段)。rows は split.py rebuild の stats の rows（増えた番号 → もとの番号・跡継ぎか・足した定数）。
+    もとの小包がその葉を返す文なら、新しい小包は引き継いだ葉を返すはず。文だけから作った行が強すぎると、まわりの具体的な行に取られて、ここで落ちる。"""
+    kin = {}
+    for c, (o, main, _) in rows.items():
+        if main and len(c) == 10:
+            kin.setdefault(o, set()).add(c)
+    text = lambda i: ' '.join(tree.nodes[i].text.split()).strip(' :')
+    return [(o, kin[o], ', '.join([x for i in [*tree.ancestors(tree.leaf_of[o]), tree.leaf_of[o]] if (x := text(i))][-3:])) for o in sorted(kin)]
+
+
 def check_pack(a):
     """split.py rebuild で作った改訂の小包の確かめ。もとのリリース（コアと小包）と比べる。上の 1〜5 に加えて:
-    コアのファイルがもとのリリースと同じ・小包の印（decode）と語の部品の重み（words）がもとの小包と同じ・両方の版にある番号の、語の部品の節がもとの小包と同じ・6 桁をコアが決める小包（コアか小包の目録が decode: hs6）では、6 桁の答えと確度が、もとの小包の答えと 1 文字も違わない。
+    コアのファイルがもとのリリースと同じ・小包の印（decode）と語の部品の重み（words）がもとの小包と同じ・両方の版にある番号の、語の部品の節がもとの小包と同じ・消えた葉の公式の文で、その中身を引き継いだ葉が返る（kin_lines）・6 桁をコアが決める小包（コアか小包の目録が decode: hs6）では、6 桁の答えと確度が、もとの小包の答えと 1 文字も違わない。
     どちらにも印の無い小包（v0.11.0 までのコアの米国。6 桁も葉の点で決める）は、版の葉の増減で 6 桁も動きうるので、この確かめはしない（1 位が保たれた割合は見る）。"""
     t = a.tariff
     cman0, man0, leaves0 = pack_leaves(a.base, t)
@@ -247,7 +259,10 @@ def check_pack(a):
     native, wasm = [str(a.bin)], ['node', str(ROOT / 'js/zeiban.mjs'), str(a.wasm)]
     n_new, w_new = ask(native, a.new, reqs), ask(wasm, a.new, reqs)
     bad += [f'実行ファイル {x}' for x in sane(n_new, release, tree)] + [f'WASM {x}' for x in sane(w_new, release, tree)]
+    stats = json.loads(a.stats.read_text(encoding='utf-8')) if a.stats else {}
+    up, pk = stats.get('update', {}), stats.get('pack', {})
     keep = diff = agree = six = None
+    asked = kept = 0
     hs6 = 'hs6' in (cman.get('decode'), man.get('decode'))
     if not bad:
         n_base = ask(native, a.base, reqs)
@@ -256,8 +271,13 @@ def check_pack(a):
         keep, diff, b = compare(n_base, n_new, leaves == leaves0)
         agree = sum(x['codes'][0] == y['codes'][0] for x, y in zip(n_new, w_new)) / len(n_new)
         bad += b + ([f'実行ファイルと WASM の 1 位の一致が低い: {agree:.2f}'] if agree < AGREE_MIN else [])
-    stats = json.loads(a.stats.read_text(encoding='utf-8')) if a.stats else {}
-    up, pk = stats.get('update', {}), stats.get('pack', {})
+        if up.get('rows'):
+            old = next(p for p in (ROOT / 'releases' / t / f"{man0['htsRelease']}.json.gz", ROOT / 'releases' / f"{man0['htsRelease']}.json.gz") if p.exists())
+            lines = kin_lines(W.load(old), up['rows'])
+            q = [{'name': x, 'prefix': o[:6], 'tariff': t} for o, _, x in lines]
+            hit = [y['codes'][0] in cs for (o, cs, _), x, y in zip(lines, ask(native, a.base, q), ask(native, a.new, q)) if x['codes'][0] == o] if q else []
+            asked, kept = len(hit), sum(hit)
+            bad += [f'消えた葉の公式の文で、その中身を引き継いだ葉が返る割合が低い: {kept} / {asked}'] if kept < KIN_MIN * asked else []
     sha = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
     fmt = lambda x, f: '—' if x is None else format(x, f)
     md = [f"# 国の小包 {t} の組み立て直し: {man0['htsRelease']} → {release}", '',
@@ -267,6 +287,7 @@ def check_pack(a):
            if man.get('q146', {}).get('docLeafDisabled')
            else f"- コアの BMX の文書 {pk.get('docs_mapped', '—')} 件を、この小包の葉 {pk.get('leaves_with_docs', '—')} 個に付けた"),
           f"- 合成の品 {len(FIXTURES)} 件: {'6 桁の答えと確度はもとの小包と同じ・' if six == 0 else ''}実行ファイルと WASM の 1 位の一致 {fmt(agree, '.0%')}・もとの小包から 1 位が保たれた割合 {fmt(keep, '.0%')}・番号の並びが同じ品での点の差の最大 {fmt(diff, '.2e')}",
+          *([f'- 分かれた行: 消えた葉の公式の文のうち、もとの小包がその葉を返す {asked} 件で、中身を引き継いだ葉が返る {kept} 件'] if asked else []),
           f"- コアはもとのリリースのまま（`zeiban.bin` sha256 `{cman['sha256']}`）",
           f"- `tariff-{t}.bin` {man['bytes']} B・sha256 `{man['sha256']}`", f"- `tariff-{t}.json` sha256 `{sha(a.new / f'tariff-{t}.json')}`"]
     md += ['', '## 通らなかった理由', ''] + [f'- {x}' for x in bad] if bad else []
@@ -311,6 +332,8 @@ def demo():
     recs = [{'htsno': '0101', 'indent': '0'}, {'htsno': '0101.21.00', 'indent': '1', 'units': ['No.']}, {'htsno': '0101.21.00.10', 'indent': '2', 'units': None},
             {'htsno': '', 'indent': '1', 'units': []}, {'htsno': '0101.29.00.10', 'indent': '2', 'units': ['No.', 'kg']}]
     assert tree_units(recs) == {'0101210000': ('No.',), '0101210010': ('No.',), '0101290010': ('No.', 'kg')}      # 無ければ上の行から。上にも無ければ空
+    tree = W.T.parse_export([{'description': '', **r} for r in (recs[0], {**recs[1], 'description': 'Mares'}, {**recs[2], 'description': 'Arabian:'}, {**recs[4], 'description': 'Other', 'indent': '1'})], 'x')
+    assert kin_lines(tree, {'0101210020': ['0101210010', True, 0.0], '0101210030': ['0101210010', False, -4.0], '01012200': ['01012100', True, 0.0], '0101290020': ['0101290010', None, 0.0]}) == [('0101210010', {'0101210020'}, 'Mares, Arabian')]
     ok = {'htsRelease': 'X', 'codes': ['a'] * 5, 'scores': [0.0] * 5, 'confidenceScore': 0.5, 'questions': [{'kind': 'leaf10'}]}
     outs = [dict(ok) for _ in FIXTURES]
     assert sane(outs, 'X', {'a'}) == [] and len(sane(outs, 'Y', {'a'})) == len(FIXTURES) and len(sane(outs, 'X', {'b'})) == len(FIXTURES) and sane(outs[:1], 'X', {'a'})
