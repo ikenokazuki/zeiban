@@ -38,21 +38,21 @@ def fails(kind, f):
 bag = png(300, 300, lambda x, y: (120, 72, 30) if 60 < x < 240 and 120 < y < 270 or 100 < x < 200 and 60 < y <= 120 and not (115 < x < 185 and y > 75) else (255, 255, 255))
 ITEM = {'name': 'Tote', 'tariff': 'us'}
 # この絵の、段ごとの写真のベクトル（PyTorch の計算を、段ごとに最大が 127 になる整数に丸めたもの。5 x 256 個）。どの OS・CPU でも、これとほぼ同じ向きになること
-# （画像パックの重みを替えたら、作り直す。いまの値は v0.13.0 の vision.bin のもの）
+# （画像パックの重みを替えたら、作り直す。いまの値は v0.14.0 の vision.bin のもの）
 WANT = base64.b64decode(
-    'AxwQ+gbxAwz9CwTZ5e/5+gMV/+UVJDfp9QkbA/T0JA3b/QP+CPoZBf8K8/8TBQH1+Ajg687+JvbdFgri7vPt7fzW+AIPCuTp9/zi8fUV7/nj7O8vBg4B9PcT9fUVDvsa/yb7Ggv5DCDv'
-    '6yT29AMC3t0IDOgI/zYHCPr3/fkA7OzYBBYZ1PoI8ffj4vgSIgb36QIUCBMIJvwLQQn68wH5FcgW1/cGBRwi7f0BCQz68/EPCpcB+wkJEhEOEPv8/+IICwLyEQTNxwXh+Bj9HdoC/DF/'
-    'Hf38CyfrCgbnBRHp7f8r6uEDBQQSDw3m3vn6JunwACntPRUQ+y7xCengRxX09wAI/P8V/wTq+hMB/g30Bw0FAQL7FP4A6vAAEvf4AQL1GwEODBAL//D3D/r5+fIC7BADBvT4/QQK/wAH'
-    'CP8ECf8G9gfc/vf5/BP2EAT39e0JDgb/+g4I/wzj/wwBEvv1Ahz7//b5+wYy/gzzAwP/AwT5AA8E+//zFxAC+f/3APAG5QUF/BMK6QsO/BX17/Xo9gnyCP7++gD/BAkGAf73/Af5/e74'
-    '+/AJBQUNEQQC/BT4AugM/gf19fADBPEM8/gSFu/xAw8LC/7rCAnzAhb9APkG/fkF7QT+7AUBDP0B9fEE/wHf6f3vAAD+BAAPBgr6CguBC/gFM+wL7PgJC/MK/PlcG6EkExMT1Mf57zLv'
-    '9Pb3IA397ksD0Ln8HMAEuQIQ1QkoEQL3NxMWJdpiRgMqPPINNQQo1ffJ+xr4CxgU6K7g2wYw6uH5/yDryhkr5e8T3+lQ8A380yH7y+z2/gza1OL12xgGSiL70AJEHgrkG9j5BfoKHje8'
-    '5Afp3kAfBwEKNfkW/AMe6gf8zOQGwjQP9icKTAAl7QAK5vAnAyjr99wAFeIiy9wjEDZs1f7jDQfB+sUE0TgT9xsnCRMmqDwRIfcaLPwBFQcURu4ZBAI2L/cx/j70yiUlKhi9Cf/1zjLt'
-    '5hpB+Pbo9dvX/A80Hc0ODUvdHOfmBuIigf/tBevI8RwUDvcYG/EI9dgTEyYOEfv45Qre9x4BEwHrFBf4/Rfs+TPMBwnf4e32HfUWLRQK8vAPDirD4xwL8P785QXo8B76Fx/0D+gF5foi'
-    'EuQFFxsB5/vh8BD2+yP9FyPt6f/tEgrp/Ovo3v8OCPXs9uYOFCwLD+sC8/32Ag36Gf7Z9ufkCOUD4g392PsF8xHz+Qb6//Xz/xAPAAn/+QEU+xr96wD47vvqFAMB5wUVE+Ub4+0NxtgJ'
-    'GvPvGQ8U//sPBQv+DfLYAS8Q8/fwGw8vDwcA9QDv9RUCDvd/9P//3wAI0dQF/BYSGQMK/hDmLwD29w0Q/RQGAAUF6BwQ/BEUBg4MBvX++MXfBtdbCin2/Sw05RtG1vEBIgkP/sm4uurs'
-    'DM4IHQoM9+wdHRjC590C4wPaIvvl1RLa6jFB+cwj1ff6wD49ItIG5fgE6hQF5B7/EDLKAQoSGCYnthT95BMEPglQBf/t9+b68+nb7DohH/9I/90M5egb3/7jrgzfziA4Cyg90wXjE9kI'
-    'LtjiPesNDBjky/foDgPpJwkOI/bbOAZ/FuQL5A4SIBvxKAsa6vjGAQ8v29MGtgo0tNr6JMwJ/tAg2CrlAwvtGrYiBQ733BHi6LLG+fTu/jnp8gXt4PsbHukVHOYszBcT9c7xoxsZMCwI'
-    'ySrpz9Po8dPgLO4VIOwMAAcr+Oo='
+    '/iUL+P36EQ/7Ef7a4PP79foQ8+ITOzjr8/4hBfXpKwvVBwkC/f0dAAEO7wIZCQLu9wnm674AHe/dFwju5fLo8QPR6foSDt7q/e/m7/Md5P3m6/EoBBEA9QMX8uwVFvkb+yoBGAD3Fir4'
+    '8xn7/QMA4N8NA/QFB0UJAfTvBgT96uTdChEX0vAA7Pzo5/0WM/v/8wIQBgoGIvsPSQUB+AD8HcAa0e0Q+hYs7PcDFg4EA+0P+4n//ggEFw8bDu/4AN8MEA/1BQXKxgjh+iD1Hdfv/jx/'
+    'KP/9CSvlEgjmBwrT8vos6dUHBv8RCBPm0gD+IuP6BivuRB0F+y/zFPHkVBL4/vYO9QQWAhXn+w/2/gf2FQcB/Qz7Gfj78/4FCvb1CgbsHfsSBgwMBfnwDv349fsH8QsE+fP3AAb8A/cI'
+    'B/sMCQEK8gTn8vTz/gsAEP39+esFCAn68QcKAhDjAxIHFfjw/hvz+fb28w0v+Ar3A/oDAAjx/QX7+Pv3HA8C/AHv++cB5wIA/AIM7ggN+xjv7Ovx+hL8/vj++fr/BgcKCPv4AAX7APvw'
+    '9fIHB/4DEPr7/RH2AewFDAr69u4J+PIK9PUUDvL4CRf/Ef7sDg36/xn4COwE8/QG8hP/9A4CB/kB+u4E/gbi8vv4APz9CAcGEQH3GQaBCPoFLOIO6PQLCukN+v49AoEhBR4a9d8G8Bba'
+    '5fkGGwT/7Sj84dn4DtP/zhgV9voeBRH9G/3/B/c1OvsaGwINIPgZ6v7V+hn0/wcc5b7k5hUZ+Pz38zrt2BgW8PcKAukv+A766RsA4vEF/Aj08dsF7QsFJi7s6P8TCQ7yGuzvCekG+B/T'
+    '8f0C8jIHBBH4HAUW+QMa/wD+7/cRzxLuFhD7NwwgBQf+7u8U7DDm+d0JAPAw4e0c7g872QDbDAfoB/cA6hMK8BgdAgca0DP8GPgKFRgBEwILJuEQEQYsHAwx9BkE3Q0CHv3qCPH/5iP+'
+    'CP03CP328+nzBQkYCOIAARnwIPX2BeoKvQwIA+vUBRAKDOkRGOsF/9gJEi0XGAr86wnd9x39DhHoDCH4Axj09zPTBwbT3wL1JAATMw8I/PUMCSmz5RsP9wL+2wrnACP6FST+ENQG4Psh'
+    'GO76Gh4I7P3g8QXs+SrxGiPx1/bwHg3e+ejd5woMD/jv9+cVHiUJDt4G+ejwDRkCIPfb8+jiBdb94RH9xPoM8gT+/wwN7uoC+AMKAQz67QgL+Bn89fvs6vTqFPwF7AEVFc8Z7+USy9gI'
+    'HvfsHhQa+/4SBhYAFu7WCi4Y7vXyFhY3Dwb59gXt8BoKAwF/7gP54wYAy9MQ9BcgJA8J+hvmLPv08gUR/RcGBQIC5CEW/AMb/gwO+fMD+sbWArd/EjH9DCUv3xVT1QD+FRcOB7+xvPzm'
+    'F9T+GAb7+OMgLAe95Nj33f/WM/ThzRzP9jNL/Mci2+n4vj5AHMsU7PsB6Bv73A7p/ji7BQ0LFCA9wgXzziIJOQ9WE/PnA+3x5uvi3kIbGvZVBOoP7+or0RDlugrfzSJEBy4qthXdIO4O'
+    'LtDhQuICFfvewPjhGv/bIAIEIgHSRwpmIu4S1BYNKC/9PPUX3/i0Fxo9y+n/vwU2uOPsGcsTCtMw1ivt+wnh/bceCBzx4iLm7Zmz+uL7+kvk+f7q1/ojHfENHN0jyhwZ8r3hrBcPLCb8'
+    'zCzn1Nne7ci/JukXOPb3+Qgv4+g='
 )
 debug = subprocess.run([BIN, str(SRC), 'debug'], input=json.dumps({**ITEM, 'imageBase64': base64.b64encode(bag).decode()}).encode(), stdout=subprocess.PIPE, check=True)
 got = json.loads(debug.stdout)['photoVector']

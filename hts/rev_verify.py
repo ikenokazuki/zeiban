@@ -19,7 +19,6 @@ import gzip
 import hashlib
 import json
 import re
-import struct
 import subprocess
 import sys
 import zlib
@@ -51,6 +50,7 @@ KIN_MIN = 0.9                                              # 消えた葉の公�
 
 def section(raw, s):
     """区画の中身のバイト列。zlib で縮めた区画は展開する（shuffle = 同じ位のバイトを集めて並べてあるので、数ごとに戻す）。"""
+    assert s.get('codec') in (None, 'zlib'), f"この関数では読めない圧縮の形: {s['codec']}"
     b = raw[s['offset']:s['offset'] + s['size']]
     if s.get('codec') == 'zlib':
         b, w = zlib.decompress(b), s.get('shuffle', 1)
@@ -204,13 +204,11 @@ def word_rows(d, man, leaves):
     """小包 → 8・10 桁の番号 → 語の部品の節（hts/words.py の w.node4・w.node.s・w.node.b）のバイト。部品の無い小包なら空。"""
     if 'words' not in man:
         return {}
-    raw, s, (n8, n10) = (d / man['file']).read_bytes(), man['sections'], man['n_fine']
-    path, *parts = (section(raw, s[k]) for k in ('leaf_path', 'w.node4', 'w.node.s', 'w.node.b'))
-    width = [len(b) // (n8 + n10) for b in parts]
-    row = lambda j: [b[j * w:(j + 1) * w] for b, w in zip(parts, width)]
+    from hts.rev_update import read_all         # numpy が要る。節の表は near4 でも縮めてあるので、展開してから比べる
+    s, n8 = read_all(man, (d / man['file']).read_bytes()), man['n_fine'][0]
+    row = lambda j: [s[k][j].tobytes() for k in ('w.node4', 'w.node.s', 'w.node.b')]
     out = {}
-    for i, c in enumerate(leaves):
-        j8, j10 = struct.unpack_from('<2H', path, i * 10 + 6)       # 葉の道筋 = 2・4・6・8・10 桁の節の番号（u16 が 5 つ）
+    for c, (j8, j10) in zip(leaves, s['leaf_path'][:, 3:].tolist()):    # 葉の道筋 = 2・4・6・8・10 桁の節の番号
         out[c[:8]], out[c] = row(j8), row(n8 + j10)
     return out
 
@@ -324,16 +322,19 @@ def demo():
         zm = {'file': 'z.bin', 'sections': {k: {'codec': 'zlib', 'offset': sum(map(len, z[:i])), 'size': len(z[i]), **x} for i, (k, x) in enumerate((('leaves', {'shape': [2, 10]}), ('units', {}), ('leaf_units', {'shuffle': 2})))}}
         (d / 'z.bin').write_bytes(b''.join(z))
         assert leaves_of(b''.join(z), zm) == ['0101210000', '0101290010'] and bundle_units(d, zm) == [('kg',), ('kg', 'No.'), ()]
-        # 語の部品の節は、番号で引く（節の並びが変わっても同じ・1 行ずれれば違う）
-        lv = ['0101210000', '0101290010', '0101290090']
-        def rows(path, node):
-            z = [struct.pack('<15H', *(x for p in path for x in (0, 0, 0, *p))), node, b'']
-            pm = {'file': 'p.bin', 'words': {'w': 1.0}, 'n_fine': [2, 3], 'sections': {k: {'offset': sum(map(len, z[:i])), 'size': len(z[i])} for i, k in ((0, 'leaf_path'), (1, 'w.node4'), (2, 'w.node.s'), (2, 'w.node.b'))}}
-            (d / 'p.bin').write_bytes(b''.join(z))
-            return word_rows(d, pm, lv)
-        one = rows([(0, 0), (1, 1), (1, 2)], b'aAbBcCdDeE')
-        assert one == {'01012100': [b'aA', b'', b''], '01012900': [b'bB', b'', b''], '0101210000': [b'cC', b'', b''], '0101290010': [b'dD', b'', b''], '0101290090': [b'eE', b'', b'']}
-        assert one == rows([(1, 2), (0, 0), (0, 1)], b'bBaAdDeEcC') and one != rows([(0, 0), (1, 1), (1, 2)], b'aAbBeEcCdD') and word_rows(d, {}, lv) == {}
+        # 語の部品の節は、番号で引く（節の並びと圧縮の形が変わっても同じ・1 行ずれれば違う）
+        import numpy as np
+        from hts.rev_update import write_sections
+        lv, g = ['0101210000', '0101290010', '0101290090'], np.random.default_rng(0)
+        half = np.clip(g.integers(0, 16, 4096) + g.integers(-1, 2, (5, 4096)), 0, 15).astype(np.uint8)       # 似た 5 行（near4 がいちばん小さくなる）
+        node, size = half[:, ::2] | half[:, 1::2] << 4, np.arange(5, dtype=np.float32)
+        def rows(path, order, squeeze, codec):
+            sec, *_ = write_sections(d / 'p.bin', {'leaf_path': np.array([(0, 0, 0, *p) for p in path], np.uint16), 'w.node4': node[order], 'w.node.s': size[order], 'w.node.b': -size[order]}, squeeze)
+            assert sec['w.node4'].get('codec') == codec
+            return word_rows(d, {'file': 'p.bin', 'words': {'w': 1.0}, 'n_fine': [2, 3], 'sections': sec}, lv)
+        one = rows([(0, 0), (1, 1), (1, 2)], [0, 1, 2, 3, 4], 0, None)
+        assert one == {c: [node[i].tobytes(), size[i].tobytes(), (-size[i]).tobytes()] for i, c in enumerate(('01012100', '01012900', '0101210000', '0101290010', '0101290090'))}
+        assert one == rows([(1, 2), (0, 0), (0, 1)], [1, 0, 3, 4, 2], 5, 'near4') and one != rows([(0, 0), (1, 1), (1, 2)], [0, 1, 4, 2, 3], 5, 'near4') and word_rows(d, {}, lv) == {}
         (d / 'zeiban.bin').write_bytes(raw[:-1] + b'9')         # 中身が変われば、sha256 で止まる
         try:
             bundle_leaves(d)
