@@ -206,7 +206,7 @@
 | | 米国 | EU |
 |---|---|---|
 | 見張り（`.github/workflows/watch.yml`） | ジョブ `watch`、毎日。USITC の新しい版を `releases/`・`diffs/` に保存 | ジョブ `eu-watch`、毎週月曜と 1 月 2 日（CN の年の改訂は 1 月 1 日）。商品の行が変わったときだけ `releases/eu/XI-<日付>.json.gz`・`diffs/eu/` に保存 |
-| 組み立て直し（ジョブ `rebuild`） | `hts/split.py rebuild`: 小包を前の 1 つの一式に戻し（`join`）、`rev_update.py update --strategy blend` で新しい木へ移して、小包に分け直す。番号の同じ節・葉はベクトルを引き継ぐ。分かれた行は、もとの行が学んだ中身を 1 つの行（文が同じ行・Other・先の行の順）が受け継ぎ、ほかはもとの行に文の違いの分を足して作る | `hts/split.py rebuild`: 学習済みの EU 小包（`q146` 付き）では、存続・改番節の学習済みベクトル（`alpha8`/`alpha10` 込み）・`node.bias`・`doc_leaf` 無効化・`calib2` をそのまま引き継ぎ、増えた節だけ `blend`（親＋公式文）と構造事前バイアスで補う（未学習の `v0.8.0` 小包は従来どおり `--strategy parent --fresh-levels 8,10 --bmx-hs6 b2`） |
+| 組み立て直し（ジョブ `rebuild`） | `hts/split.py rebuild`: 小包を前の 1 つの一式に戻し（`join`）、`rev_update.py update --strategy blend` で新しい木へ移して、小包に分け直す。番号の同じ節・葉はベクトルを引き継ぐ。分かれた行は、もとの行が学んだ中身を 1 つの行（文が同じ行・Other・先の行の順）が受け継ぎ、ほかはもとの行に文の違いの分を足して作る | `hts/split.py rebuild`: 学習済みの EU 小包（`q146` 付き）では、存続・改番節の学習済みベクトル（`alpha8`/`alpha10` 込み）・`node.bias`・`doc_leaf` 無効化・`calib2` をそのまま引き継ぐ。増えた節も、米国と同じ考えでもとの行から作り（8 桁が分かれたときは、その下の 10 桁も、もとの 8 桁の下の同じ行から。Other の無い分かれ方では、どの行も同じ扱い）、もとの行の無い節だけ `blend`（親＋公式文）と構造事前バイアスで補う（未学習の `v0.8.0` 小包は従来どおり `--strategy parent --fresh-levels 8,10 --bmx-hs6 b2`） |
 | 確かめ（`hts/rev_verify.py pack`） | コアが元のリリースと同じこと・葉が新しい木と同じこと・実行ファイルと WebAssembly の答えが合うこと・6 桁の答えと確度が元の小包と 1 字も違わないこと（6 桁はコアが決めるため）など。10 桁の 1 位が保たれた割合も記録する | 左と同じ |
 
 - **コアは変えない。** 改訂で作り直すのは、その国の小包（`tariff-<国>.json`・`.bin`）だけ。確かめを通ったものを下書きのリリース（`<元の版>-hts-<表の版>`）に置き、公開するかどうかは人が決める。公開すると、`.github/workflows/wheels.yml` が PyPI に `zeiban-tariff-<国>` の `<元の版>.post<n>` を出し、npm に `<元の版の頭 2 つ>.<n>` を公開する（Trusted Publishing）。

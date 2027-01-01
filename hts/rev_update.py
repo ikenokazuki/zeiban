@@ -299,34 +299,71 @@ def build_canonical_levels(tr: T.Tree, recs: list[dict], chapter_titles: dict[st
     }
 
 
-# 増えた葉を、もとの葉から作るときの数（学習側の米国の判例 1,200 件で決めた）: もとの行の品の近さの平均・具体的な行の点の引き・同じもとから出た行の数（対数）ごとの引き
-HEIR_MEAN, HEIR_OFF, HEIR_MANY = 0.42, 4.0, 4.5
+# 分かれた行を、もとの行から作るときの数（尺の倍率・もとの行と品の近さの平均・点の引き・同じもとから出た行の数〔対数〕ごとの引き）。学習側の裁定で、前からある行を「分かれたばかり」とみなして決めた
+KIN_DOCS = (1.0, 0.42, 4.0, 4.5)                                        # 語の文書がある小包（米国）: 跡継ぎだけが、もとの行の文書の語の点を受け取る
+KIN_BARE = {3: (0.15, 0.63, 2.0, 2.0), 4: (0.15, 0.63, 3.5, 2.0)}       # 語の文書が無い小包（EU）: 8 桁の段・10 桁の段
+KIN_EVEN = (0.25, 0.63, 0.0, 0.0)                                       # 同じ小包で、跡継ぎを決めない分かれ方（Other の行が無い）: どの行も同じ扱い
 
 
-def heirs(old: T.Tree, new: T.Tree) -> dict[str, tuple[str, bool, int, int]]:
-    """同じ国の改訂で増えた葉 → (もとの葉, 跡継ぎか, もとの葉と共通の段の数, 同じもとから出た、跡継ぎでない葉の数)。同じ 8 桁に、もとの葉が無いものは入らない。
-    もとの葉 = 同じ 8 桁の、消えた葉か残っている Other の葉のうち、道筋の文がいちばん近いもの。
-    跡継ぎ = もとの葉の品の多くが入る行（文が同じで番号だけ替わった行・Other の行。Other が無ければ先の行）。もとの葉が残っているなら、その葉自身なので、増えた葉の中には無い。"""
-    low = lambda n: ' '.join(n.text.lower().split()).rstrip(' :')
-    step = lambda n: n.code[:8] if len(n.code) in (4, 6, 8) or len(n.code) == 10 and n.code.endswith('00') else low(n)      # 番号のある行は番号で、統計の行と番号の無い行は文で比べる
-    line = lambda t, c: [t.nodes[a] for a in [*t.ancestors(t.leaf_of[c]), t.leaf_of[c]] if t.nodes[a].text]
-    A, B = ({c: [step(n) for n in line(t, c)] for c in sorted(t.leaf_of)} for t in (old, new))
-    own = {**{c: low(old.nodes[i]) for c, i in old.leaf_of.items()}, **{c: low(new.nodes[i]) for c, i in new.leaf_of.items() if c not in A}}
-    words = lambda c: set(re.findall(r'[a-z]{4,}|[0-9.]*[0-9]', own[c])) - {'other'}
+def heirs(old: T.Tree, new: T.Tree, docs: bool = True) -> dict[str, tuple[str, bool | None, int, int]]:
+    """同じ国の改訂で増えた 8・10 桁の番号 → (もとの番号, 跡継ぎか, もとの行と共通の段の数〔文の頭から〕, 同じもとから出た、跡継ぎでない番号の数)。もとの行が無いものは入らない。
+    もとの行 = 8 桁は同じ 6 桁、10 桁は同じ 8 桁（8 桁も増えたなら、そのもとの 8 桁）の、消えた行か残っている Other のうち、上の段より下の文がいちばん近いもの。
+    狭い行（Other でない行）は、文が近い（珍しい語ほど重く数えて、短いほうの語の半分以上が重なる）ときにだけ、Other より先にもとの行になる。ありふれた語だけが同じ、別の品の行を選ばないため。
+    跡継ぎ = もとの行の品の多くが入る行（文が同じで番号だけ替わった行・Other の行。Other が無ければ先の行）。もとの行が残っているなら、その行自身なので、増えた番号の中には無い。
+    語の文書が無い小包（docs=False）では、文が同じ行も Other の行も無い分かれ方に、跡継ぎを決めない（跡継ぎか = None）。文書がある小包は、文書を 1 つの行に付けるので、いつも決める。"""
+    low = lambda s: ' '.join(s.lower().split()).rstrip(' :')
     common = lambda p, q: next((i for i, (x, y) in enumerate(zip(p, q)) if x != y), min(len(p), len(q)))
     rest = lambda x: 0 if x == 'other' else 1 if x.startswith('other') else 2
-    kin, born = collections.defaultdict(list), collections.defaultdict(list)
-    for c, p in A.items():
-        if c not in B or rest(own[c]) < 2:
-            kin[c[:8]].append(c)
-    for c, p in B.items():
-        if c not in A and c[:8] in kin:
-            born[max(kin[c[:8]], key=lambda o: (A[o] == p, common(A[o], p), len(words(o) & words(c)), own[o] == 'other'))].append(c)
+    words = lambda x: set(re.findall(r'[a-z]{4,}|[0-9.]*[0-9]', x)) - {'other'}
+    seen = collections.Counter(w for n in old.nodes for w in words(low(n.text)))
+    weigh = lambda ws: sum(math.log(1 + len(old.nodes) / (1 + seen[w])) for w in ws)
+
+    def near(x: str, y: str) -> float:                                  # 2 つの行の文の近さ（0〜1）
+        p, q = words(x), words(y)
+        return weigh(p & q) / max(min(weigh(p), weigh(q)), 1e-9)
+
+    def rows(t: T.Tree, n: int) -> dict[str, list[int]]:                # 頭 n 桁の番号 → その下の葉の全部に共通の、行の道筋
+        out = {}
+        for c in sorted(t.leaf_of):
+            p = [*t.ancestors(t.leaf_of[c]), t.leaf_of[c]]
+            out[c[:n]] = p[:common(out.get(c[:n], p), p)]
+        return out
+
     out = {}
-    for o, cs in born.items():
-        main = None if o in B else min(cs, key=lambda c: (A[o] != B[c], -common(A[o], B[c]), rest(own[c]), len(B[c])))
-        out |= {c: (o, c == main, common(A[o], B[c]), len(cs) - (main is not None)) for c in cs}
+    for n in (8, 10):
+        below, own, above = [], [], {}
+        for t in (old, new):
+            up, at = rows(t, n - 2), rows(t, n)
+            text = lambda p: [low(t.nodes[i].text) for i in p if t.nodes[i].text]
+            below.append({c: text(p[len(up[c[:n - 2]]):]) for c, p in at.items()})
+            own.append({c: low(t.nodes[p[-1]].text) for c, p in at.items()})
+            above = {c: len(text(p)) for c, p in up.items()}
+        (A, B), (a, b) = below, own
+        kin, born = collections.defaultdict(list), collections.defaultdict(list)
+        for o in A:
+            kin[o[:n - 2]].append(o)
+        for c, p in B.items():
+            h = c[:n - 2]
+            g = out[h][0] if h in out else h                            # もとの行をさがす場所
+            cand = [o for o in kin[g] if g != h or o not in B or rest(a[o]) < 2]
+            if c not in A and cand:
+                y = b[c] if p else ''                                   # 上の段の行そのもの（1 つにまとまった）なら、文では選ばない
+                like = {o: near(a[o], y) for o in cand}
+                born[h, max(cand, key=lambda o: (A[o] == p, common(A[o], p), rest(a[o]) < 2 or like[o] >= 0.5, like[o], common(a[o], y), a[o] == 'other'))].append(c)
+        for (h, o), cs in born.items():
+            main = None if o in B and o[:n - 2] == h else min(cs, key=lambda c: (A[o] != B[c], -common(A[o], B[c]), rest(b[c]), len(B[c])))
+            even = not docs and main is not None and len(cs) > 1 and A[o] != B[main] and rest(b[main]) == 2
+            out |= {c: (o, None if even else c == main, above[h] + common(A[o], B[c]), len(cs) - (main is not None)) for c in cs}
     return out
+
+
+def split_row(v: np.ndarray, size: float, d: np.ndarray, scale: float, n: int, kin: tuple) -> tuple[np.ndarray, float, float]:
+    """もとの行（長さ 1 の向き v・大きさ size）と、行の文と共通の段までの文のベクトルの差 d から、分かれた行（跡継ぎでないもの）の (int4 の節, 大きさ, 足す定数)。
+    文から作ったベクトルは、学習したベクトルより問いに近く出るので、差の向きだけを足し、もとの行と品の近さの平均と、数だけの引きで、跡継ぎと比べられる高さにそろえる。"""
+    k, mean, off, many = kin
+    d = d / max(float(np.linalg.norm(d)), 1e-12)
+    x = size * v + k * d
+    return quant_int4_vec(x), float(np.linalg.norm(x)), -k * scale * mean * float(d @ v) - off - many * math.log(n)
 
 
 def unpack_node4(b: np.ndarray) -> np.ndarray:
@@ -366,8 +403,7 @@ def rebuild_node4(
     rows: dict[str, tuple[str, bool, int, int]] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
     """古い node4 から存続節・改番葉を写し、新設節は strategy={parent,encoder,blend} で生成する。
-    rows（heirs）に在る葉は、もとの葉から作る: 跡継ぎはもとの葉のベクトルのまま、ほかは、もとの葉のベクトル ＋（行の文 − もとの葉と共通の段までの文）のベクトルの差の向き。
-    文から作ったベクトルは、学習したベクトルより問いに近く出るので、混ぜるだけだと、まわりの行の品まで取る。ほかの葉に足す定数は stats の rows に返す（語の部品の定数に足す）。
+    rows（heirs）に在る番号は、もとの行から作る: 跡継ぎはもとの行のベクトルのまま、ほかは split_row。足す定数は stats の rows に返す（語の部品の定数に足す）。
     fresh_levels: 番号で引き継がない段（0〜4）。別の国の木（EU の 8・10 桁）のように、同じ番号でも意味が違う段に使う。
     その段の親の平均は、同じ段の古い節のうち頭の 6・4・2 桁が同じものから取る。"""
     wipe_leaves = wipe_leaves or set()
@@ -430,9 +466,9 @@ def rebuild_node4(
     for t in range(5):
         for j, c in enumerate(new_lv['codes'][t]):
             src_c = rename_rev.get(c, c) if t == 4 else c
-            if src_c not in old_q_map[t] and not (t == 4 and c in rows and rows[c][1]):
+            if src_c not in old_q_map[t] and not (c in rows and rows[c][1]):
                 missing.append((t, j, new_lv['texts'][t][j]))
-                if t == 4 and c in rows:                              # もとの葉と共通の段までの文（番号は葉の 10 桁）
+                if c in rows:                                         # もとの行と共通の段までの文
                     missing.append((t, c, ' > '.join(new_lv['texts'][t][j].split(' > ')[:rows[c][2]])))
 
     enc_vecs = {}
@@ -465,18 +501,14 @@ def rebuild_node4(
     for t in range(5):
         for j, c in enumerate(new_lv['codes'][t]):
             src_c = rename_rev.get(c, c) if t == 4 else c
-            if t == 4 and c in rows:
+            if c in rows:
                 o, main, _, n = rows[c]
-                v, const = old_u_map[t][o], 0.0
+                const = 0.0
                 if main:
                     new_q[at + j] = old_q_map[t][o]
                     copied += 1
                 else:
-                    d = enc_vecs[(t, j)] - enc_vecs[(t, c)]
-                    d = d / max(float(np.linalg.norm(d)), 1e-12)
-                    new_q[at + j] = quant_int4_vec(v + d)
-                    stretch[at + j] = np.linalg.norm(v + d)
-                    const = -float(r['scale'][t]) * HEIR_MEAN * float(d @ v) - HEIR_OFF - HEIR_MANY * math.log(n)
+                    new_q[at + j], stretch[at + j], const = split_row(old_u_map[t][o], 1.0, enc_vecs[(t, j)] - enc_vecs[(t, c)], float(r['scale'][t]), n, KIN_DOCS)
                     zeroshot += 1
                 made[c] = [o, main, const]
             elif src_c in old_q_map[t]:
@@ -968,12 +1000,22 @@ def demo() -> None:
                           R('0910.91.00', 'Mixtures', 1), R('', 'Curry:', 2), R('0910.91.00.12', 'Whole', 3), R('0910.91.00.15', 'Ground', 3), R('0910.91.00.22', 'Of anise', 2), R('0910.91.00.60', 'Of cumin', 2), R('0910.91.00.90', 'Other', 2),
                           R('0910.99.00', 'Other', 1), R('0910.99.00.10', 'Bay leaves', 2), R('0910.99.00.90', 'Other', 2), R('0911', 'New heading', 0), R('0911.10.00', 'New', 1)], 'b')
     assert heirs(old, new) == {
-        '0910300020': ('0910300000', False, 2, 1), '0910300040': ('0910300000', True, 2, 1),          # 8 桁の葉が分かれた: 跡継ぎは Other
+        '0910300020': ('0910300000', False, 2, 1), '0910300040': ('0910300000', True, 2, 1),          # 下の行が無かった 8 桁が分かれた: 跡継ぎは Other
         '0910910012': ('0910910010', True, 3, 1), '0910910015': ('0910910010', False, 3, 1),          # Other の無い分かれ方: 先の行
         '0910910022': ('0910910020', True, 3, 0),                                                     # 番号だけ替わった行
         '0910910060': ('0910910050', False, 2, 1), '0910910090': ('0910910050', True, 3, 1),          # Other から抜き出された行と、番号の替わった Other
         '0910990010': ('0910990090', False, 2, 1)}, heirs(old, new)                                   # もとの Other が残る: 跡継ぎは、その葉自身
     assert heirs(old, old) == {}
+    bare = heirs(old, new, docs=False)                                                                # 語の文書が無い小包: Other の無い分かれ方だけ、跡継ぎを決めない
+    assert {c: v[:2] for c, v in bare.items() if v != heirs(old, new)[c]} == {'0910910012': ('0910910010', None), '0910910015': ('0910910010', None)}, bare
+    # 8 桁が分かれたとき: 新しい 8 桁のもとは同じ 6 桁の中から、その下の 10 桁のもとは、もとの 8 桁の、文が同じ行から
+    old = T.parse_export([R('8507', 'Batteries', 0), R('8507.60.00', 'Lithium-ion', 1), R('8507.60.00.20', 'For aircraft', 2), R('8507.60.00.90', 'Other', 2), R('8507.80.00', 'Other', 1)], 'a')
+    new = T.parse_export([R('8507', 'Batteries', 0), R('8507.60.00', 'Lithium-ion', 1), R('8507.60.10', 'Cells', 2), R('8507.60.10.20', 'For aircraft', 3), R('8507.60.10.90', 'Other', 3),
+                          R('8507.60.90', 'Other', 2), R('8507.60.90.20', 'For aircraft', 3), R('8507.60.90.30', 'For bicycles', 3), R('8507.60.90.90', 'Other', 3), R('8507.80.00', 'Other', 1)], 'b')
+    assert heirs(old, new) == {
+        '85076010': ('85076000', False, 2, 1), '85076090': ('85076000', True, 2, 1),
+        '8507601020': ('8507600020', True, 4, 0), '8507601090': ('8507600090', True, 4, 0),
+        '8507609020': ('8507600020', True, 4, 0), '8507609030': ('8507600090', False, 3, 1), '8507609090': ('8507600090', True, 4, 1)}, heirs(old, new)
     # 消えた葉の文書: 同じ国の改訂では同じ 8 桁の中・同点は Other へ
     b2 = lambda **kw: b2_pairs(['0910910030'], {'0910910030': 'Mixtures Of cloves'}, ['0910910010', '0910910080', '0910910090', '0910911010'], ['Mixtures > Curry', 'Mixtures > Seeds > Other', 'Mixtures > Other', 'Mixtures Of cloves'], str.split, **kw)
     assert b2() == [(0, 3)] and b2(same_codes=True) == [(0, 2)], (b2(), b2(same_codes=True))

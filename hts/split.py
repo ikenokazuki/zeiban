@@ -128,7 +128,7 @@ def renamed(diff: dict) -> dict:
 def carry_words(prev: dict, pack: dict, n_fine: list[int], rename: dict | None = None, rows: dict | None = None, w: float = 1.0) -> dict:
     """語の部品の 8・10 桁の節（hts/words.py の w.*）を、前の版の小包 prev から番号で引き継いだ区画。rename は、番号だけ替わった葉（renamed）。
     前に無い番号の節は、前の小包の仲間（同じ 8 桁、無ければ同じ 6 桁の下の、同じ段の節）の平均。仲間も無ければ 0。
-    rows（rev_update.py の stats の rows。増えた葉 → もとの葉・跡継ぎか・足す定数）に在る葉は、もとの葉の節に定数を足したもの。w は、実行系がこの部品に掛ける倍率。"""
+    rows（rev_update.py の stats の rows。増えた番号 → もとの番号・跡継ぎか・足す定数）に在る番号は、もとの節に定数を足したもの。w は、実行系がこの部品に掛ける倍率。"""
     old, kin, at = {}, collections.defaultdict(list), 0
     for u, d in enumerate((8, 10)):
         code = {int(p[3 + u]): bytes(c[:d]).decode('ascii') for c, p in zip(prev['leaves'], prev['leaf_path'])}
@@ -192,7 +192,7 @@ def pack_other(tree_dir: Path, core_dir: Path, us_dir: Path, us_tree: Path, new_
         doc_leaf[oi] = ni
     if same_codes:
         at = {c: i for i, c in enumerate(new_leaves)}
-        heir = {o: c for c, (o, main, _) in (rows or {}).items() if main}
+        heir = {o: c for c, (o, main, _) in (rows or {}).items() if main and (rows or {}).get(c[:8], ('', True))[1]}     # 8 桁も増えたなら、跡継ぎの 8 桁の下の葉だけ
         for oi, c in enumerate(old_leaves):
             if heir.get(c, c) in at:
                 doc_leaf[oi] = at[heir.get(c, c)]
@@ -341,7 +341,8 @@ def rebuild_trained_pack(
     encoder_fn=None,
 ) -> dict:
     """学習済み小包（q146 メタデータ付き）の改訂再構築: コアを変更せず、存続・改番節の学習済みベクトル（alpha スケール込み）・
-    node.bias・doc_leaf 無効化・calib2 を保持し、新設節のみゼロショット（既定 blend）と構造事前バイアスで初期化する。"""
+    node.bias・doc_leaf 無効化・calib2 を保持する。分かれた行（rev_update.py の heirs）は、跡継ぎがもとの行の学習した中身をそのまま受け継ぎ、ほかはもとの行に文の違いの分を足す。
+    もとの行の無い新設節だけ、ゼロショット（既定 blend）と構造事前バイアスで初期化する。"""
     assert strategy in ('parent', 'encoder', 'blend'), f'未対応の strategy: {strategy}'
     cman = json.loads((base / 'zeiban.json').read_text(encoding='utf-8'))
     pman = json.loads((base / f'tariff-{tariff}.json').read_text(encoding='utf-8'))
@@ -391,6 +392,8 @@ def rebuild_trained_pack(
     old_c10_idx = {c: int(old_lp[i, 4]) for i, c in enumerate(old_leaves)}
     assert len(old_c10_idx) == old_n10
     rename_rev = renamed(diff_obj)
+    kin = RU.heirs(old_tr, new_tr, docs=False) if strategy == 'blend' and 'words' in pman else {}      # 足す定数は語の部品に入れるので、部品のある小包だけ
+    old_row = lambda c: old_c8_idx[c] if len(c) == 8 else old_n8 + old_c10_idx[c]
 
     old_q = RU.unpack_node4(old_pack['node4'])
     old_u = old_q.astype(np.float64) / np.maximum(np.linalg.norm(old_q.astype(np.float64), axis=1, keepdims=True), 1e-12)
@@ -419,12 +422,16 @@ def rebuild_trained_pack(
 
     missing = []
     for j, c8 in enumerate(new_lv['codes'][3]):
-        if c8 not in old_c8_idx:
+        if c8 not in old_c8_idx and not (c8 in kin and kin[c8][1]):
             missing.append((3, j, new_lv['texts'][3][j]))
     for j, c10 in enumerate(new_lv['codes'][4]):
         src_c = rename_rev.get(c10, c10)
-        if src_c not in old_c10_idx:
+        if src_c not in old_c10_idx and not (c10 in kin and kin[c10][1]):
             missing.append((4, j, new_lv['texts'][4][j]))
+    for t, j, txt in missing[:]:                                              # 分かれた行は、もとの行と共通の段までの文も読む
+        c = new_lv['codes'][t][j]
+        if c in kin:
+            missing.append((t, c, ' > '.join(txt.split(' > ')[:kin[c][2]])))
 
     enc_vecs = {}
     if missing and strategy in ('encoder', 'blend'):
@@ -454,6 +461,18 @@ def rebuild_trained_pack(
     new_node4_n = np.empty(new_n8 + new_n10, dtype=np.float32)
     src_pos8, src_pos10 = {}, {}
     copied = zeroshot = 0
+    made = {}
+
+    def from_kin(t: int, j: int, c: str, at: int) -> None:
+        o, main, _, n = kin[c]
+        i, const = old_row(o), 0.0
+        new_node4[at], new_node4_n[at] = old_pack['node4'][i], old_pack['node4.n'][i]
+        if not main:
+            size = float(old_pack['node4.n'][i]) * float(np.linalg.norm(old_q[i]))
+            qv, size, const = RU.split_row(old_u[i], size, enc_vecs[(t, j)] - enc_vecs[(t, c)], float(core['g.scale'][t]), n, RU.KIN_EVEN if main is None else RU.KIN_BARE[t])
+            pr, nr = RU.pack_node4(qv[None, :])
+            new_node4[at], new_node4_n[at] = pr[0], np.float32(nr[0] * size)
+        made[c] = [o, main, const]
 
     for j, c8 in enumerate(new_lv['codes'][3]):
         if c8 in old_c8_idx:
@@ -462,6 +481,8 @@ def rebuild_trained_pack(
             new_node4_n[j] = old_pack['node4.n'][oi]
             src_pos8[j] = oi
             copied += 1
+        elif c8 in kin:
+            from_kin(3, j, c8, j)
         else:
             vf = parent_vec_for(3, c8) if strategy == 'parent' else enc_vecs[(3, j)] if strategy == 'encoder' else (0.5 * parent_vec_for(3, c8) + 0.5 * enc_vecs[(3, j)])
             qv = RU.quant_int4_vec(vf)
@@ -472,7 +493,9 @@ def rebuild_trained_pack(
 
     for j, c10 in enumerate(new_lv['codes'][4]):
         src_c = rename_rev.get(c10, c10)
-        if src_c in old_c10_idx:
+        if c10 in kin:
+            from_kin(4, j, c10, new_n8 + j)
+        elif src_c in old_c10_idx:
             oi = old_c10_idx[src_c]
             new_node4[new_n8 + j] = old_pack['node4'][old_n8 + oi]
             new_node4_n[new_n8 + j] = old_pack['node4.n'][old_n8 + oi]
@@ -503,6 +526,8 @@ def rebuild_trained_pack(
                 oi = src_pos8[j]
                 ok = (bool(old_o8[oi]), bool(old_l8[oi]))
                 new_bias[j] = old_b[oi] if nk == ok else np.float32(float(old_b[oi]) - p8[ok] + p8[nk])
+            elif new_lv['codes'][3][j] in made:
+                new_bias[j] = old_b[old_row(made[new_lv['codes'][3][j]][0])]
             else:
                 new_bias[j] = np.float32(p8[nk])
         for j in range(new_n10):
@@ -511,6 +536,8 @@ def rebuild_trained_pack(
                 oi = src_pos10[j]
                 ok = (bool(old_o10[oi]), bool(old_l10[oi]))
                 new_bias[new_n8 + j] = old_b[old_n8 + oi] if nk == ok else np.float32(float(old_b[old_n8 + oi]) - p10[ok] + p10[nk])
+            elif new_lv['codes'][4][j] in made:
+                new_bias[new_n8 + j] = old_b[old_row(made[new_lv['codes'][4][j]][0])]
             else:
                 new_bias[new_n8 + j] = np.float32(p10[nk])
 
@@ -530,7 +557,7 @@ def rebuild_trained_pack(
     if new_bias is not None and new_bias.any():
         pack['node.bias'] = new_bias
     if 'words' in pman:
-        pack.update(carry_words(old_pack, pack, [new_n8, new_n10], rename_rev))
+        pack.update(carry_words(old_pack, pack, [new_n8, new_n10], rename_rev, made, pman['words']['w']))
 
     if out.exists():
         shutil.rmtree(out)
@@ -556,8 +583,9 @@ def rebuild_trained_pack(
         'update': {
             'born_leaves': len(diff_obj['born']),
             'gone_leaves': len(diff_obj['gone']),
-            'copied_nodes': copied,
-            'zeroshot_nodes': zeroshot,
+            'copied_nodes': copied + sum(bool(m) for _, m, _ in made.values()),
+            'zeroshot_nodes': zeroshot + sum(not m for _, m, _ in made.values()),
+            **({'rows': made} if made else {}),
         },
         'pack': {'pack_bytes': pb, 'docs_mapped': 0, 'leaves_with_docs': 0, 'leaves': new_n10},
     }
@@ -654,6 +682,13 @@ def demo() -> None:
             {'htsno': '0201.20.00', 'indent': '1', 'description': 'Other cuts'},
             {'htsno': '0201.20.10.00', 'indent': '2', 'description': 'With bone'},
             {'htsno': '0201.20.90.00', 'indent': '2', 'description': 'Other'},
+            {'htsno': '0201.40.00', 'indent': '1', 'description': 'Minced'},
+            {'htsno': '0201.40.10.00', 'indent': '2', 'description': 'Fresh'},
+            {'htsno': '0201.40.20.00', 'indent': '2', 'description': 'Frozen'},
+            {'htsno': '0201.50.00', 'indent': '1', 'description': 'Offal'},
+            {'htsno': '0201.50.00.10', 'indent': '2', 'description': 'For pharmacy'},
+            {'htsno': '0201.50.00.90', 'indent': '2', 'description': 'Other'},
+            {'htsno': '0201.60.00.00', 'indent': '1', 'description': 'Tongues'},
         ]
         new_recs = [
             {'htsno': '0101', 'indent': '0', 'description': 'Horses'},
@@ -675,6 +710,20 @@ def demo() -> None:
             {'htsno': '0201.20.00', 'indent': '1', 'description': 'Other cuts'},
             {'htsno': '0201.20.10.00', 'indent': '2', 'description': 'With bone'},
             {'htsno': '0201.20.90.00', 'indent': '2', 'description': 'Other'},
+            {'htsno': '0201.40.00', 'indent': '1', 'description': 'Minced'},
+            {'htsno': '0201.40.10.00', 'indent': '2', 'description': 'Fresh'},
+            {'htsno': '0201.40.20.00', 'indent': '2', 'description': 'Frozen'},
+            {'htsno': '0201.40.90.00', 'indent': '2', 'description': 'Other'},
+            {'htsno': '0201.50.00', 'indent': '1', 'description': 'Offal'},
+            {'htsno': '0201.50.10', 'indent': '2', 'description': 'Livers'},
+            {'htsno': '0201.50.10.10', 'indent': '3', 'description': 'For pharmacy'},
+            {'htsno': '0201.50.10.90', 'indent': '3', 'description': 'Other'},
+            {'htsno': '0201.50.90', 'indent': '2', 'description': 'Other'},
+            {'htsno': '0201.50.90.10', 'indent': '3', 'description': 'For pharmacy'},
+            {'htsno': '0201.50.90.90', 'indent': '3', 'description': 'Other'},
+            {'htsno': '0201.60.00', 'indent': '1', 'description': 'Tongues'},
+            {'htsno': '0201.60.00.10', 'indent': '2', 'description': 'Salted'},
+            {'htsno': '0201.60.00.20', 'indent': '2', 'description': 'Smoked'},
         ]
         old_tree = trees / 'eu' / 'XI-20261216.json.gz'
         new_tree = root / 'XI-20270102.json.gz'
@@ -693,6 +742,7 @@ def demo() -> None:
             'code6': core_code6,
             'doc_path': core_doc_path,
             'label': np.frombuffer('\n'.join(core_labels).encode('utf-8'), np.uint8),
+            'g.scale': np.full(5, 50, np.float32),
         }
         cs, cb, ch = write_sections(base / 'zeiban.bin', core_sec)
         tid = tree_id(core_code6, core_doc_path)
@@ -766,50 +816,71 @@ def demo() -> None:
         assert m1['coreSha256'] == json.loads((out1 / 'zeiban.json').read_text(encoding='utf-8'))['sha256']      # コアの重みの指紋
 
         # 2. 差分木での rebuild_trained_pack: 存続・改番・新設・is_last 反転・alpha スケール・doc_leaf 無効化
+        read = {}
+
         def mock_enc(txt: str) -> np.ndarray:
             arr = rng.normal(size=(5, 256))
-            return arr / np.maximum(np.linalg.norm(arr, axis=1, keepdims=True), 1e-12)
+            read[txt] = arr / np.maximum(np.linalg.norm(arr, axis=1, keepdims=True), 1e-12)
+            return read[txt]
 
         out2 = root / 'out2'
         r2 = rebuild_trained_pack(base, 'eu', old_tree, new_tree, out2, strategy='blend', encoder_fn=mock_enc)
-        assert r2['update']['born_leaves'] == 3 and r2['update']['gone_leaves'] == 2     # 改番先も rev_diff の born に入る
-        assert r2['update']['zeroshot_nodes'] == 3 and r2['pack'] == {'pack_bytes': (out2 / 'tariff-eu.bin').stat().st_size, 'docs_mapped': 0, 'leaves_with_docs': 0, 'leaves': 11}
+        assert r2['update']['born_leaves'] == 10 and r2['update']['gone_leaves'] == 5     # 改番先も rev_diff の born に入る
+        assert r2['update']['zeroshot_nodes'] == 7 and r2['pack'] == {'pack_bytes': (out2 / 'tariff-eu.bin').stat().st_size, 'docs_mapped': 0, 'leaves_with_docs': 0, 'leaves': 20}, r2
         m2 = json.loads((out2 / 'tariff-eu.json').read_text(encoding='utf-8'))
         assert m2['htsRelease'] == 'XI-20270102' and m2['q146'] == pman_old['q146']
         raw2 = (out2 / 'tariff-eu.bin').read_bytes()
         s2 = {k: np.frombuffer(raw2, s['dtype'], int(np.prod(s['shape'])), s['offset']).reshape(s['shape']) for k, s in m2['sections'].items()}
         assert (s2['doc_leaf'] == NONE).all()
         nn2 = m2['n_fine']
-        new_c8 = ['01012100', '01012105', '01012110', '01012190', '02011010', '02011020', '02011090', '02012010', '02012090']
-        new_c10 = ['0101210010', '0101210020', '0101210090', '0101210500', '0101211000', '0101219000', '0201101015', '0201102010', '0201109000', '0201201000', '0201209000']
+        new_c8 = ['01012100', '01012105', '01012110', '01012190', '02011010', '02011020', '02011090', '02012010', '02012090', '02014010', '02014020', '02014090', '02015010', '02015090', '02016000']
+        new_c10 = ['0101210010', '0101210020', '0101210090', '0101210500', '0101211000', '0101219000', '0201101015', '0201102010', '0201109000', '0201201000', '0201209000', '0201401000', '0201402000', '0201409000', '0201501010', '0201501090', '0201509010', '0201509090', '0201600010', '0201600020']
         assert len(new_c8) == nn2[0] and len(new_c10) == nn2[1]
         # 存続 8d (01012100 -> 0) は vector, norm, bias すべて不変
         assert np.array_equal(s2['node4'][0], n4_old[0]) and s2['node4.n'][0] == n4n_old[0] and s2['node.bias'][0] == b_old[0]
         # 元 last だった 01012110 (old 2 -> new 2) は is_last が外れ、残差 +0.35 を保ったまま last prior が引かれる
         assert abs(float(s2['node.bias'][2]) - (0.9 + 0.35)) < 1e-5
-        # 新設 8d (01012190 -> new 3) は alpha8 スケールと (Other=True, Last=True) 事前分布
+        # もとの行の無い新設 8d（02014090。残る行に Other が無い）は alpha8 スケールと (Other=True, Last=True) 事前分布
         q2 = RU.unpack_node4(s2['node4'])
         un2 = 1.0 / np.maximum(np.sqrt((q2.astype(np.float64) ** 2).sum(1)), 1e-12)
-        assert abs(float(s2['node4.n'][3] / un2[3]) - a8) < 1e-6
-        assert abs(float(s2['node.bias'][3]) - 1.1) < 1e-5
+        at2 = {c: i for i, c in enumerate(new_c8)} | {c: nn2[0] + i for i, c in enumerate(new_c10)}
+        at0 = {c: i for i, c in enumerate(lv_old['codes'][3])} | {c: n8 + i for i, c in enumerate(lv_old['codes'][4])}
+        assert abs(float(s2['node4.n'][at2['02014090']] / un2[at2['02014090']]) - a8) < 1e-6
+        assert abs(float(s2['node.bias'][at2['02014090']]) - 1.1) < 1e-5
         # 改番葉 (0201101010 -> 0201101015, new leaf idx 6, old leaf idx 4) はベクトル・norm・bias を継承
         assert np.array_equal(s2['node4'][nn2[0] + 6], n4_old[n8 + 4])
         assert s2['node4.n'][nn2[0] + 6] == n4n_old[n8 + 4]
         assert s2['node.bias'][nn2[0] + 6] == b_old[n8 + 4]
-        # 新設 10d 葉 (0101210020 -> leaf idx 1, 0101219000 -> leaf idx 5) は alpha10 スケール
-        for li in (1, 5):
-            assert abs(float(s2['node4.n'][nn2[0] + li] / un2[nn2[0] + li]) - a10) < 1e-6
-        assert abs(float(s2['node.bias'][nn2[0] + 1]) - 0.0) < 1e-5
-        assert abs(float(s2['node.bias'][nn2[0] + 5]) - 0.0) < 1e-5    # 8d 配下が単一葉なので Other10 対象外
+        # その下の新設 10d 葉は alpha10 スケール。8d 配下が単一葉なので Other10 対象外
+        assert abs(float(s2['node4.n'][at2['0201409000']] / un2[at2['0201409000']]) - a10) < 1e-6 and abs(float(s2['node.bias'][at2['0201409000']])) < 1e-5
         # 0101210010 (leaf idx 0) は残差 -0.25 を保持
         assert np.array_equal(s2['node4'][nn2[0]], n4_old[n8]) and abs(float(s2['node.bias'][nn2[0]]) - (-0.25)) < 1e-5
         # 語の部品の節: 存続・改番はそのまま。新設は、同じ 8 桁（無ければ同じ 6 桁）の仲間の平均
         old_w = [pack_old[k] for k in ('w.node4', 'w.node.s', 'w.node.b')]
         new_w = [s2[k] for k in ('w.node4', 'w.node.s', 'w.node.b')]
         assert m2['words'] == pman_old['words'] and all(np.array_equal(a[[0, nn2[0], nn2[0] + 6]], b[[0, n8, n8 + 4]]) for a, b in zip(new_w, old_w))
-        assert abs(new_w[2][nn2[0] + 1] - old_w[2][[n8, n8 + 1]].mean()) < 1e-6 and abs(new_w[2][3] - old_w[2][:3].mean()) < 1e-6
+        new8, kin8 = at2['02014090'], [at0['02014010'], at0['02014020']]
+        assert abs(new_w[2][at2['0201409000']] - old_w[2][[at0['0201401000'], at0['0201402000']]].mean()) < 1e-6 and abs(new_w[2][new8] - old_w[2][kin8].mean()) < 1e-6
         vec = lambda w: ((w[0] & 15).astype(float) - 8) * w[1][:, None]
-        assert abs(vec(new_w)[3] - vec(old_w)[:3].mean(0)).max() <= new_w[1][3] / 2 + 1e-6
+        assert abs(vec(new_w)[new8] - vec(old_w)[kin8].mean(0)).max() <= new_w[1][new8] / 2 + 1e-6
+        # 8 桁が分かれた（02015000 → 02015010・02015090）: 跡継ぎの 8 桁と、文が同じ 10 桁は、もとの行の中身（節・大きさ・バイアス・語の部品）のまま
+        same = lambda c, o: all(np.array_equal(s2[k][at2[c]], pack_old[k][at0[o]]) for k in ('node4', 'node4.n', 'node.bias', 'w.node4', 'w.node.s', 'w.node.b'))
+        assert same('02015090', '02015000') and all(same(c, o) for o in ('0201500010', '0201500090') for c in ('020150' + x + o[8:] for x in ('10', '90')))
+        # 跡継ぎでない 8 桁: もとの行 ＋ 文の違いの向き。足す定数は語の部品に
+        i, o = at2['02015010'], at0['02015000']
+        u0 = unit(RU.unpack_node4(pack_old['node4'][[o]])[0].astype(float))
+        d = unit(read['Beef > Offal > Livers'][3] - read['Beef > Offal'][3])
+        k, mean, off, many = RU.KIN_BARE[3]
+        want = a8 * u0 + k * d
+        assert unit(q2[i].astype(float)) @ unit(want) > 0.97 and abs(float(s2['node4.n'][i] / un2[i]) / np.linalg.norm(want) - 1) < 1e-6 and s2['node.bias'][i] == b_old[o]
+        assert np.array_equal(new_w[0][i], old_w[0][o]) and abs(float(new_w[2][i]) - (float(old_w[2][o]) + (-k * 50 * mean * float(d @ u0) - off) / 0.5)) < 1e-3
+        # Other の無い分かれ方（0201600000 → 塩漬け・燻製）: 跡継ぎを決めず、どちらも もとの行 ＋ 文の違いの向き。引きは無い
+        o, (k, mean, _, _) = at0['0201600000'], RU.KIN_EVEN
+        u0 = unit(RU.unpack_node4(pack_old['node4'][[o]])[0].astype(float))
+        for c, x in (('0201600010', 'Salted'), ('0201600020', 'Smoked')):
+            i, d = at2[c], unit(read[f'Beef > Tongues > {x}'][4] - read['Beef > Tongues'][4])
+            assert unit(q2[i].astype(float)) @ unit(a10 * u0 + k * d) > 0.97 and s2['node.bias'][i] == b_old[o] and r2['update']['rows'][c][:2] == ['0201600000', None]
+            assert abs(float(new_w[2][i]) - (float(old_w[2][o]) - k * 50 * mean * float(d @ u0) / 0.5)) < 1e-3
         # 分かれた行（rev_update.py の rows）: もとの葉の節を写し、跡継ぎでない葉には、定数 ÷ 部品の倍率を足す
         kin_w = carry_words(pack_old, s2, nn2, None, {'0101210020': ['0101210010', False, -4.0], '0201101015': ['0201101010', True, 0.0]}, 0.5)
         assert np.array_equal(kin_w['w.node4'][[nn2[0] + 1, nn2[0] + 6]], old_w[0][[n8, n8 + 4]]) and np.allclose(kin_w['w.node.b'][[nn2[0] + 1, nn2[0] + 6]], old_w[2][[n8, n8 + 4]] - [8, 0])
