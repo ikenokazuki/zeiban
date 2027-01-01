@@ -125,9 +125,10 @@ def renamed(diff: dict) -> dict:
     return {to[0]: c for c, to in diff['remap'].items() if to[2] == '番号だけ替わった'}
 
 
-def carry_words(prev: dict, pack: dict, n_fine: list[int], rename: dict | None = None) -> dict:
+def carry_words(prev: dict, pack: dict, n_fine: list[int], rename: dict | None = None, rows: dict | None = None, w: float = 1.0) -> dict:
     """語の部品の 8・10 桁の節（hts/words.py の w.*）を、前の版の小包 prev から番号で引き継いだ区画。rename は、番号だけ替わった葉（renamed）。
-    前に無い番号の節は、前の小包の仲間（同じ 8 桁、無ければ同じ 6 桁の下の、同じ段の節）の平均。仲間も無ければ 0。"""
+    前に無い番号の節は、前の小包の仲間（同じ 8 桁、無ければ同じ 6 桁の下の、同じ段の節）の平均。仲間も無ければ 0。
+    rows（rev_update.py の stats の rows。増えた葉 → もとの葉・跡継ぎか・足す定数）に在る葉は、もとの葉の節に定数を足したもの。w は、実行系がこの部品に掛ける倍率。"""
     old, kin, at = {}, collections.defaultdict(list), 0
     for u, d in enumerate((8, 10)):
         code = {int(p[3 + u]): bytes(c[:d]).decode('ascii') for c, p in zip(prev['leaves'], prev['leaf_path'])}
@@ -143,10 +144,11 @@ def carry_words(prev: dict, pack: dict, n_fine: list[int], rename: dict | None =
     for u, d in enumerate((8, 10)):
         for c, p in zip(pack['leaves'], pack['leaf_path']):
             c, i = bytes(c[:d]).decode('ascii'), at + int(p[3 + u])
-            o = old.get((rename or {}).get(c, c))
+            o, _, more = (rows or {}).get(c, ((rename or {}).get(c, c), True, 0.0))
+            o = old.get(o)
             near = kin.get((d, c[:8])) or kin.get((d, c[:6]))
             if o is not None:
-                nq[i], ns[i], nb[i] = q[o], s[o], b[o]
+                nq[i], ns[i], nb[i] = q[o], s[o], b[o] + more / w
             elif near:
                 m = v[near].mean(0)
                 ns[i], nb[i] = max(abs(m[:-1]).max() / 7, 1e-12), m[-1]
@@ -156,12 +158,12 @@ def carry_words(prev: dict, pack: dict, n_fine: list[int], rename: dict | None =
     return {'w.node4': nq, 'w.node.s': ns, 'w.node.b': nb}
 
 
-def pack_other(tree_dir: Path, core_dir: Path, us_dir: Path, us_tree: Path, new_tree: Path, tariff: str, like: Path | None = None, same_codes: bool = False) -> dict:
+def pack_other(tree_dir: Path, core_dir: Path, us_dir: Path, us_tree: Path, new_tree: Path, tariff: str, like: Path | None = None, same_codes: bool = False, rows: dict | None = None) -> dict:
     """別の国の 1 つの一式から、コアに合わせた小包を作る。葉の道筋の 0〜2 列はコアの節の番号に付け替える（2・4・6 桁のコードで引く）。
     doc_leaf: コアの BMX の文書（コアのもとの一式の葉）ごとに、頭 6 桁が同じこの国の葉のうち、公式の文の語がいちばん重なる 1 つ（rev_update の b2 と同じ）。
     like: 前の版の小包の目録。あれば、その読み方（decode）・Other の重み（nodeBias）・確度の係数（calib・calibPrefix・calib2）を引き継ぐ（改訂のたびに当てはめ直さない）。
       読み方は国の小包のもの: もとの一式（join で戻したコアの国の一式）の decode は使わない。
-    same_codes: コアを作ったときの国の改訂（番号の意味が同じ）。番号が新しい木にもある文書は、その葉に付ける（語の重なりで選ぶのは、消えた葉の分だけ）。
+    same_codes: コアを作ったときの国の改訂（番号の意味が同じ）。番号が新しい木にもある文書は、その葉に付ける。消えた葉の文書は、跡継ぎ（rows）があればその葉、無ければ語の重なりで選ぶ。
       全部の文書がそのままの葉に付くなら doc_leaf を置かない（split で作った小包と同じ形。join で組み直せる）。"""
     man, sec = load(tree_dir)
     uman, usec = load(us_dir)
@@ -184,22 +186,23 @@ def pack_other(tree_dir: Path, core_dir: Path, us_dir: Path, us_tree: Path, new_
     ulv, nlv = RU.build_canonical_levels(*ut, titles), RU.build_canonical_levels(*nt, titles)
     assert ulv['leaves'] == old_leaves and nlv['leaves'] == new_leaves, '木と一式の葉が合わない'
     terms = RU.bmx_terms(us_dir, uman, usec['tok.term'], len(usec['bmx.ptr']) - 1)
-    pairs = RU.b2_pairs(old_leaves, dict(zip(ulv['leaves'], ulv['leaf_texts_bmx'])), new_leaves, nlv['leaf_texts_bmx'], terms)
+    pairs = RU.b2_pairs(old_leaves, dict(zip(ulv['leaves'], ulv['leaf_texts_bmx'])), new_leaves, nlv['leaf_texts_bmx'], terms, same_codes)
     doc_leaf = np.full(len(old_leaves), NONE, np.uint16)
     for oi, ni in pairs:
         doc_leaf[oi] = ni
     if same_codes:
         at = {c: i for i, c in enumerate(new_leaves)}
+        heir = {o: c for c, (o, main, _) in (rows or {}).items() if main}
         for oi, c in enumerate(old_leaves):
-            if c in at:
-                doc_leaf[oi] = at[c]
+            if heir.get(c, c) in at:
+                doc_leaf[oi] = at[heir.get(c, c)]
     if not (same_codes and old_leaves == new_leaves):
         pack['doc_leaf'] = doc_leaf
     if like:
         prev = json.loads(Path(like).read_text(encoding='utf-8'))
         man = {**{k: v for k, v in man.items() if k != 'decode'}, **{k: prev[k] for k in ('decode', 'nodeBias', 'calib', 'calibPrefix', 'calib2', 'words') if k in prev}}
         if 'words' in prev:
-            pack.update(carry_words(RU.read_all(prev, (Path(like).parent / prev['file']).read_bytes()), pack, nn[3:], renamed(RD.diff(ut[0], nt[0])) if same_codes else None))
+            pack.update(carry_words(RU.read_all(prev, (Path(like).parent / prev['file']).read_bytes()), pack, nn[3:], renamed(RD.diff(ut[0], nt[0])) if same_codes else None, rows, prev['words']['w']))
         if prev.get('nodeBias'):
             pack.pop('node.bias', None)
             b = other_bias(pack, nn[3:], prev['nodeBias']['other8'], prev['nodeBias']['other10'])
@@ -602,7 +605,7 @@ def rebuild(base: Path, tariff: str, new_tree: Path, out: Path, trees: Path = Pa
                     os.link(f, out / f.name)
                 except OSError:
                     shutil.copy2(f, out / f.name)
-        r = pack_other(work / 'one', out, src, old, new_tree, tariff, like=base / f'tariff-{tariff}.json', same_codes=tariff == own)
+        r = pack_other(work / 'one', out, src, old, new_tree, tariff, like=base / f'tariff-{tariff}.json', same_codes=tariff == own, rows=stats.get('rows'))
     finally:
         shutil.rmtree(work)
     return {'tariff': tariff, 'own': own, 'old': rel, 'strategy': args, 'update': stats, 'pack': r}
@@ -807,6 +810,9 @@ def demo() -> None:
         assert abs(new_w[2][nn2[0] + 1] - old_w[2][[n8, n8 + 1]].mean()) < 1e-6 and abs(new_w[2][3] - old_w[2][:3].mean()) < 1e-6
         vec = lambda w: ((w[0] & 15).astype(float) - 8) * w[1][:, None]
         assert abs(vec(new_w)[3] - vec(old_w)[:3].mean(0)).max() <= new_w[1][3] / 2 + 1e-6
+        # 分かれた行（rev_update.py の rows）: もとの葉の節を写し、跡継ぎでない葉には、定数 ÷ 部品の倍率を足す
+        kin_w = carry_words(pack_old, s2, nn2, None, {'0101210020': ['0101210010', False, -4.0], '0201101015': ['0201101010', True, 0.0]}, 0.5)
+        assert np.array_equal(kin_w['w.node4'][[nn2[0] + 1, nn2[0] + 6]], old_w[0][[n8, n8 + 4]]) and np.allclose(kin_w['w.node.b'][[nn2[0] + 1, nn2[0] + 6]], old_w[2][[n8, n8 + 4]] - [8, 0])
     print('demo ok')
 
 

@@ -299,6 +299,36 @@ def build_canonical_levels(tr: T.Tree, recs: list[dict], chapter_titles: dict[st
     }
 
 
+# 増えた葉を、もとの葉から作るときの数（学習側の米国の判例 1,200 件で決めた）: もとの行の品の近さの平均・具体的な行の点の引き・同じもとから出た行の数（対数）ごとの引き
+HEIR_MEAN, HEIR_OFF, HEIR_MANY = 0.42, 4.0, 4.5
+
+
+def heirs(old: T.Tree, new: T.Tree) -> dict[str, tuple[str, bool, int, int]]:
+    """同じ国の改訂で増えた葉 → (もとの葉, 跡継ぎか, もとの葉と共通の段の数, 同じもとから出た、跡継ぎでない葉の数)。同じ 8 桁に、もとの葉が無いものは入らない。
+    もとの葉 = 同じ 8 桁の、消えた葉か残っている Other の葉のうち、道筋の文がいちばん近いもの。
+    跡継ぎ = もとの葉の品の多くが入る行（文が同じで番号だけ替わった行・Other の行。Other が無ければ先の行）。もとの葉が残っているなら、その葉自身なので、増えた葉の中には無い。"""
+    low = lambda n: ' '.join(n.text.lower().split()).rstrip(' :')
+    step = lambda n: n.code[:8] if len(n.code) in (4, 6, 8) or len(n.code) == 10 and n.code.endswith('00') else low(n)      # 番号のある行は番号で、統計の行と番号の無い行は文で比べる
+    line = lambda t, c: [t.nodes[a] for a in [*t.ancestors(t.leaf_of[c]), t.leaf_of[c]] if t.nodes[a].text]
+    A, B = ({c: [step(n) for n in line(t, c)] for c in sorted(t.leaf_of)} for t in (old, new))
+    own = {**{c: low(old.nodes[i]) for c, i in old.leaf_of.items()}, **{c: low(new.nodes[i]) for c, i in new.leaf_of.items() if c not in A}}
+    words = lambda c: set(re.findall(r'[a-z]{4,}|[0-9.]*[0-9]', own[c])) - {'other'}
+    common = lambda p, q: next((i for i, (x, y) in enumerate(zip(p, q)) if x != y), min(len(p), len(q)))
+    rest = lambda x: 0 if x == 'other' else 1 if x.startswith('other') else 2
+    kin, born = collections.defaultdict(list), collections.defaultdict(list)
+    for c, p in A.items():
+        if c not in B or rest(own[c]) < 2:
+            kin[c[:8]].append(c)
+    for c, p in B.items():
+        if c not in A and c[:8] in kin:
+            born[max(kin[c[:8]], key=lambda o: (A[o] == p, common(A[o], p), len(words(o) & words(c)), own[o] == 'other'))].append(c)
+    out = {}
+    for o, cs in born.items():
+        main = None if o in B else min(cs, key=lambda c: (A[o] != B[c], -common(A[o], B[c]), rest(own[c]), len(B[c])))
+        out |= {c: (o, c == main, common(A[o], B[c]), len(cs) - (main is not None)) for c in cs}
+    return out
+
+
 def unpack_node4(b: np.ndarray) -> np.ndarray:
     out = np.empty((b.shape[0], b.shape[1] * 2), np.int8)
     out[:, 0::2] = (b & 15).astype(np.int8) - 8
@@ -333,11 +363,15 @@ def rebuild_node4(
     wipe_leaves: set[str] | None = None,
     fresh_levels: tuple[int, ...] = (),
     enc_cache: Path | None = None,
+    rows: dict[str, tuple[str, bool, int, int]] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
     """古い node4 から存続節・改番葉を写し、新設節は strategy={parent,encoder,blend} で生成する。
+    rows（heirs）に在る葉は、もとの葉から作る: 跡継ぎはもとの葉のベクトルのまま、ほかは、もとの葉のベクトル ＋（行の文 − もとの葉と共通の段までの文）のベクトルの差の向き。
+    文から作ったベクトルは、学習したベクトルより問いに近く出るので、混ぜるだけだと、まわりの行の品まで取る。ほかの葉に足す定数は stats の rows に返す（語の部品の定数に足す）。
     fresh_levels: 番号で引き継がない段（0〜4）。別の国の木（EU の 8・10 桁）のように、同じ番号でも意味が違う段に使う。
     その段の親の平均は、同じ段の古い節のうち頭の 6・4・2 桁が同じものから取る。"""
     wipe_leaves = wipe_leaves or set()
+    rows = rows or {}
     old_n = bman['n_nodes']
     old_offs = [0]
     for x in old_n[:-1]:
@@ -396,8 +430,10 @@ def rebuild_node4(
     for t in range(5):
         for j, c in enumerate(new_lv['codes'][t]):
             src_c = rename_rev.get(c, c) if t == 4 else c
-            if src_c not in old_q_map[t]:
+            if src_c not in old_q_map[t] and not (t == 4 and c in rows and rows[c][1]):
                 missing.append((t, j, new_lv['texts'][t][j]))
+                if t == 4 and c in rows:                              # もとの葉と共通の段までの文（番号は葉の 10 桁）
+                    missing.append((t, c, ' > '.join(new_lv['texts'][t][j].split(' > ')[:rows[c][2]])))
 
     enc_vecs = {}
     if missing and strategy in ('encoder', 'blend'):
@@ -423,13 +459,27 @@ def rebuild_node4(
             enc_vecs[(t, j)] = by_txt[txt][t]
 
     total = sum(new_lv['n_nodes'])
-    new_q = np.empty((total, 256), dtype=np.int8)
+    new_q, stretch, made = np.empty((total, 256), dtype=np.int8), np.ones(total), {}
     at = 0
     copied = zeroshot = 0
     for t in range(5):
         for j, c in enumerate(new_lv['codes'][t]):
             src_c = rename_rev.get(c, c) if t == 4 else c
-            if src_c in old_q_map[t]:
+            if t == 4 and c in rows:
+                o, main, _, n = rows[c]
+                v, const = old_u_map[t][o], 0.0
+                if main:
+                    new_q[at + j] = old_q_map[t][o]
+                    copied += 1
+                else:
+                    d = enc_vecs[(t, j)] - enc_vecs[(t, c)]
+                    d = d / max(float(np.linalg.norm(d)), 1e-12)
+                    new_q[at + j] = quant_int4_vec(v + d)
+                    stretch[at + j] = np.linalg.norm(v + d)
+                    const = -float(r['scale'][t]) * HEIR_MEAN * float(d @ v) - HEIR_OFF - HEIR_MANY * math.log(n)
+                    zeroshot += 1
+                made[c] = [o, main, const]
+            elif src_c in old_q_map[t]:
                 new_q[at + j] = old_q_map[t][src_c]
                 copied += 1
             else:
@@ -446,7 +496,7 @@ def rebuild_node4(
         at += len(new_lv['codes'][t])
 
     packed, norms = pack_node4(new_q)
-    return packed, norms, {'copied_nodes': copied, 'zeroshot_nodes': zeroshot}
+    return packed, (norms * stretch).astype(np.float32), {'copied_nodes': copied, 'zeroshot_nodes': zeroshot, **({'rows': made} if made else {})}
 
 
 def bmx_terms(src_dir: Path, bman: dict, tok_term: np.ndarray, n_terms: int):
@@ -467,21 +517,24 @@ def bmx_terms(src_dir: Path, bman: dict, tok_term: np.ndarray, n_terms: int):
     return terms
 
 
-def b2_pairs(old_leaves: list[str], old_texts: dict[str, str], new_leaves: list[str], new_texts: list[str], terms) -> list[tuple[int, int]]:
-    """古い葉ごとに、頭 6 桁が同じ新しい葉のうち公式の文の語がいちばん重なる 1 つ（同点は木の順の先）→ [(古い葉, 新しい葉)]。頭 6 桁が同じ新しい葉が無い古い葉は入らない。"""
-    new_by6 = collections.defaultdict(list)
+def b2_pairs(old_leaves: list[str], old_texts: dict[str, str], new_leaves: list[str], new_texts: list[str], terms, same_codes: bool = False) -> list[tuple[int, int]]:
+    """古い葉ごとに、頭 6 桁が同じ新しい葉のうち公式の文の語がいちばん重なる 1 つ（同点は木の順の先）→ [(古い葉, 新しい葉)]。頭 6 桁が同じ新しい葉が無い古い葉は入らない。
+    same_codes（同じ国の改訂）: 頭 8 桁が同じ新しい葉があれば、その中から選ぶ。同点は Other の葉・文の短い葉を先にする（文書の語の点が、関係のない行に付かないように）。"""
+    near = collections.defaultdict(list)
     for ni, c in enumerate(new_leaves):
-        new_by6[c[:6]].append(ni)
+        near[c[:6]].append(ni)
+        near[c[:8]].append(ni)
+    other = [same_codes and t.split(' > ')[-1].startswith('Other') for t in new_texts]
     new_set, pairs = {}, []
     for oi, c in enumerate(old_leaves):
-        cand = new_by6.get(c[:6], ())
+        cand = same_codes and near.get(c[:8]) or near.get(c[:6], ())
         if not cand:
             continue
         ow = set(terms(old_texts[c]))
         for ni in cand:
             if ni not in new_set:
                 new_set[ni] = set(terms(new_texts[ni]))
-        pairs.append((oi, max(cand, key=lambda ni: (len(ow & new_set[ni]), -ni))))
+        pairs.append((oi, max(cand, key=lambda ni: (len(ow & new_set[ni]), other[ni], same_codes and -len(new_texts[ni]), -ni))))
     return pairs
 
 
@@ -699,7 +752,8 @@ def update_bundle(
     titles = dict(zip(old_ch, old_sec['label'].tobytes().decode('utf-8').split('\n')))
     new_lv = build_canonical_levels(new_tr, new_recs, titles)
 
-    node4, node4_n, n4_stats = rebuild_node4(src_dir, bman, old_sec, new_lv, diff_obj, strategy=strategy, wipe_leaves=wipe_leaves, fresh_levels=fresh_levels, enc_cache=enc_cache)
+    node4, node4_n, n4_stats = rebuild_node4(src_dir, bman, old_sec, new_lv, diff_obj, strategy=strategy, wipe_leaves=wipe_leaves, fresh_levels=fresh_levels, enc_cache=enc_cache,
+                                             rows=heirs(old_tr, new_tr) if strategy == 'blend' and not fresh_levels and not wipe_leaves else None)
     old_texts = None
     if bmx_hs6 == 'b2':
         old_lv = build_canonical_levels(old_tr, load_usitc_records(old_tree_path)[1], titles)
@@ -904,6 +958,25 @@ def demo() -> None:
         ptr, doc, tf = es('bmx.ptr'), es('bmx.doc'), es('bmx.tf')
         post2 = {w: list(zip(doc[ptr[w]:ptr[w + 1]].tolist(), tf[ptr[w]:ptr[w + 1]].tolist())) for w in range(len(ptr) - 1)}
         assert post2 == {0: [(1, 2)], 1: [(1, 1)], 2: []}, post2      # b2: Cotton harness → 同じ文の葉 1。Other（語の重なり 0・同点）→ 木の順の先の葉 1
+
+    # 増えた葉の、もとの葉と跡継ぎ（heirs）
+    R = lambda code, text, indent: {'htsno': code, 'description': text, 'indent': indent}
+    old = T.parse_export([R('0910', 'Spices', 0), R('0910.30.00', 'Turmeric', 1),
+                          R('0910.91.00', 'Mixtures', 1), R('0910.91.00.10', 'Curry', 2), R('0910.91.00.20', 'Of anise', 2), R('0910.91.00.50', 'Other', 2),
+                          R('0910.99.00', 'Other', 1), R('0910.99.00.90', 'Other', 2)], 'a')
+    new = T.parse_export([R('0910', 'Spices', 0), R('0910.30.00', 'Turmeric', 1), R('0910.30.00.20', 'Certified organic', 2), R('0910.30.00.40', 'Other', 2),
+                          R('0910.91.00', 'Mixtures', 1), R('', 'Curry:', 2), R('0910.91.00.12', 'Whole', 3), R('0910.91.00.15', 'Ground', 3), R('0910.91.00.22', 'Of anise', 2), R('0910.91.00.60', 'Of cumin', 2), R('0910.91.00.90', 'Other', 2),
+                          R('0910.99.00', 'Other', 1), R('0910.99.00.10', 'Bay leaves', 2), R('0910.99.00.90', 'Other', 2), R('0911', 'New heading', 0), R('0911.10.00', 'New', 1)], 'b')
+    assert heirs(old, new) == {
+        '0910300020': ('0910300000', False, 2, 1), '0910300040': ('0910300000', True, 2, 1),          # 8 桁の葉が分かれた: 跡継ぎは Other
+        '0910910012': ('0910910010', True, 3, 1), '0910910015': ('0910910010', False, 3, 1),          # Other の無い分かれ方: 先の行
+        '0910910022': ('0910910020', True, 3, 0),                                                     # 番号だけ替わった行
+        '0910910060': ('0910910050', False, 2, 1), '0910910090': ('0910910050', True, 3, 1),          # Other から抜き出された行と、番号の替わった Other
+        '0910990010': ('0910990090', False, 2, 1)}, heirs(old, new)                                   # もとの Other が残る: 跡継ぎは、その葉自身
+    assert heirs(old, old) == {}
+    # 消えた葉の文書: 同じ国の改訂では同じ 8 桁の中・同点は Other へ
+    b2 = lambda **kw: b2_pairs(['0910910030'], {'0910910030': 'Mixtures Of cloves'}, ['0910910010', '0910910080', '0910910090', '0910911010'], ['Mixtures > Curry', 'Mixtures > Seeds > Other', 'Mixtures > Other', 'Mixtures Of cloves'], str.split, **kw)
+    assert b2() == [(0, 3)] and b2(same_codes=True) == [(0, 2)], (b2(), b2(same_codes=True))
     print('demo ok')
 
 
