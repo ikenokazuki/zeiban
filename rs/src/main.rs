@@ -897,7 +897,7 @@ impl Model {
     }
 
     fn from_bundle(b: &'static Bundle, #[cfg(not(target_arch = "wasm32"))] dir: std::path::PathBuf) -> Result<Self> {
-        // 目録の format: 無ければもとの形。2〜4 は縮めた形（hts/pack_core.py。3 は、読み手の重みのほかの縮む区画も zlib、4 は、読み手の重みも ans4）
+        // 目録の format: 無ければもとの形。2〜5 は縮めた形（hts/pack_core.py。3 は、読み手の重みのほかの縮む区画も zlib、4 は、読み手の重みも ans4、5 は、節の表・語の一致の索引・語の区切りの決まりも ctx4.rs の形）
         if !matches!(&b.man["format"], Value::Null) && !matches!(b.man["format"].as_u64(), Some(2..=5)) {
             bail!("この版の zeiban では読めない一式（format {}）。zeiban を新しくする", b.man["format"]);
         }
