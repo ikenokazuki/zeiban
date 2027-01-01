@@ -172,13 +172,13 @@ fn inflate_all(man: &Value, map: &[u8]) -> Result<HashMap<String, Buf>> {
             Some(e) if e <= map.len() as u64 => Ok(None),
             _ => bail!("{k} 区画の位置が、一式の外にある"),
         },
-        Some("zlib" | "ans4" | "near4" | "post4" | "splits") => Ok(Some((k.clone(), inflate(s, &man["sections"], map).with_context(|| format!("{k} 区画が壊れている"))?))),
+        Some("zlib" | "ans4" | "near4" | "near8" | "post4" | "splits") => Ok(Some((k.clone(), inflate(s, &man["sections"], map).with_context(|| format!("{k} 区画が壊れている"))?))),
         Some(c) => bail!("{k} 区画の圧縮の形 {c} を、この版の zeiban では読めない"),
     };
     secs.par_iter().filter_map(|x| open(x).transpose()).collect()
 }
 
-// 縮めた区画の中身。codec が ans4 なら ans.rs の形（書き手は hts/pack_core.py。読み手の重み）、near4・post4・splits なら ctx4.rs の形（ほかの区画 secs を見て戻すものがある）、ほかは zlib（書き手は hts/rev_update.py の zlib_form）。目録の raw = もとの大きさ。shuffle（1 つの数のバイト数）があれば、
+// 縮めた区画の中身。codec が ans4 なら ans.rs の形（書き手は hts/pack_core.py。読み手の重み）、near4・near8・post4・splits なら ctx4.rs の形（ほかの区画 secs を見て戻すものがある）、ほかは zlib（書き手は hts/rev_update.py の zlib_form）。目録の raw = もとの大きさ。shuffle（1 つの数のバイト数）があれば、
 // 同じ位のバイトを集めて並べてあるので、数ごとに戻す
 fn inflate(s: &Value, secs: &Value, map: &[u8]) -> Result<Buf> {
     let num = |k: &str| s[k].as_u64().map(|x| x as usize).with_context(|| format!("目録の {k}"));
@@ -201,6 +201,7 @@ fn inflate(s: &Value, secs: &Value, map: &[u8]) -> Result<Buf> {
     match s["codec"].as_str() {
         Some("ans4") => return ans::decode(z, out).map(|_| buf),
         Some("near4") => return ctx4::near4(z, s["shape"][0].as_u64().unwrap_or(0) as usize, out).map(|_| buf),
+        Some("near8") => return ctx4::near8(z, s["shape"][0].as_u64().unwrap_or(0) as usize, out).map(|_| buf),
         Some("post4") => return ctx4::post4(z, &nums("bmx.ptr")?, out).map(|_| buf),
         Some("splits") => return ctx4::splits(z, &nums("g.tok.char")?, out).map(|_| buf),
         _ => {}
@@ -655,8 +656,8 @@ struct Model {
     term: &'static [u16], // 片の番号 → 語彙の点の語の番号
     bmx: Bmx,
     enc: Reader,
-    node: &'static [i8],  // 2・4・6 桁の節のベクトル（int8）。先頭 6 層の読み手の一式では空
-    node4: &'static [u8], // 2・4・6 桁の節のベクトル（int4。1 バイトに 2 個）。先頭 6 層の読み手の一式だけ
+    node: &'static [i8],  // 2・4・6 桁の節のベクトル（int8）。区画 node4 のある一式では空
+    node4: &'static [u8], // 2・4・6 桁の節のベクトル（int4。1 バイトに 2 個）。区画 node4 のある一式だけ
     node_s: &'static [f32], // 節ごとの数: 内積に掛けると、長さ 1 の節のベクトルとの内積になる
     node_bias: &'static [f32], // 2・4・6 桁の節の事前の重み（区画 node.bias の頭の分）。無い一式では空
     n_nodes: [usize; 3],      // 2・4・6 桁の節の数
@@ -912,6 +913,7 @@ impl Model {
         let base: usize = n_nodes.iter().sum();
         let g6 = matches!(b.man["enc"]["kind"].as_str(), Some("g6" | "g24m"));
         let has = |k: &str| b.has(k);
+        let n4 = has("node4");
         let head = |v: Vec<&'static str>| v.into_iter().take(base).collect::<Vec<_>>();
         let n_docs = b.get::<u32>("bmx.len")?.len();
         let mut m = Self {
@@ -932,9 +934,9 @@ impl Model {
             } else {
                 Reader::Mb(enc::Engine::new(b)?)
             },
-            node: if g6 { &[] } else { b.get::<i8>("node")?.get(..base * D).context("節のベクトルが短い")? },
-            node4: if g6 { b.get::<u8>("node4")?.get(..base * D / 2).context("節のベクトルが短い")? } else { &[] },
-            node_s: b.get::<f32>(if g6 { "node4.n" } else { "node.s" })?.get(..base).context("節の数が短い")?,
+            node: if n4 { &[] } else { b.get::<i8>("node")?.get(..base * D).context("節のベクトルが短い")? },
+            node4: if n4 { b.get::<u8>("node4")?.get(..base * D / 2).context("節のベクトルが短い")? } else { &[] },
+            node_s: b.get::<f32>(if n4 { "node4.n" } else { "node.s" })?.get(..base).context("節の数が短い")?,
             node_bias: if has("node.bias") { b.get::<f32>("node.bias")?.get(..base).context("node.bias が短い")? } else { &[] },
             n_nodes,
             scale: b.get(if g6 { "g.scale" } else { "scale" })?,
@@ -1419,7 +1421,7 @@ impl Tree {
     // 木を読む。前の 1 つの一式（目録の n_nodes が 5 段）では区画の後ろの分（頭の 2・4・6 桁の節の分はコア）。小包（目録の n_fine）では全部
     fn from_bundle(b: &'static Bundle, core: &Model) -> Result<Self> {
         let has = |k: &str| b.has(k);
-        let g6 = !core.node4.is_empty();
+        let n4 = has("node4");
         let (n_fine, skip) = match b.man["n_fine"].as_array() {
             Some(a) if a.len() == 2 => ([a[0].as_u64().unwrap_or(0) as usize, a[1].as_u64().unwrap_or(0) as usize], 0),
             Some(_) => bail!("目録の n_fine は 2 つ"),
@@ -1437,9 +1439,9 @@ impl Tree {
             id: tariff_of(&b.man).to_string(),
             release: b.man["htsRelease"].as_str().unwrap_or("").to_string(),
             n_fine,
-            node: if g6 { &[] } else { b.get::<i8>("node")?.get(skip * D..).context("節のベクトルが短い")? },
-            node4: if g6 { b.get::<u8>("node4")?.get(skip * D / 2..).context("節のベクトルが短い")? } else { &[] },
-            node_s: b.get::<f32>(if g6 { "node4.n" } else { "node.s" })?.get(skip..).context("節の数が短い")?,
+            node: if n4 { &[] } else { b.get::<i8>("node")?.get(skip * D..).context("節のベクトルが短い")? },
+            node4: if n4 { b.get::<u8>("node4")?.get(skip * D / 2..).context("節のベクトルが短い")? } else { &[] },
+            node_s: b.get::<f32>(if n4 { "node4.n" } else { "node.s" })?.get(skip..).context("節の数が短い")?,
             node_bias: if has("node.bias") { b.get::<f32>("node.bias")?.get(skip..).context("node.bias が短い")? } else { &[] },
             hs6: decode_hs6(&b.man)?,
             leaf_path: b.get("leaf_path")?,

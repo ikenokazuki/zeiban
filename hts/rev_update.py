@@ -757,6 +757,8 @@ def write_sections(path: Path, S: dict, squeeze: int = 0, coded=()) -> tuple[dic
             raw_b, extra = squeeze and name not in coded and zlib_form(name, a) or (a.tobytes(), {})
             if squeeze >= 5 and name in ('node4', 'w.node4') and a.size and len(z := ctx4.near4(a)) < len(raw_b):
                 raw_b, extra = z, {'codec': 'near4', 'raw': a.nbytes}
+            elif squeeze >= 5 and name == 'node' and a.dtype == np.int8 and len(z := ctx4.near8(a)) < len(raw_b):
+                raw_b, extra = z, {'codec': 'near8', 'raw': a.nbytes}
             sec[name] = {'offset': at, 'size': len(raw_b), 'dtype': a.dtype.name, 'shape': list(a.shape), **extra}
             f.write(raw_b)
             h.update(raw_b)

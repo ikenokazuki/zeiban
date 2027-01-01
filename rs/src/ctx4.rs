@@ -6,7 +6,7 @@ use anyhow::{ensure, Context, Result};
 use crate::ans::{table, L};
 use crate::huff::peek;
 
-const NEAR: usize = 13; // near4 の似方の組の数
+const NEAR: usize = 13; // near4・near8 の似方の組の数
 const GAP: usize = 17 * 17; // post4 の差の場合の数（前の差・その前の差）。続けて、回数の場合が 17 × 16
 const BROKEN: &str = "ctx4: 中身が壊れている";
 
@@ -91,6 +91,25 @@ pub fn near4(enc: &[u8], rows: usize, out: &mut [u8]) -> Result<()> {
         for (o, &s) in rest[..w].iter_mut().zip(see) {
             let a = f.next(c * 16 + (s & 15) as usize).context(BROKEN)?;
             *o = (a | f.next(c * 16 + (s >> 4) as usize).context(BROKEN)? << 4) as u8;
+        }
+    }
+    f.end()
+}
+
+/// 1 バイトの番号のベクトルの表（int8。rows 行）
+pub fn near8(enc: &[u8], rows: usize, out: &mut [u8]) -> Result<()> {
+    ensure!(rows > 0 && !out.is_empty() && out.len() % rows == 0, BROKEN);
+    let w = out.len() / rows;
+    let (side, mut f) = Flow::open(enc, 3 * rows, NEAR * 6)?;
+    let zero = vec![0u8; w];
+    for i in 0..rows {
+        let (back, c) = (u16::from_le_bytes([side[i], side[rows + i]]) as usize, side[2 * rows + i] as usize);
+        ensure!(back <= i, BROKEN);
+        let (done, rest) = out.split_at_mut(i * w);
+        let see = if back == 0 { &zero[..] } else { &done[(i - back) * w..][..w] };
+        for (o, &s) in rest[..w].iter_mut().zip(see) {
+            let d = ((f.next(c).context(BROKEN)? as i32 - 8) << (c / NEAR)) + f.take(c / NEAR) as i32;
+            *o = i8::try_from(s as i8 as i32 + d).ok().context(BROKEN)? as u8;
         }
     }
     f.end()
@@ -190,6 +209,12 @@ mod tests {
             c1ddfb70c7461804355331793604200033838630735e8aac46f927d6510a72f66d77ec395d6c5e0e9dbc83d0e9f6649b690b9880607b0a239fc50d3c27c8f39a2a2c3e1ec513e1d012123b11418b2dbfa709232dd168f715a86cf50a",
         239, 2374482749);
     const SPLITS: (&str, usize, u32) = ("78dae36260e062e461e666e1638003461062e4634488000009520054", 224, 1679522401);
+    const NEAR8: (&str, usize, u32) = (
+        "b4000000160378daed93c10dc2300c45bf5d24a012cc1025e10e3d83e451328a47c92819a5a3909616d18a7b53294f4aa2efd377be0d30a8213e329f0e9773cbd45ef187eed93d9c77cedfbc75deb6afbbb5281d1d8ee64715950d30222169af10f3d1d0107b\
+            138d41c8428c9114a2a4a11031c5f47bef009d9cceaef55b139524b977498a54aefdd1ad2e57067561f601014c54ff6143985791342bcdcbc0f6961737e398cde346b4f44fa5b7c3ab0088097563326f90ee259b4769e86030928ff4cb2edf917d8b8a9926116b5\
+            9236ddba96a896c95f8a6ec6d88cb00e2aa578bae63e139472e6b6b71b1fd8c24109b97a8e0bd6a932757b11e7db94d8de991f88336573b166dc446c373f95ac0b0bde5f64a33cc1ad3647306932dadabc0a619ee6d3d9026d794c4f3bec7c9359b0ca40156187c\
+            6d02b41fe2b73af062c463383713d77bb617271603986368bfb3b88a681678702733840e107ad56953f9e1e89c6ce780e1a3e8141dbb6c7816b1dc67537bc04870be77357831c75ba2148351f1fd4300",
+        320, 2223940587);
     const PTR: &[u32] = &[0, 0, 8, 85, 85, 105, 239, 239];
     const CHARS: &[u32] = &[97, 0, 98, 1, 99, 2, 9601, 3, 39340, 4];
 
@@ -202,7 +227,8 @@ mod tests {
         match k {
             0 => near4(enc, 20, &mut out)?,
             1 => post4(enc, PTR, &mut out)?,
-            _ => splits(enc, CHARS, &mut out)?,
+            2 => splits(enc, CHARS, &mut out)?,
+            _ => near8(enc, 20, &mut out)?,
         }
         Ok(crc32fast::hash(&out))
     }
@@ -210,7 +236,7 @@ mod tests {
     #[test]
     fn test_ctx4_reads_the_python_writer() {
         let mut s = 1u64;
-        for (k, (h, size, crc)) in [NEAR4, POST4, SPLITS].into_iter().enumerate() {
+        for (k, (h, size, crc)) in [NEAR4, POST4, SPLITS, NEAR8].into_iter().enumerate() {
             let e = unhex(h);
             assert_eq!(read(k, &e, size).unwrap(), crc, "{k}");
             // 短い・長い・もとの大きさが違うものは、エラーになる
@@ -229,7 +255,7 @@ mod tests {
         }
         // 頭（zlib）の中が壊れているとき: 表の合計・見る行・似方の組・語の番号
         let (mut head, z) = (Vec::new(), |b: &[u8]| miniz_oxide::deflate::compress_to_vec_zlib(b, 6));
-        for (k, (h, size, _)) in [NEAR4, POST4].into_iter().enumerate() {
+        for (k, (h, size, _)) in [(0, NEAR4), (1, POST4), (3, NEAR8)] {
             let e = unhex(h);
             let n = u32::from_le_bytes(e[..4].try_into().unwrap()) as usize;
             head.clear();

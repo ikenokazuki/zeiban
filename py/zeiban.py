@@ -508,6 +508,27 @@ def read_near4(enc, shape):
     return v[:, 0::2] | v[:, 1::2] << 4
 
 
+def read_near8(enc, shape):
+    """1 バイトの番号のベクトルの表（書き手は hts/ctx4.py の near8）→ int8 [行, 幅]"""
+    n, w = shape
+    side, tabs, body, x = ctx4_open(enc, 3 * n, 13 * 6)
+    go, cls, r, rows = np.frombuffer(side, np.uint8, 2 * n).reshape(2, n).astype(np.int64), side[2 * n:], Bits(body), []
+    for i, back in enumerate((go[0] | go[1] << 8).tolist()):
+        if back > i or cls[i] >= 13 * 6 or tabs[cls[i]] is None:
+            raise ValueError('縮めた区画が壊れている')
+        tab, low, row = tabs[cls[i]], cls[i] // 13, []
+        for y in rows[i - back] if back else [0] * w:
+            s, k, base = tab[x]
+            x = base + r.take(k)
+            row.append(y + (s - 8 << low) + r.take(low))
+        rows.append(row)
+    r.end(x)
+    v = np.array(rows, np.int64)
+    if np.abs(v + .5).max() > 128:
+        raise ValueError('縮めた区画が壊れている')
+    return v.astype(np.int8)
+
+
 def read_post4(enc, ptr, size):
     """語の索引（書き手は hts/ctx4.py の post4）→ hts/pack_core.py の postings の並び（read_postings が読む）"""
     _, tabs, body, x = ctx4_open(enc, 0, 17 * 17 + 17 * 16)
@@ -660,6 +681,8 @@ def read_sections(man, raw):
             cache.update((k, a.reshape(ss[k]['shape'])) for k, a in zip(ks, ans_many(enc, [ss[k]['raw'] for k in ks])))
         elif codec == 'near4':
             cache[name] = read_near4(coded(name), ss[name]['shape'])
+        elif codec == 'near8':
+            cache[name] = read_near8(coded(name), ss[name]['shape'])
         elif codec == 'splits':
             cache[name] = read_splits(coded(name), stored('g.tok.char'), ss[name]['shape'][0])
         elif codec == 'huff8-rows':
@@ -876,8 +899,9 @@ class Tree:
         fine = sum(self.n_fine)
         self.id = man.get('tariff') or 'us'                                           # 前の 1 つの一式は、目録に tariff が無ければ米国
         self.release = man.get('htsRelease') or ''
-        self.node = unpack4(sec('node4')[skip:]).astype(np.float32) if core.g6 else sec('node')[skip:].astype(np.float32)
-        self.node_s = sec('node4.n' if core.g6 else 'node.s')[skip:]
+        n4 = has('node4')
+        self.node = unpack4(sec('node4')[skip:]).astype(np.float32) if n4 else sec('node')[skip:].astype(np.float32)
+        self.node_s = sec('node4.n' if n4 else 'node.s')[skip:]
         self.node_bias = sec('node.bias')[skip:] if has('node.bias') else None
         self.hs6 = decode_hs6(man)                                                    # 6 桁を 2・4・6 桁の段だけで決め、質問は 8 桁を先に聞く
         self.leaf_path = sec('leaf_path').astype(np.int64).reshape(-1, LEVELS)
@@ -945,9 +969,10 @@ class Zeiban:
             raise ValueError('この一式には、エンコーダのフォルダが要る')
         encoder = None if g6 else Path(encoder)
         self.g6 = g6
-        # 2・4・6 桁の節のベクトル: 番号のまま fp32 で持つ。node_s は、番号に掛けて長さ 1 のベクトルとの内積にする数
-        self.node = unpack4(sec('node4')[:base]).astype(np.float32) if g6 else sec('node')[:base].astype(np.float32)
-        self.node_s = sec('node4.n' if g6 else 'node.s')[:base]
+        # 2・4・6 桁の節のベクトル（node4 なら 4 ビット、node なら 1 バイトの番号）: 番号のまま fp32 で持つ。node_s は、番号に掛けて長さ 1 のベクトルとの内積にする数
+        n4 = 'node4' in man['sections']
+        self.node = unpack4(sec('node4')[:base]).astype(np.float32) if n4 else sec('node')[:base].astype(np.float32)
+        self.node_s = sec('node4.n' if n4 else 'node.s')[:base]
         self.node_bias = sec('node.bias')[:base] if 'node.bias' in man['sections'] else None
         torch.set_num_threads(2)                                                      # 小さいモデルなので、スレッドを増やすと待ち合わせでかえって遅くなる
 
