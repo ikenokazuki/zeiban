@@ -113,7 +113,7 @@ function formScreen() {
     field('material', t('素材（分かれば）', 'Material (if known)'), 300),
     field('description', t('説明（なくても構いません）', 'Description (optional)'), 5000, 'textarea'),
     h('label', { className: 'check' }, h('input', { type: 'checkbox', checked: state.eu, onchange: (e) => { state.eu = e.target.checked; } }), t('EU の番号も調べる', 'Also find the EU code')),
-    h('div', { className: 'row' }, h('button', { id: 'next', className: 'primary' }, t('次へ', 'Next')), h('span', { className: 'hint' }, t('初めてのときだけ、モデル（約 79 MB）を読み込みます', 'The model (about 79 MB) is downloaded the first time only'))))];
+    h('div', { className: 'row' }, h('button', { id: 'next', className: 'primary' }, t('次へ', 'Next')), h('span', { className: 'hint' }, t('初めてのときだけ、モデル（約 77 MB）を読み込みます', 'The model (about 77 MB) is downloaded the first time only'))))];
 }
 
 const product = () => h('p', { className: 'hint' }, state.item.name, state.item.material && ` / ${state.item.material}`);

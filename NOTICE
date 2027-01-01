@@ -38,9 +38,10 @@ assets, contain the following third-party material.
   the first six layers of the text encoder were kept and quantized to 4 bits;
   from v0.4.0, all 24 text layers are kept and quantized to mixed 2/4-bit
   (layers 0, 1, 2, and 23 at 4 bits; from v0.13.0, layers 0-4, 6, 10, 14, 15,
-  and 23 at 4 bits; the others at 2 bits), the model was fine-tuned for tariff
-  classification, and the vocabulary was reduced (from v0.13.0, to 48,957
-  tokens). The upstream model card states:
+  and 23 at 4 bits; the others at 2 bits); from v0.14.0, the weights of all
+  layers are integers from -7 to 7 with one step per row; the model was
+  fine-tuned for tariff classification, and the vocabulary was reduced (from
+  v0.13.0, to 48,957 tokens). The upstream model card states:
   "Deployments must adhere to the Gemma Prohibited Use Policy"
   (https://ai.google.dev/gemma/prohibited_use_policy).
 
@@ -52,8 +53,8 @@ assets, contain the following third-party material.
   fine-tuned for tariff classification, and the weights were quantized to
   int8. From v0.3.0 the bundle no longer contains this encoder; the vocabulary
   and tokenizer of the lexical index, and the node vectors (first computed
-  with this encoder, then trained further and quantized to 4 bits), remain
-  derived from it.
+  with this encoder, then trained further and quantized to 4 bits; from
+  v0.14.0, those up to 6 digits to 8 bits), remain derived from it.
 
 - A lexical index and weights trained on "CROSS Rulings HTS Dataset for Tariff
   Classification by Flexify.AI Inc. (https://www.flexify.ai)", distributed
@@ -178,7 +179,8 @@ Shopify/product-catalogue (listed above, Apache License, Version 2.0), and the
 matrices were quantized to 4 bits. The photos are not redistributed.
 
 Part of the training data was written or labelled with large language models
-(Anthropic Claude Haiku 5.5 and Google Gemini Decision 1).
+(Anthropic Claude Haiku 5.5, Google Gemini Decision 1 and, from v0.14.0,
+Anthropic Claude Sonnet 5.6).
 
 From v0.5.0:
 - The main bundle (`zeiban.bin`) additionally includes a bit-packed leaf

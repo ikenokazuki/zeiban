@@ -33,7 +33,7 @@ export function answer(a, { tariff, question: q }, choice) {
 export const marks = (a, us, eu) => ({ HTS: [a.prefix, us.confidenceScore], ...(eu && { EU: [a.euPrefix ?? a.prefix, eu.confidenceScore] }), HS: [a.prefix, us.sixDigitConfidence] });
 
 /** 結果の「可能性」の帯。[下の端（％）, テスト用の品で、10 品のうち何品が正解だったか（README の「確度の当たり具合」。6 桁と米国の 10 桁）] */
-export const BANDS = [[90, '9'], [70, '7'], [50, '5'], [0, '3〜4']];
+export const BANDS = [[90, '9'], [70, '7'], [50, '5'], [0, '3']];
 /** 画面に出す％。見積もりなので、100% とは書かない */
 export const shown = (p) => Math.min(99, Math.round(p * 100));
 /** 番号が、結果の見かたの何行目に当たるか。0 は質問の答えで決まったもの、1 からは BANDS の順 */

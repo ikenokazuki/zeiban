@@ -10,14 +10,14 @@ This document describes the "core plus tariff packs" layout used from v0.8.0. Th
 product text
    │
    ▼
-core (zeiban.bin, zeiban.json; 71.1 MB) ── shared by every tariff
+core (zeiban.bin, zeiban.json; 72.5 MB) ── shared by every tariff
    reader (24 layers), tokenizers, lexical index (BMX), word tables,
    vectors and names (English, Japanese) of the 2-, 4- and 6-digit nodes,
    6-digit calibration (calib6)
    │
    ├─ no pack ─────────────→ answer up to 6 digits (HS subheading)
-   ├─ tariff-us (4.2 MB) ──→ 10-digit US HTS code
-   └─ tariff-eu (3.4 MB) ──→ 8-digit EU CN and 10-digit TARIC code
+   ├─ tariff-us (2.8 MB) ──→ 10-digit US HTS code
+   └─ tariff-eu (2.1 MB) ──→ 8-digit EU CN and 10-digit TARIC code
 ```
 
 - The first 6 digits of a tariff schedule are the international HS, so the core holds them once. The 8- and 10-digit levels differ by country and live in one pack per tariff.
@@ -31,12 +31,12 @@ core (zeiban.bin, zeiban.json; 71.1 MB) ── shared by every tariff
 
 | Content | Sections | Approx. size (compressed) |
 |---|---|---|
-| Reader (24 layers, mixed 2/4-bit; token embeddings; query projections) | `g.*` | 61 MB |
-| Tokenizers (the reader's BPE, the lexical pieces, NFKC tables) | `g.tok.*`, `tok.*`, `nfkc.*` | 1.6 MB |
-| Vectors of the 2-, 4- and 6-digit nodes (4-bit; 96, 1,228 and 5,612 nodes) | `node4`, `node4.n` | 0.5 MB |
-| [Word tables](#word-tables) (score the 2-, 4- and 6-digit nodes from the words in the text) | `w.*` | 3.6 MB |
+| Reader (24 layers; token embeddings; query projections) | `g.*` | 64 MB |
+| Tokenizers (the reader's BPE, the lexical pieces, NFKC tables) | `g.tok.*`, `tok.*`, `nfkc.*` | 1.1 MB |
+| Vectors of the 2-, 4- and 6-digit nodes (one byte per number; 96, 1,228 and 5,612 nodes) | `node`, `node.s` | 0.7 MB |
+| [Word tables](#word-tables) (score the 2-, 4- and 6-digit nodes from the words in the text) | `w.*` | 3.5 MB |
 | Names of the 2-, 4- and 6-digit nodes (English, Japanese) | `label`, `label_ja` | 0.2 MB |
-| Lexical index (BMX; its documents are the 19,926 leaves of the US tree the model was trained on) | `bmx.*` | 4 MB |
+| Lexical index (BMX; its documents are the 19,926 leaves of the US tree the model was trained on) | `bmx.*` | 3.4 MB |
 | 2/4/6-digit path of each document; 6-digit codes | `doc_path`, `code6` | 0.02 MB |
 
 Besides the section table, the manifest (`zeiban.json`) has:
@@ -50,20 +50,23 @@ Besides the section table, the manifest (`zeiban.json`) has:
 - `words`: the settings of the [word tables](#word-tables). A bundle without this field has no word tables.
 - `tariffs`: for each pack, the release and the sha256 of its manifest, checked when a pack is downloaded. Written at release time by `hts/split.py pin`.
 
-### Compression (`format: 3` in the manifest, since `v0.12.0`)
+### Compression (`format: 5` in the manifest, since `v0.14.0`)
 
-The released files are compressed without changing any answer (not counting the word tables: core `82.8` → `67.6 MB`, US pack `6.3` → `2.6 MB`, EU pack `5.8` → `2.9 MB`). The reader's layers (51 MB) are stored as is and memory-mapped.
+The released files are compressed without changing any answer (core `107.9` → `72.5 MB`, US pack `8.6` → `2.8 MB`, EU pack `7.7` → `2.1 MB`). Every form is lossless. The original values are restored at load, except for the token embeddings, which are unpacked when a token is used.
 
-| Content | Before → after | Form and use |
+| Content (core and both packs) | Before → after | Form and use |
 |---|---|---|
-| Document numbers and counts of the index (`bmx.doc`, `bmx.tf`, `bmx.big` → `bmx.post`) | 11.44 → 3.66 MB | per term, the gaps between document numbers as variable-length integers, then zlib. `bmx.ptr` holds byte positions. Scoring reads only the terms of the query, front to back |
-| Token embeddings (`g.emb`) | 12.53 → 10.06 MB | one Huffman stream per token with one shared code table (`g.emb.len`, `g.emb.ptr`). Only the tokens in use are unpacked |
-| Every other section that shrinks (tokenizer tables, names, node vectors, leaf tables; core and packs) | 7.77 → 2.73 MB in the core | zlib. The section table carries `codec: "zlib"` and the original size `raw`. Sections with `shuffle` (bytes per number) store the bytes of equal significance together |
+| Weights of the reader's layers and the per-layer input matrix (`g.l<layer>.*`, `g.ple`) | 68.16 → 52.90 MB | the 4-bit codes one by one with a table-based ANS coder (`ans4`; the same idea as FSE in zstd). Frequent codes take fewer bits. One stream per 16,384 codes, unpacked in parallel |
+| Token embeddings (`g.emb`) | 12.53 → 9.72 MB | one Huffman stream per token with one shared code table (`g.emb.len`, `g.emb.ptr`). Only the tokens in use are unpacked |
+| Document numbers and counts of the index (`bmx.doc`, `bmx.tf`, `bmx.big` → `bmx.post`) | 11.44 → 3.13 MB | per term, the gaps between document numbers and the counts, with an ANS coder that switches its code by the values just before (`post4`). Scoring reads only the terms of the query, front to back |
+| Node vectors (`node`, `node4`, `w.node4`) | 13.41 → 5.02 MB | each row is coded against the most similar earlier row (`near8`, `near4`). Rows of similar goods share most of their values |
+| Merge rules of the tokenizer (`g.tok.merge`) | 1.69 → 0.15 MB | for each token, only the split with the longest left part (`splits`). The rest is rebuilt from the token list |
+| Every other section (per-row scales, normalization, tokenizer tables, names, word tables, leaf tables, …) | 17.06 → 6.54 MB | zlib where it helps. The section table carries `codec: "zlib"` and the original size `raw`. Sections with `shuffle` (bytes per number) store the bytes of equal significance together |
 
-- The zlib sections are unpacked once, in parallel, at load. Compared with `v0.11.0`, the first answer comes about 0.06 s later and peak resident memory grows by about 22 MB (0.04 s and 13 MB with the core alone), word tables included. The peak, long descriptions included, is about 141 MB with one pack and 148 MB with both (133 and 140 MB in `v0.12.0`; the reader has more 4-bit layers now). Later answers are as fast as before.
+- Loading takes about 0.35 s. Up to `v0.13.0` the reader's layers were stored as is and memory-mapped. In this form they are unpacked at load and kept in memory as 4-bit codes. Peak resident memory, long descriptions included, is about 151 MB with one pack and 155 MB with both (141 and 148 MB in `v0.13.0`).
 - `hts/pack_core.py` builds this form and checks after writing that it unpacks to the original `.bin` files byte for byte. `unpack` restores the original form.
 - `sha256` and `bytes` in a manifest describe the released file; `rawSha256` and `rawBytes` the file before compression.
-- The native binary, WebAssembly, `py/zeiban.py` and the tools in `hts/` read the original form, the `v0.11.0` form (`format: 2`) and this form. Earlier binaries cannot read this form: they stop at load and give no answer.
+- The native binary, WebAssembly, `py/zeiban.py` and the tools in `hts/` also read the original form and the earlier ones (`format: 2` and `3`). Earlier binaries cannot read this form: they stop at load and give no answer.
 
 ### Word tables
 
@@ -96,9 +99,9 @@ Since `v0.12.0`. Small tables that score the nodes directly from the words in th
 | | US `tariff-us` | EU `tariff-eu` |
 |---|---|---|
 | Source | USITC Harmonized Tariff Schedule | HMRC Trade Tariff API, Northern Ireland edition (the EU CN and TARIC as applied in Northern Ireland; Open Government Licence v3.0) |
-| Version (current bundle) | `2026HTSRev24` | `XI-20261221` (date fetched) |
-| 8-digit nodes, 10-digit leaves | 11,414; 19,926 | 9,791; 16,709 |
-| Size | 4.2 MB | 3.4 MB |
+| Version (current bundle) | `2027HTSBasic` | `XI-20270101` (date fetched) |
+| 8-digit nodes, 10-digit leaves | 11,414; 19,984 | 9,809; 16,672 |
+| Size | 2.8 MB | 2.1 MB |
 | Questions once the 6 digits are settled | the 10 digits directly | the 8 digits first (`decode: hs6`) |
 | 8- and 10-digit node vectors | trained | trained on training split of UK rulings (see [The EU 8- and 10-digit levels](#the-eu-8--and-10-digit-levels)) |
 | Duty rates, units | yes | no (`dutyRate` fields are empty strings, `units` is an empty list) |
@@ -112,7 +115,7 @@ Needed only for photos. It holds the image side of `google/siglip2-base-patch16-
 - Unlike the core it is not memory-mapped. Matrices are read from the file one at a time and unpacked into the same buffer. Unpacking takes about 0.05 s per photo, and resident memory barely grows.
 - The manifest has a CRC-32 for every section, checked on every read. A damaged pack gives an error instead of an answer.
 - It is read only when `coreSha256` in its manifest equals `rawSha256` in the core's manifest (`sha256` for an uncompressed core) (the photo vectors are aligned with that core's vectors).
-- The reader changed in `v0.13.0`, so the photo vectors were aligned again. Nothing was retrained: for each level, a 256 × 256 matrix that maps the previous node vectors to the current ones was fitted on the pairs of nodes and multiplied into the last matrix of the photo head. The 12 image layers are those of `v0.12.0`.
+- The reader changed in `v0.13.0` and in `v0.14.0`, and the photo vectors were aligned each time. Nothing was retrained: for each level, a 256 × 256 matrix that maps the node vectors of `v0.12.0` to the current ones was fitted on the pairs of nodes and multiplied into the last matrix of the photo head (always from the pack of `v0.12.0`, so that rounding errors do not add up). The 12 image layers are those of `v0.12.0`.
 - `hts/vision_pack.py` builds it from the training output and checks after writing that every value is the same.
 
 ## From text to answer
@@ -222,7 +225,7 @@ The core (the 24-layer reader and the 2-, 4- and 6-digit nodes) stays frozen; fr
 
 | | v0.7.x | from v0.8.0 |
 |---|---|---|
-| Files | one `zeiban.bin` (81.2 MB, US only) | core 71.1 MB + tariff packs (US 4.2 MB, EU 3.4 MB) |
+| Files | one `zeiban.bin` (81.2 MB, US only) | core 72.5 MB + tariff packs (US 2.8 MB, EU 2.1 MB) |
 | Tariffs | US | US and EU (chosen per request with `tariff`; a list gives both) |
 | US answers | — | up to `v0.11.0`, English first-turn answers (top-1, alternates, scores, confidence) are identical to v0.7.0 (`v0.9.0` updated Stage-2 `heading6` ordering to `sum6`); in later versions the core decides the 6 digits for every tariff |
 | Plain `pip install zeiban` | US 10 digits | 6 digits (`zeiban[us]` for US 10 digits) |
