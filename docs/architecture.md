@@ -200,6 +200,11 @@
 | npm `zeiban-tariff-us`・`zeiban-tariff-eu` | 国の小包。`npm install zeiban zeiban-tariff-eu` のように一緒に入れる |
 
 - **小包は、頼まれたときしか取りに行かない。** Python は `Zeiban(download=True)`（または環境変数 `ZEIBAN_DOWNLOAD=1`）か `download_tariff()`、npm は `open(dir, wasm, { download: true })` のときだけ、GitHub のリリースから取る。取ったファイルは、コアの目録の `tariffs` の sha256 で確かめ、`ZEIBAN_CACHE`（無ければ `~/.cache/zeiban`）に置く。
+- **更新しなくても最新の関税表で答える形（`update`）も、頼まれたときだけ。** Python は `Zeiban(update=True)`（または `ZEIBAN_UPDATE=1`。中身は `python/zeiban/_update.py`）、npm は `open(dir, wasm, { update: true })`（`js/zeiban-update.mjs`）。決まりと置き場の形は、どちらも同じ。
+  1. 見るのは、始めるとき（待つのは 15 秒まで）と、そのあと 1 日 1 回（プロセスごとに最大 1 時間ずらす）。失敗したら 1 時間後。別のスレッドで行い、要求は待たせない。同じ置き場を使うほかのプロセスが 1 日のうちに取った一覧があれば、それを使う。失敗から 1 時間ほどは、起こし直しても通信しない（失敗の印は、pip・Node.js・Bun・Deno で別。プロキシなどの設定がそれぞれ違うため）。15 秒で取り終えられない遅い回線では、それより長く動いているプログラムだけが新しくなる。
+  2. 一覧は、いちばん新しい本体のリリースに置いた `tariffs.json`（`https://github.com/ikenokazuki/zeiban/releases/latest/download/tariffs.json`）。公開ずみのリリースを調べて、本体のリリースごと・国ごとに、小包のあるリリースと `tariff-<国>.json` の sha256 を古い順に並べてある（`hts/pack_index.py`）。`.github/workflows/tariffs.yml` が、小包を PyPI と npm に出し終えたときと、リリースを取り下げたときに、作り直して置く。
+  3. 入っている小包の sha256 が、一覧の自分の版の列にあって最後でなければ、最後の小包をリリースから取る。sha256・国・同じ重みのコアのためのものか（`coreSha256`）を確かめ、1 件答えさせてから、`ZEIBAN_CACHE` の `update` に置く。一覧に無い小包（自分で作ったものなど）は、そのまま使う。取り下げた改訂は、一覧のいちばん古い側に移す。それを使っている所は、次に見たときに、ほかの小包（あとから出たもの。無ければ、その前のもの）へ移る。
+  4. 実行ファイルは、その場所を環境変数 `ZEIBAN_TARIFFS_FIRST`（コアのフォルダや `ZEIBAN_TARIFFS` より先に探す）で渡したものを起こし、答えるのを見てから、前のものを止める（替わるときの 1 件は、そのぶん 1 秒ほど遅い）。WebAssembly は、裏で読み終えてから入れ替える。新しい小包を試すときと替えるときだけ、メモリを約 2 倍使う。替えられなければ今のまま続け、次に見たあとにまた試す。どのプロセスも 1 か月使っていない小包は消す。
 
 ## 改訂への追従
 

@@ -16,6 +16,7 @@
   "files": [
     "zeiban.mjs",
     "zeiban-native.mjs",
+    "zeiban-update.mjs",
     "zeiban.wasm",
     "zeiban.json",
     "zeiban.bin",

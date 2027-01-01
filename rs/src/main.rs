@@ -1059,17 +1059,15 @@ impl Model {
         Err(Missing(id.to_string()).into())
     }
 
-    // 小包を探すフォルダ: コアのフォルダと、環境変数 ZEIBAN_TARIFFS（OS のパスの並び）。前の 1 つの一式では探さない
+    // 小包を探すフォルダ: コアのフォルダ、環境変数 ZEIBAN_TARIFFS（OS のパスの並び）の順。前の 1 つの一式では探さない。
+    // ZEIBAN_TARIFFS_FIRST は、pip・npm の包みの update が、取ってきた新しい小包の場所を渡すのに使う（コアのフォルダにある小包よりも先に使う）
     #[cfg(not(target_arch = "wasm32"))]
     fn pack_dirs(&self) -> Vec<std::path::PathBuf> {
         if self.core_id.is_empty() {
             return Vec::new();
         }
-        let mut v = vec![self.dir.clone()];
-        if let Some(x) = std::env::var_os("ZEIBAN_TARIFFS") {
-            v.extend(std::env::split_paths(&x).filter(|d| !d.as_os_str().is_empty()));
-        }
-        v
+        let paths = |k| std::env::split_paths(&std::env::var_os(k).unwrap_or_default()).filter(|d| !d.as_os_str().is_empty()).collect::<Vec<_>>();
+        [paths("ZEIBAN_TARIFFS_FIRST"), vec![self.dir.clone()], paths("ZEIBAN_TARIFFS")].concat()
     }
 
     // 使える国（読んだ木と、探すフォルダにある小包）。名前の順

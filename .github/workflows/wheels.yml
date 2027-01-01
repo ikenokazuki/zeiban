@@ -265,6 +265,7 @@ jobs:
           print(sorted(os.listdir('tsrc')))"
           BIN="$(python -c 'import zeiban; print(zeiban.find_bin())')"
           python python/tests/tariff_test.py "$BIN" tsrc
+          python python/tests/update_test.py "$BIN" tsrc
           python python/tests/vision_test.py "$BIN" tsrc
 
   musl-test:
@@ -347,6 +348,9 @@ jobs:
           node vision_check.mjs
           bun vision_check.mjs
           ZEIBAN_BIN=no-such-zeiban node npm_check.mjs wasm
+          # 更新しなくても最新の関税表で答える（update）: 入れたコアと小包を 1 つのフォルダに集めて渡す
+          mkdir src && cp node_modules/zeiban/zeiban.json node_modules/zeiban/zeiban.bin node_modules/zeiban-tariff-*/tariff-* src
+          for run in node bun; do $run ../js/tests/update_test.mjs "$(echo node_modules/zeiban-bin-*/zeiban*)" node_modules/zeiban/zeiban.wasm src; done
           echo '{"name": "Womens tote bag", "tariff": "eu"}' | npx zeiban | head -c 80; echo
 
   # 画像パック。新しい名前なので最初に出す（公開元の登録が無ければここで止まり、ほかは何も公開しない）

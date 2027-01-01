@@ -22,4 +22,12 @@ const fail = (why) => {
 p.on('exit', (code, sig) => fail(`実行ファイルが終わった（${sig ?? code}）`));
 p.on('error', (e) => fail(String(e?.message ?? e)));
 p.stdin.on('error', (e) => fail(String(e?.message ?? e)));
-port.on('message', (line) => (dead ? reply({ exit: dead }) : p.stdin.write(`${line}\n`)));
+port.on('message', (line) => {
+  if (line === null) {
+    // 止める（close）。実行ファイルが終わったら、このスレッドも終える（Deno では、仕事が無くなっても自分では終わらない。process.exit は、このスレッドだけを終える）
+    if (dead) process.exit();
+    p.on('exit', () => process.exit());
+    p.stdin.end();
+  } else if (dead) reply({ exit: dead });
+  else p.stdin.write(`${line}\n`);
+});

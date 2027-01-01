@@ -150,7 +150,7 @@ await rejects(() => open(core, WASM, { engine: 'native' }), (e) => assert.match(
 // npm で入れた形: node_modules/zeiban（コアつき）・zeiban-bin-<os>-<cpu>・zeiban-tariff-<国>（1 つ）
 delete process.env.ZEIBAN_BIN;
 const nm = path.join(tmp, 'app', 'node_modules');
-for (const f of ['zeiban.mjs', 'zeiban-native.mjs', 'package.json']) fs.cpSync(path.join(JS, f), path.join(nm, 'zeiban', f));
+for (const f of ['zeiban.mjs', 'zeiban-native.mjs', 'zeiban-update.mjs', 'package.json']) fs.cpSync(path.join(JS, f), path.join(nm, 'zeiban', f));
 put(WASM, path.join(nm, 'zeiban', 'zeiban.wasm'));
 put(path.join(core, 'zeiban.bin'), path.join(nm, 'zeiban', 'zeiban.bin'));
 put(path.join(core, 'zeiban.json'), path.join(nm, 'zeiban', 'zeiban.json'));

@@ -89,7 +89,7 @@ def main(wheels, rel, out):
     # 本体
     d = src / 'zeiban'
     d.mkdir(parents=True)
-    for f in ('zeiban.mjs', 'zeiban-native.mjs', 'package.json', 'README.md'):
+    for f in ('zeiban.mjs', 'zeiban-native.mjs', 'zeiban-update.mjs', 'package.json', 'README.md'):
         shutil.copy(R / 'js' / f, d)
     for f in ('zeiban.json', 'zeiban.bin', 'zeiban.wasm'):
         shutil.copy(rel / f, d)

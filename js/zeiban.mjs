@@ -8,6 +8,7 @@
 // 国の小包（8・10 桁）: 一式（コア）は 6 桁まで。国の 8・10 桁は小包 tariff-<国>.json・.bin（npm の zeiban-tariff-<国>）。要求の tariff で国を選ぶ。
 //   open は、要求で初めて名前が出たときに、一式のフォルダ・ZEIBAN_TARIFFS・入れた zeiban-tariff-<国>・取って置いた分から読む。load では addTariff(manifest, bin) で渡す。
 //   小包を取りに行くのは、open(dir, wasm, { download: true }) のときだけ（classifyAsync か ensure(['eu']) で取る。sha256 はコアの目録 tariffs で確かめる）。
+//   open(dir, wasm, { update: true }) なら、パッケージを更新しなくても、公開ずみのいちばん新しい関税表で答える（zeiban-update.mjs）。
 // 写真: 画像パック（npm の zeiban-vision）を入れると、z.classify(req, 5, { image: 'photo.jpg' })（パスか、JPEG・PNG・WebP の中身の Uint8Array）で、写真も合わせて答える。
 //   実行ファイルだけ（WebAssembly では使えない）。image は要求の欄ではなく引数にしてある（外から来た要求で、手元のファイルを読まれないように）。
 // コマンドとして: node js/zeiban.mjs [zeiban.wasm] [一式のフォルダ] [k]   （標準入力に 1 行 1 件の JSON → 標準出力に 1 行 1 件の JSON）
@@ -84,17 +85,25 @@ export async function findBin() {
 }
 
 /** Node・Bun・Deno 用: 一式（zeiban.json・zeiban.bin）を開く。dir・wasm を省くと、この包みの隣のものを使う。
- *  engine: 'auto'（実行ファイルがあればそれ、無ければ WebAssembly）・'native'・'wasm'。download: true のときだけ、無い小包を取りに行く（classifyAsync・ensure） */
-export async function open(dir, wasm = new URL('./zeiban.wasm', import.meta.url), { download = false, engine = 'auto' } = {}) {
+ *  engine: 'auto'（実行ファイルがあればそれ、無ければ WebAssembly）・'native'・'wasm'。download: true のときだけ、無い小包を取りに行く（classifyAsync・ensure）。
+ *  update: true のときだけ、入っている小包より新しい関税表が公開されていないかを見て（開くときに 15 秒まで待ち、そのあとは裏で 1 日 1 回）、あれば取って使う */
+export async function open(dir, wasm = new URL('./zeiban.wasm', import.meta.url), { download = false, update = false, engine = 'auto' } = {}) {
   const { readFile } = await import('node:fs/promises');
+  if (dir) dir = (await import('node:path')).resolve(String(dir));
   const [manifest, bundle] = bundleFiles(dir);
   const m = await readFile(manifest);
   const man = JSON.parse(new TextDecoder().decode(m));
   const P = await packs(man, dir);
   const bin = engine === 'wasm' ? null : await findBin();
   if (engine === 'native' && !bin) throw new Error('zeiban: この OS・CPU の実行ファイルが無い（npm の zeiban-bin-<os>-<cpu> か ZEIBAN_BIN）');
-  if (bin) return native(bin, dir ? String(dir) : P.here, P, download);
-  return withPacks(await load(await readFile(wasm), m, await readFile(bundle)), man, P, download);
+  if (update) {
+    const at = (f) => (f instanceof URL ? P.fileURLToPath(f) : P.path.resolve(String(f)));
+    (await import('./zeiban-update.mjs')).keepUp(P, { bin, core: dir || P.here, manifest: at(manifest), bundle: at(bundle), wasm: at(wasm), home: P.path.join(P.home, 'update') });
+    await P.look();
+  }
+  if (bin) return native(bin, dir || P.here, P, download);
+  const make = async () => load(await readFile(wasm), m, await readFile(bundle));
+  return withPacks(await make(), man, P, download, make);
 }
 
 // 小包を探す場所と取り方（実行ファイル・WebAssembly で共通）: 一式のフォルダ・ZEIBAN_TARIFFS（パスの並び）・取って置いた分（ZEIBAN_CACHE か ~/.cache/zeiban の、
@@ -106,7 +115,7 @@ async function packs(man, dir) {
   const { fileURLToPath } = await import('node:url');
   const here = path.dirname(fileURLToPath(import.meta.url));
   const nms = await nodeModules();
-  const home = process.env.ZEIBAN_CACHE || path.join(os.homedir(), '.cache', 'zeiban');
+  const home = path.resolve(process.env.ZEIBAN_CACHE || path.join(os.homedir(), '.cache', 'zeiban'));
   const cached = Object.fromEntries(Object.entries(man.tariffs || {}).map(([n, p]) => [n, path.join(home, p.sha256.slice(0, 16))]));
   const ls = (d) => {
     try {
@@ -120,9 +129,12 @@ async function packs(man, dir) {
   const P = {
     fs,
     path,
+    fileURLToPath,
     here,
+    home,
+    newer: {}, // update で取った、入っている小包より新しい小包（国 → フォルダ）。ほかのどの場所よりも先に使う
     // 小包のある場所（無ければ undefined）
-    find: (name) => (man.treeId && /^[a-z0-9]{1,16}$/.test(name) ? P.dirs().find((d) => fs.existsSync(path.join(d, `tariff-${name}.json`))) : undefined),
+    find: (name) => (man.treeId && /^[a-z0-9]{1,16}$/.test(name) ? [...Object.values(P.newer), ...P.dirs()].find((d) => fs.existsSync(path.join(d, `tariff-${name}.json`))) : undefined),
     // 使える国（探す場所にある小包）
     names: () => [...new Set([...base(), ...npmAll()].flatMap((d) => ls(d)).map((f) => /^tariff-([a-z0-9]{1,16})\.json$/.exec(f)?.[1]).filter(Boolean))].sort(),
     dirs: () => (man.treeId ? [...new Set([...base(), ...npmAll()])] : []),
@@ -153,15 +165,34 @@ async function packs(man, dir) {
   return P;
 }
 
-// 小包の取得（ensure・classifyAsync）は、実行ファイル・WebAssembly で同じ
-function fetching(api, P, download, have) {
+const stay = (e) => console.warn(`zeiban: 新しい関税表に替えられなかったので、いまのもので続ける: ${e?.message ?? e}`);
+
+// 小包の取得（ensure・classifyAsync）と update は、実行ファイル・WebAssembly で同じ。changeOver: 使う小包が替わっていたら、読み直す
+function fetching(api, P, download, have, changeOver) {
+  if (P.look) {
+    const { classify, close } = api;
+    let seen = P.looks;
+    api.classify = (r, k, opt) => {
+      if (P.looks !== seen) {
+        seen = P.looks;
+        changeOver();
+      }
+      return classify(r, k, opt);
+    };
+    api.close = () => {
+      P.stop();
+      close();
+    };
+    P.owner = new WeakRef(api);
+  }
   api.ensure = async (names) => {
-    for (const n of names) {
-      if (have(n)) continue;
+    const missing = names.filter((n) => !have(n));
+    for (const n of missing) {
       if (!download) throw Object.assign(new Error(`zeiban: 国 ${n} の小包が無い`), { missingTariff: n });
       await P.fetch(n);
-      if (!have(n)) throw new Error(`zeiban: 国 ${n} の小包を読めない`);
     }
+    if (missing.length) await P.look?.(); // 取ったのはこの版の小包なので、もっと新しいものがあるかを見る
+    for (const n of missing) if (!have(n)) throw new Error(`zeiban: 国 ${n} の小包を読めない`);
   };
   api.classifyAsync = async (r, k, opt) => {
     for (;;) {
@@ -187,22 +218,23 @@ function withImage(fs, req, image) {
 // k ごとに 1 つ（実行ファイルは起こすときに k を決める）。小包は実行ファイルが ZEIBAN_TARIFFS から探す
 async function native(bin, coreDir, P, download) {
   const { Worker, MessageChannel, receiveMessageOnPort } = await import('node:worker_threads');
-  const procs = new Map();
+  let procs = new Map();
   const start = (k) => {
     const { port1, port2 } = new MessageChannel();
     const flag = new Int32Array(new SharedArrayBuffer(4));
-    const env = { ...process.env, ZEIBAN_TARIFFS: P.dirs().join(P.path.delimiter) };
+    const env = { ...process.env, ZEIBAN_TARIFFS: P.dirs().join(P.path.delimiter), ZEIBAN_TARIFFS_FIRST: Object.values(P.newer).join(P.path.delimiter) };
     // execArgv: [] — 受け継ぐと、node -e のコードを番のスレッドでも動かし、主のスレッドの Atomics.wait と互いに待って止まる
     const w = new Worker(new URL('./zeiban-native.mjs', import.meta.url), { execArgv: [], workerData: { bin, args: [coreDir, String(k)], env, flag, port: port2 }, transferList: [port2] });
+    w.on('error', () => {}); // 番のファイルが読めないとき。主のスレッドは止めず、下の時間切れで知る
     w.unref();
     return { w, port1, flag };
   };
-  const send = (k, req) => {
+  const send = (k, req, limit) => {
     let p = procs.get(k);
     if (!p) procs.set(k, (p = start(k)));
     Atomics.store(p.flag, 0, 0);
     p.port1.postMessage(JSON.stringify(req));
-    Atomics.wait(p.flag, 0, 0);
+    Atomics.wait(p.flag, 0, 0, limit);
     const m = receiveMessageOnPort(p.port1)?.message;
     if (typeof m !== 'string') {
       // 実行ファイルが落ちた: 捨てて、次の要求で立て直す
@@ -213,6 +245,11 @@ async function native(bin, coreDir, P, download) {
     }
     return JSON.parse(m);
   };
+  // 実行ファイルが終わるのを、番のスレッドに待たせる（待たずにスレッドごと止めると、終わった子プロセスの残骸が残る）
+  const stop = (ps) => {
+    for (const p of ps.values()) p.port1.postMessage(null);
+  };
+  let used = JSON.stringify(P.newer);
   return fetching(
     {
       engine: 'native',
@@ -228,38 +265,66 @@ async function native(bin, coreDir, P, download) {
       },
       /** 実行ファイルを止める（呼ばなくても、プログラムの終わりで止まる） */
       close() {
-        for (const p of procs.values()) {
-          p.port1.close();
-          p.w.terminate();
-        }
+        stop(procs);
         procs.clear();
       },
     },
     P,
     download,
     (n) => !!P.find(n),
+    () => {
+      const now = JSON.stringify(P.newer);
+      if (now === used) return;
+      // 新しい小包の場所を渡したものを起こし、答えるのを見てから、いまのものを止める。できなければ、いまのものを戻す
+      const old = procs;
+      let gone = old;
+      procs = new Map();
+      try {
+        for (const k of old.keys()) send(k, {}, 30_000);
+        used = now;
+      } catch (e) {
+        gone = procs;
+        procs = old;
+        stay(e);
+      }
+      stop(gone);
+    },
   );
 }
 
-// WebAssembly で動かす: 国の小包は、要求で初めて名前が出たときに探して addTariff する
-function withPacks(z, man, P, download) {
+// WebAssembly で動かす: 国の小包は、要求で初めて名前が出たときに探して addTariff する。make は、コアだけを読んだものをもう 1 つ作る（update で使う）
+function withPacks(z, man, P, download, make) {
   const { fs, path } = P;
-  const loaded = new Set();
+  const loaded = new Map(); // 国 → 読んだフォルダ（addTariff で渡されたものは、渡された中身。update の読み直しで、もう一度渡す）
+  const read = (to, name, d) => {
+    const pm = fs.readFileSync(path.join(d, `tariff-${name}.json`));
+    const pj = JSON.parse(new TextDecoder().decode(pm));
+    if (pj.tariff !== name) throw new Error(`zeiban: tariff-${name}.json の目録の tariff が ${pj.tariff}`);
+    to.addTariff(pm, fs.readFileSync(path.join(d, pj.file)));
+  };
   const fromDisk = (name) => {
     if (loaded.has(name)) return true;
     const d = P.find(name);
     if (!d) return false;
-    const pm = fs.readFileSync(path.join(d, `tariff-${name}.json`));
-    const pj = JSON.parse(new TextDecoder().decode(pm));
-    if (pj.tariff !== name) throw new Error(`zeiban: tariff-${name}.json の目録の tariff が ${pj.tariff}`);
-    z.addTariff(pm, fs.readFileSync(path.join(d, pj.file)));
-    loaded.add(name);
+    read(z, name, d);
+    loaded.set(name, d);
     return true;
+  };
+  // 読み終えてから入れ替える。できなければ、いまのまま続ける（次の見直しのあとに、また試す）
+  let turn = Promise.resolve(); // 1 つずつ替える（重ねると、その数だけメモリを使う）
+  const changeOver = async () => {
+    const now = () => [...loaded].map(([n, d]) => [n, Array.isArray(d) ? d : P.find(n)]);
+    if (now().every(([n, d]) => d === loaded.get(n))) return;
+    const next = await make();
+    const all = now(); // 待っているあいだに足された小包も入れる
+    for (const [n, d] of all) Array.isArray(d) ? next.addTariff(...d) : read(next, n, d);
+    z = next;
+    for (const [n, d] of all) loaded.set(n, d);
   };
   const classify = (r, k, opt) => {
     // tariff の無い要求（実行ファイルと同じ決まり）: 小包が 1 つならそれ、無ければ 6 桁だけ、2 つ以上ならエラー
     if (man.treeId && r?.tariff == null) {
-      const names = [...new Set([...loaded, ...P.names()])].sort();
+      const names = [...new Set([...loaded.keys(), ...P.names()])].sort();
       if (names.length > 1) throw new Error(`zeiban: 国の小包が 2 つ以上ある（${names.join('・')}）。tariff で選ぶ`);
       if (names.length === 1) fromDisk(names[0]);
     }
@@ -275,7 +340,7 @@ function withPacks(z, man, P, download) {
       engine: 'wasm',
       addTariff(m, b) {
         z.addTariff(m, b);
-        loaded.add(JSON.parse(new TextDecoder().decode(m)).tariff);
+        loaded.set(JSON.parse(new TextDecoder().decode(m)).tariff, P.look && [m, b]);
       },
       classify,
       close() {},
@@ -283,6 +348,7 @@ function withPacks(z, man, P, download) {
     P,
     download,
     fromDisk,
+    () => (turn = turn.then(changeOver).catch(stay)),
   );
 }
 

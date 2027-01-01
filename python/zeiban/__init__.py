@@ -12,6 +12,7 @@ you choose when installing (`pip install "zeiban[us]"`, `"zeiban[us,eu]"`). With
 6 digits. With the US pack the 6 digits of English input are decided as in zeiban 0.7 and can differ from the core's
 (docs/architecture.en.md in the repository). Packs are never downloaded unless you ask for it: `Zeiban(download=True)` (or ZEIBAN_DOWNLOAD=1)
 fetches a missing pack the first time a request names it, and `download_tariff()` fetches one up front.
+`Zeiban(update=True)` (or ZEIBAN_UPDATE=1) answers with the newest published tariff tables without upgrading the packages.
 Pass a folder (`Zeiban('my-bundle')`) to use another bundle.
 
 A photo of the product can go with the text once the photo pack is installed (`pip install "zeiban[vision]"`):
@@ -21,12 +22,14 @@ A photo of the product can go with the text once the photo pack is installed (`p
 The request and response fields are the same as the command's (README of https://github.com/ikenokazuki/zeiban).
 """
 import base64
+import contextlib
 import hashlib
 import json
 import os
 import subprocess
 import sys
 import sysconfig
+import weakref
 
 __all__ = ['Zeiban', 'MissingTariff', 'MissingVision', 'find_bin', 'bundle_dir', 'tariff_dirs', 'cache_dir', 'download_tariff']
 
@@ -111,6 +114,11 @@ def _search_path(bundle):
     return os.pathsep.join(d for d in [*tariff_dirs(), *cached, os.environ.get('ZEIBAN_TARIFFS', '')] if d)
 
 
+def _env(bundle, newer=()):
+    """The environment of the binary. newer: the folders of the packs found by `update`, which come before every other pack."""
+    return {**os.environ, 'ZEIBAN_TARIFFS': _search_path(bundle), 'ZEIBAN_TARIFFS_FIRST': os.pathsep.join(newer)}
+
+
 def download_tariff(name, bundle=None):
     """Download the pack of tariff `name` listed in the bundle's manifest into the cache, checking its sha256. Returns the folder.
 
@@ -141,16 +149,57 @@ def download_tariff(name, bundle=None):
     return dest
 
 
+def _stop(p):
+    if p.poll() is None:
+        p.kill()                                         # closing its input is not enough: a process forked from this one may hold it open too
+        p.wait()
+    for f in (p.stdin, p.stdout):
+        with contextlib.suppress(OSError):               # what it did not read is lost with it
+            f.close()
+
+
 class Zeiban:
     """Keeps one zeiban process running and sends it one request per call (not safe to share between threads)."""
 
-    def __init__(self, bundle=None, k=5, download=None):
+    def __init__(self, bundle=None, k=5, download=None, update=None):
         """bundle: a folder with zeiban.bin and zeiban.json (default: the installed zeiban-bundle). k: how many codes to return.
-        download: fetch a missing tariff pack when a request names it (default: off, or the ZEIBAN_DOWNLOAD environment variable)."""
-        self._bundle = os.fspath(bundle) if bundle is not None else bundle_dir()
-        self._download = download if download is not None else os.environ.get('ZEIBAN_DOWNLOAD', '').lower() in ('1', 'true', 'yes')
-        env = {**os.environ, 'ZEIBAN_TARIFFS': _search_path(self._bundle)}
-        self._p = subprocess.Popen([find_bin(), self._bundle, str(int(k))], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
+        download: fetch a missing tariff pack when a request names it (default: off, or the ZEIBAN_DOWNLOAD environment variable).
+        update: answer with the newest published tariff tables without upgrading the packages (default: off, or the ZEIBAN_UPDATE environment variable).
+        It looks for tables newer than the installed ones at the start (for 15 seconds at most) and then once a day in the background, and goes on with
+        the ones it has when that fails (the `zeiban` logger says why). `htsRelease` in the response names the table used."""
+        on = lambda v, name: v if v is not None else os.environ.get(name, '').lower() in ('1', 'true', 'yes')
+        self._bundle, self._k = os.path.abspath(bundle if bundle is not None else bundle_dir()), str(int(k))
+        self._download, self._updates = on(download, 'ZEIBAN_DOWNLOAD'), None
+        if on(update, 'ZEIBAN_UPDATE'):
+            from ._update import Updates
+            self._updates = Updates(self._bundle)
+            weakref.finalize(self, self._updates.close)
+            self._updates.look()
+        self._newer = self._seen = self._updates.packs if self._updates else {}
+        self._p = self._start(self._newer)
+
+    def _start(self, newer):
+        return subprocess.Popen([find_bin(), self._bundle, self._k], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=_env(self._bundle, newer.values()))
+
+    def _change_over(self):
+        """If the last look found other packs than the ones in use, start a process with them and stop the old one once the new one answers.
+        If that fails, the old one goes on, and the next look tries again."""
+        found, old = self._updates.packs, self._p
+        if found is self._seen:
+            return
+        self._seen = found
+        if found != self._newer:
+            try:
+                self._p = self._start(found)
+                self._send({})
+            except (OSError, RuntimeError) as e:
+                from ._update import log
+                log.warning('zeiban could not change over to the newest tariff tables: %s', e)
+                old, self._p = self._p, old
+            else:
+                self._newer = found
+            if old is not self._p:
+                _stop(old)
 
     def _send(self, req):
         self._p.stdin.write(json.dumps(req, ensure_ascii=False).encode('utf-8') + b'\n')
@@ -173,9 +222,14 @@ class Zeiban:
                 with open(image, 'rb') as f:
                     image = f.read()
             req = {**req, 'imageBase64': base64.b64encode(image).decode('ascii')}
+        if self._updates:
+            self._change_over()
         out = self._send(req)
         if 'missingTariff' in out and self._download:
             download_tariff(out['missingTariff'], self._bundle)
+            if self._updates:                              # the pack just fetched is the one of this version: see if there is a newer one
+                self._updates.look()
+                self._change_over()
             out = self._send(req)
         if 'error' in out and set(out) <= {'error', 'missingTariff', 'missingVision'}:
             if 'missingTariff' in out:
@@ -186,10 +240,9 @@ class Zeiban:
         return out
 
     def close(self):
-        if self._p.poll() is None:
-            self._p.stdin.close()
-            self._p.wait()
-        self._p.stdout.close()
+        if self._updates:
+            self._updates.close()
+        _stop(self._p)
 
     def __enter__(self):
         return self
