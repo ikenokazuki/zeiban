@@ -309,7 +309,7 @@ def heirs(old: T.Tree, new: T.Tree, docs: bool = True) -> dict[str, tuple[str, b
     """同じ国の改訂で増えた 8・10 桁の番号 → (もとの番号, 跡継ぎか, もとの行と共通の段の数〔文の頭から〕, 同じもとから出た、跡継ぎでない番号の数)。もとの行が無いものは入らない。
     もとの行 = 8 桁は同じ 6 桁、10 桁は同じ 8 桁（8 桁も増えたなら、そのもとの 8 桁）の、消えた行か残っている Other のうち、上の段より下の文がいちばん近いもの。
     狭い行（Other でない行）は、文が近い（珍しい語ほど重く数えて、短いほうの語の半分以上が重なる）ときにだけ、Other より先にもとの行になる。ありふれた語だけが同じ、別の品の行を選ばないため。
-    跡継ぎ = もとの行の品の多くが入る行（文が同じで番号だけ替わった行・Other の行。Other が無ければ先の行）。もとの行が残っているなら、その行自身なので、増えた番号の中には無い。
+    跡継ぎ = もとの行の品の多くが入る行（文が同じで番号だけ替わった行・Other の行〔いくつもあるときは、上の段も Other の行〕。Other が無ければ先の行）。もとの行が残っているなら、その行自身なので、増えた番号の中には無い。
     語の文書が無い小包（docs=False）では、文が同じ行も Other の行も無い分かれ方に、跡継ぎを決めない（跡継ぎか = None）。文書がある小包は、文書を 1 つの行に付けるので、いつも決める。"""
     low = lambda s: ' '.join(s.lower().split()).rstrip(' :')
     common = lambda p, q: next((i for i, (x, y) in enumerate(zip(p, q)) if x != y), min(len(p), len(q)))
@@ -351,7 +351,7 @@ def heirs(old: T.Tree, new: T.Tree, docs: bool = True) -> dict[str, tuple[str, b
                 like = {o: near(a[o], y) for o in cand}
                 born[h, max(cand, key=lambda o: (A[o] == p, common(A[o], p), rest(a[o]) < 2 or like[o] >= 0.5, like[o], common(a[o], y), a[o] == 'other'))].append(c)
         for (h, o), cs in born.items():
-            main = None if o in B and o[:n - 2] == h else min(cs, key=lambda c: (A[o] != B[c], -common(A[o], B[c]), rest(b[c]), len(B[c])))
+            main = None if o in B and o[:n - 2] == h else min(cs, key=lambda c: (A[o] != B[c], -common(A[o], B[c]), rest(b[c]), sum(x != 'other' for x in B[c]), len(B[c])))
             even = not docs and main is not None and len(cs) > 1 and A[o] != B[main] and rest(b[main]) == 2
             out |= {c: (o, None if even else c == main, above[h] + common(A[o], B[c]), len(cs) - (main is not None)) for c in cs}
     return out
@@ -1016,6 +1016,10 @@ def demo() -> None:
         '85076010': ('85076000', False, 2, 1), '85076090': ('85076000', True, 2, 1),
         '8507601020': ('8507600020', True, 4, 0), '8507601090': ('8507600090', True, 4, 0),
         '8507609020': ('8507600020', True, 4, 0), '8507609030': ('8507600090', False, 3, 1), '8507609090': ('8507600090', True, 4, 1)}, heirs(old, new)
+    # Other の行がいくつもあるとき: 上の段も Other の行が跡継ぎ
+    old = T.parse_export([R('7602', 'Scrap', 0), R('7602.00.19', 'Other', 1)], 'a')
+    new = T.parse_export([R('7602', 'Scrap', 0), R('', 'Shredded:', 1), R('7602.00.50', 'Clean', 2), R('7602.00.60', 'Other', 2), R('', 'Other:', 1), R('7602.00.70', 'Clean', 2), R('7602.00.80', 'Other', 2)], 'b')
+    assert [c for c, v in heirs(old, new).items() if len(c) == 8 and v[1]] == ['76020080'], heirs(old, new)
     # 消えた葉の文書: 同じ国の改訂では同じ 8 桁の中・同点は Other へ
     b2 = lambda **kw: b2_pairs(['0910910030'], {'0910910030': 'Mixtures Of cloves'}, ['0910910010', '0910910080', '0910910090', '0910911010'], ['Mixtures > Curry', 'Mixtures > Seeds > Other', 'Mixtures > Other', 'Mixtures Of cloves'], str.split, **kw)
     assert b2() == [(0, 3)] and b2(same_codes=True) == [(0, 2)], (b2(), b2(same_codes=True))
