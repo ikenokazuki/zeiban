@@ -25,5 +25,14 @@
   "source": "HMRC Trade Tariff API (xi) goods_nomenclatures/chapter",
   "leaves": 16672,
   "kind": "C"
+ },
+ {
+  "name": "XI-20270102",
+  "date": "2027-01-02",
+  "file": "XI-20270102.json.gz",
+  "sha256": "93c79234a3327420189a5d042f867d2fd2be56c5becaf1cf32d3c247a981ea88",
+  "source": "HMRC Trade Tariff API (xi) goods_nomenclatures/chapter",
+  "leaves": 16672,
+  "kind": "B"
  }
 ]
